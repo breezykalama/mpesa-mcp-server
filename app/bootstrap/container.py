@@ -10,7 +10,6 @@ from app.approvals.durable_decisions import (
     trusted_reviewer_issuers_from_settings,
 )
 from app.approvals.durable_store import DurableApprovalStore
-from app.approvals.postgres_repository import PostgresApprovalRepository
 from app.approvals.repository import InMemoryApprovalRepository
 from app.approvals.service import ApprovalService
 from app.audit.logger import InMemoryAuditLogger
@@ -248,7 +247,6 @@ class AppContainer:
             else _UnavailableStkQueryClient()
         )
         return RecoveryInvestigationService(
-            approvals=PostgresApprovalRepository(session_factory),
             evidence=evidence,
             cases=PostgresRecoveryCaseRepository(session_factory, trusted_operator_issuers=trusted),
             operations=PostgresRecoveryOperationRepository(

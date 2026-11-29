@@ -148,7 +148,6 @@ def _build(sessions: sessionmaker[Session], client: Any, *, cooldown: float = 0)
         "opener": RecoveryCaseService(evidence, cases),
         "client": client,
         "service": RecoveryInvestigationService(
-            approvals=approvals,
             evidence=evidence,
             cases=cases,
             operations=operations,

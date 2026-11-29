@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import json
 import threading
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -38,11 +39,12 @@ from app.payments.recovery_cases import PostgresRecoveryCaseRepository, Recovery
 from app.payments.recovery_operations import (
     PostgresRecoveryOperationRepository,
     RecoveryInvestigationService,
+    RecoveryOperationRecord,
 )
 from app.payments.stk_query_evidence import StkQueryEvidenceService
 from app.services.payment_service import PaymentService
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import verified_human
 from tests.integration.test_recovery_operations import (
@@ -136,7 +138,6 @@ def _stores(sessions: sessionmaker[Session], client: Any, *, cooldown: float = 0
         "opener": RecoveryCaseService(evidence, cases),
         "client": client,
         "service": RecoveryInvestigationService(
-            approvals=approvals,
             evidence=evidence,
             cases=cases,
             operations=operations,
@@ -894,3 +895,302 @@ def test_recovery_routes_are_not_reachable_from_mcp() -> None:
                 assert "recovery" not in node.module, path
             elif isinstance(node, ast.Import):
                 assert all("recovery" not in alias.name for alias in node.names), path
+
+
+# --- PR #17 review: scoped lookup (case-existence disclosure) --------------------------------
+
+
+def _capture_statements(engine: Engine) -> tuple[list[str], Callable[[], None]]:
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(" ".join(statement.split()))
+
+    event.listen(engine, "before_cursor_execute", record)
+    return statements, lambda: event.remove(engine, "before_cursor_execute", record)
+
+
+def _forbid_unscoped_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("scope must be resolved by the single scoped lookup")
+
+    monkeypatch.setattr(PostgresApprovalRepository, "list_decisions", forbidden)
+    monkeypatch.setattr(PostgresRecoveryCaseRepository, "get_case", forbidden)
+
+
+def test_unknown_and_out_of_scope_cases_use_the_same_scoped_query(
+    api: AppContainer,
+    stores: dict[str, Any],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    foreign_id, _ = _open_case(stores, approver_issuer=OTHER_ISSUER)
+    own_id, _ = _open_case(stores)
+    token = _token()
+    _forbid_unscoped_reads(monkeypatch)
+
+    for unknown, scoped_out in zip(
+        _requests(str(uuid4()), str(uuid4())), _requests(foreign_id, str(uuid4())), strict=True
+    ):
+        traces = []
+        for method, path, key in (unknown, scoped_out):
+            statements, stop = _capture_statements(engine)
+            try:
+                response = _call(api, method, path, token=token, key=key)
+            finally:
+                stop()
+            assert response.status_code == 404 and response.json() == NOT_FOUND, path
+            traces.append(statements)
+        # Same statements in the same order: one scoped lookup and nothing else. This
+        # equalizes the database work; it does not claim constant-time SQL execution.
+        assert traces[0] == traces[1], traces
+        assert len(traces[0]) == 1, traces[0]
+        assert "approval_decisions" in traces[0][0] and "EXISTS" in traces[0][0].upper()
+
+    assert _call(api, "GET", f"{BASE}/{own_id}", token=token).status_code == 200
+    assert stores["client"].calls == []
+
+
+def _insert_decision(engine: Engine, case_id: str, **values: str) -> None:
+    columns = {
+        "decision": "approve",
+        "principal_type": "human",
+        "authentication_method": "oidc_jwks",
+        **values,
+    }
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO approval_decisions (decision_id, approval_id, payload_hash,"
+                " reviewer_issuer, reviewer_subject, decision, principal_type,"
+                " authentication_method, reviewer_roles, decided_at)"
+                " SELECT :id, c.approval_id, c.payload_hash, :issuer, :subject, :decision,"
+                " :principal, :method, CAST('[\"approver\"]' AS jsonb), clock_timestamp()"
+                " FROM payment_recovery_cases c WHERE c.case_id = :case"
+            ),
+            {
+                "id": str(uuid4()),
+                "issuer": ISSUER,
+                "subject": f"late-{uuid4()}",
+                "decision": columns["decision"],
+                "principal": columns["principal_type"],
+                "method": columns["authentication_method"],
+                "case": case_id,
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [
+        {"decision": "reject"},
+        {"principal_type": "application"},
+        {"authentication_method": "static_token"},
+    ],
+    ids=["reject", "application", "static-token"],
+)
+def test_only_verified_human_approvals_grant_scope(
+    api: AppContainer, stores: dict[str, Any], engine: Engine, decision: dict[str, str]
+) -> None:
+    case_id, _ = _open_case(stores, approver_issuer=OTHER_ISSUER)
+    # A same-issuer decision that is not a verified-human approval never grants scope.
+    _insert_decision(engine, case_id, **decision)
+
+    for method, path, key in _requests(case_id, str(uuid4())):
+        response = _call(api, method, path, token=_token(), key=key)
+        assert response.status_code == 404 and response.json() == NOT_FOUND, path
+    assert stores["client"].calls == []
+
+
+# --- PR #17 review: free-text disclosure -----------------------------------------------------
+
+NOTE_SECRET = "note-secret-Bearer-eyJfakecredential"
+RATIONALE_SECRET = "rationale-secret-consumer-key-fake"
+NESTED_SECRET = "nested-secret-provider-diagnostic"
+EVENT_FIELDS = {
+    "event_id",
+    "sequence",
+    "event_type",
+    "actor_type",
+    "actor_issuer",
+    "actor_subject",
+    "actor_authentication_method",
+    "from_status",
+    "to_status",
+    "has_note",
+    "details",
+    "recorded_at",
+}
+
+
+def _event_rows(engine: Engine, case_id: str) -> list[tuple[Any, ...]]:
+    with engine.connect() as connection:
+        return [
+            tuple(row)
+            for row in connection.execute(
+                text(
+                    "SELECT event_type, note, details FROM payment_recovery_case_events"
+                    " WHERE case_id = :c ORDER BY sequence"
+                ),
+                {"c": case_id},
+            )
+        ]
+
+
+def _insert_event_with_nested_text(engine: Engine, case_id: str) -> None:
+    """Append an event whose details carry arbitrary nested text (as a future writer might)."""
+
+    details = {
+        "closure_decision": "investigation_complete",
+        "extra": {"nested": NESTED_SECRET},
+        "opening_reason": {"text": NESTED_SECRET},
+    }
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO payment_recovery_case_events (event_id, case_id, sequence,"
+                " event_type, actor_type, actor_issuer, actor_subject,"
+                " actor_authentication_method, details, recorded_at)"
+                " SELECT :id, CAST(:c AS varchar), max(sequence) + 1, 'note_recorded', 'operator',"
+                " :iss,"
+                " 'note-author', 'oidc_jwks', CAST(:details AS jsonb), clock_timestamp()"
+                " FROM payment_recovery_case_events WHERE case_id = :c"
+            ),
+            {"id": str(uuid4()), "c": case_id, "iss": ISSUER, "details": json.dumps(details)},
+        )
+
+
+def test_notes_rationales_and_detail_text_are_not_returned(
+    api: AppContainer, stores: dict[str, Any], engine: Engine
+) -> None:
+    case_id, _ = _open_case(stores)
+    operator = verified_human("note-author", issuer=ISSUER)
+    stores["cases"].record_note(case_id, operator=operator, note=NOTE_SECRET)
+    stores["cases"].close_case(
+        case_id, operator=operator, decision="investigation_complete", rationale=RATIONALE_SECRET
+    )
+    _insert_event_with_nested_text(engine, case_id)
+
+    response = _call(api, "GET", f"{BASE}/{case_id}", token=_token())
+    refused = _investigate(api, case_id, "after-close")
+
+    assert response.status_code == 200
+    assert refused.status_code == 409
+    assert set(refused.json()) == {"status", "allowed", "reason"}
+    for secret in (NOTE_SECRET, RATIONALE_SECRET, NESTED_SECRET):
+        assert secret not in response.text
+        assert secret not in refused.text
+
+    history = response.json()["history"]
+    for item in history:
+        assert set(item) == EVENT_FIELDS
+    assert [item["event_type"] for item in history] == [
+        "opened",
+        "note_recorded",
+        "closed",
+        "note_recorded",
+    ]
+    opened, noted = history[0], history[1]
+    assert opened["has_note"] is False and set(opened["details"]) == {"opening_reason"}
+    assert noted["has_note"] is True and noted["actor_subject"] == "note-author"
+    assert history[-1]["has_note"] is False
+    closed = next(item for item in history if item["to_status"] == "closed")
+    assert closed["has_note"] is True
+    assert closed["details"] == {"closure_decision": "investigation_complete"}
+    assert (closed["actor_issuer"], closed["actor_subject"]) == (ISSUER, "note-author")
+    assert closed["from_status"] and closed["recorded_at"]
+    assert history[-1]["details"] == {"closure_decision": "investigation_complete"}
+
+    # The append-only database history keeps the complete original text.
+    rows = _event_rows(engine, case_id)
+    notes = [row[1] for row in rows]
+    assert NOTE_SECRET in notes and RATIONALE_SECRET in notes
+    assert rows[-1][2]["extra"] == {"nested": NESTED_SECRET}
+
+
+def test_operation_and_assessment_serialization_is_an_allowlist() -> None:
+    from app.operator import recovery_routes
+
+    now = datetime.now(UTC)
+    injected_assessment: dict[str, Any] = {
+        "outcome": "unresolved_provider_evidence",
+        "correlation_status": "correlated",
+        "conflict_reasons": ["identity_mismatch", f"free text {NESTED_SECRET}"],
+        "uncertainty_reasons": [],
+        "notes": [f"Operator wrote: {NESTED_SECRET}"],
+        "reported_results": [
+            {
+                "evidence_id": "e-1",
+                "sequence": 1,
+                "source": "provider_stk_push_query",
+                "result_code": "1032",
+                "classification": "reported_cancelled",
+                "raw": NESTED_SECRET,
+            }
+        ],
+        "evidence": [
+            {
+                "evidence_id": "e-1",
+                "sequence": 1,
+                "evidence_type": "provider_query_result",
+                "evidence_source": "provider_stk_push_query",
+                "role": "reported_result",
+                "observation_key": NESTED_SECRET,
+            }
+        ],
+        "evidence_through_sequence": 1,
+        "verification_status": "not_verified",
+        "verification_reasons": ["verification_policy_not_established"],
+        "diagnostic": NESTED_SECRET,
+        "completion_established": True,
+    }
+    operation = RecoveryOperationRecord(
+        operation_id="op-1",
+        case_id="case-1",
+        attempt_id="attempt-1",
+        claim_id="claim-1",
+        operation_key="key-1",
+        operation_type="provider_status_query",
+        status="recorded",
+        requested_by_issuer=ISSUER,
+        requested_by_subject="operator-1",
+        requested_by_display_name=NESTED_SECRET,
+        requested_by_authentication_method="oidc_jwks",
+        dispatched=True,
+        evidence_id="e-1",
+        failure_reason=NESTED_SECRET,
+        result={
+            "query": {
+                "transport": "ok",
+                "request_acceptance": "accepted",
+                "provider_result": "reported_cancelled",
+                "identity_matches": True,
+                "reasons": ["ok", f"{NESTED_SECRET} after 3s"],
+                "payload": {"ResultDesc": NESTED_SECRET},
+            },
+            "evidence_id": "e-1",
+            "evidence_type": "provider_query_result",
+            "correlated": True,
+            "assessment": injected_assessment,
+            "exception": NESTED_SECRET,
+        },
+        requested_at=now,
+        finished_at=now,
+    )
+
+    serialized = recovery_routes._operation(operation)  # noqa: SLF001
+    assessment = recovery_routes._assessment(injected_assessment)  # noqa: SLF001
+
+    assert NESTED_SECRET not in repr(serialized) and NESTED_SECRET not in repr(assessment)
+    assert "ResultDesc" not in repr(serialized) and "observation_key" not in repr(assessment)
+    assert assessment["conflict_reasons"] == ["identity_mismatch"]
+    assert assessment["notes"] == []
+    assert assessment["evidence"][0]["evidence_id"] == "e-1"
+    assert assessment["reported_results"][0]["result_code"] == "1032"
+    assert assessment["completion_established"] is False
+    assert "diagnostic" not in assessment
+    assert serialized["result"]["query"]["reasons"] == ["ok"]
+    assert serialized["result"]["evidence_id"] == "e-1"
+    assert serialized["result"]["correlated"] is True
+    assert serialized["result"]["assessment"]["conflict_reasons"] == ["identity_mismatch"]
+    assert serialized["failure_reason"] == "unrecognized"

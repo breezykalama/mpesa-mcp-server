@@ -22,7 +22,9 @@ query, the routes return 503; there is no in-memory fallback.
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Any
+import re
+from collections.abc import Mapping
+from typing import Annotated, Any, get_args
 
 from fastapi import APIRouter, Depends, Header, status
 from fastapi.encoders import jsonable_encoder
@@ -37,6 +39,8 @@ from app.infrastructure.health import InfrastructureUnavailableError
 from app.observability.tracing import get_correlation_id
 from app.payments.execution_evidence import ExecutionAttemptNotFoundError
 from app.payments.recovery_cases import (
+    ClosureDecision,
+    OpeningReason,
     RecoveryCaseEventRecord,
     RecoveryCaseNotFoundError,
     RecoveryCaseRecord,
@@ -60,6 +64,19 @@ PAYMENT_EXECUTION_NOT_PERFORMED = "not_performed"
 IDEMPOTENCY_KEY_PATTERN = rf"^[A-Za-z0-9._:\-]{{1,{MAX_OPERATION_KEY_LENGTH}}}$"
 NOT_FOUND_REASON = "Recovery case not found."
 
+# Serialization is an explicit allowlist. Free text (notes, closure rationales, display
+# names, provider descriptions, exception text) is never returned; stored JSON is re-read
+# field by field and only machine codes, identifiers, numbers and booleans survive.
+_CODE = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
+FAILURE_REASONS = frozenset(
+    {"attempt_not_queryable", "evidence_recording_unavailable", "unexpected_error"}
+)
+_DETAIL_VOCABULARIES: dict[str, frozenset[str]] = {
+    "opening_reason": frozenset(get_args(OpeningReason)),
+    "closure_decision": frozenset(get_args(ClosureDecision)),
+}
+_IDENTITY_DETAILS = ("assignee_issuer", "assignee_subject")
+
 Operator = Annotated[OperatorPrincipal, Depends(require_approver)]
 Container = Annotated[AppContainer, Depends(get_app_container)]
 
@@ -80,8 +97,8 @@ def inspect_recovery_case(case_id: str, operator: Operator, container: Container
         content=jsonable_encoder(
             {
                 "case": _case(inspection.case),
-                "opening_assessment": inspection.opening_assessment,
-                "current_assessment": inspection.current_assessment_snapshot,
+                "opening_assessment": _assessment(inspection.opening_assessment),
+                "current_assessment": _assessment(inspection.current_assessment_snapshot),
                 "assessment_changed": inspection.assessment_changed,
                 "history": [_event(event) for event in inspection.events],
                 "operations": [_operation(op) for op in inspection.operations],
@@ -124,7 +141,7 @@ def request_recovery_investigation(
                 "case_id": case_id,
                 "operation": _operation(result.operation),
                 "dispatched_now": result.dispatched_now,
-                "assessment": assessment_snapshot(result.assessment),
+                "assessment": _assessment(assessment_snapshot(result.assessment)),
                 **_non_executing(),
             }
         ),
@@ -192,10 +209,28 @@ def _event(event: RecoveryCaseEventRecord) -> dict[str, Any]:
         "actor_authentication_method": event.actor_authentication_method,
         "from_status": event.from_status,
         "to_status": event.to_status,
-        "note": event.note,
-        "details": event.details,
+        "has_note": bool(event.note),
+        "details": _event_details(event.details),
         "recorded_at": event.recorded_at,
     }
+
+
+def _event_details(details: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Only known structured detail keys; anything else (including nested text) is dropped."""
+
+    safe: dict[str, Any] = {}
+    if not isinstance(details, Mapping):
+        return safe
+    for key, vocabulary in _DETAIL_VOCABULARIES.items():
+        value = details.get(key)
+        if isinstance(value, str) and value in vocabulary:
+            safe[key] = value
+    for key in _IDENTITY_DETAILS:
+        # Set from the verified operator identity, never from operator-entered text.
+        value = details.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 512:
+            safe[key] = value
+    return safe
 
 
 def _operation(operation: RecoveryOperationRecord) -> dict[str, Any]:
@@ -204,7 +239,7 @@ def _operation(operation: RecoveryOperationRecord) -> dict[str, Any]:
         "case_id": operation.case_id,
         "attempt_id": operation.attempt_id,
         "operation_type": operation.operation_type,
-        "idempotency_key": operation.operation_key,
+        "idempotency_key": _code(operation.operation_key),
         "status": operation.status,
         "requested_by": {
             "issuer": operation.requested_by_issuer,
@@ -213,11 +248,101 @@ def _operation(operation: RecoveryOperationRecord) -> dict[str, Any]:
         },
         "dispatched": operation.dispatched,
         "evidence_id": operation.evidence_id,
-        "failure_reason": operation.failure_reason,
-        "result": operation.result,
+        "failure_reason": _failure_reason(operation.failure_reason),
+        "result": _operation_result(operation.result),
         "requested_at": operation.requested_at,
         "finished_at": operation.finished_at,
     }
+
+
+def _failure_reason(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return value if value in FAILURE_REASONS else "unrecognized"
+
+
+def _operation_result(result: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(result, Mapping):
+        return None
+    query = result.get("query")
+    query = query if isinstance(query, Mapping) else {}
+    return {
+        "query": {
+            "transport": _code(query.get("transport")),
+            "request_acceptance": _code(query.get("request_acceptance")),
+            "provider_result": _code(query.get("provider_result")),
+            "identity_matches": _flag(query.get("identity_matches")),
+            "reasons": _codes(query.get("reasons")),
+        },
+        "evidence_id": _code(result.get("evidence_id")),
+        "evidence_type": _code(result.get("evidence_type")),
+        "correlated": _flag(result.get("correlated")),
+        "assessment": _assessment(result.get("assessment")),
+        "completion_established": False,
+        "settlement_confirmed": False,
+    }
+
+
+def _assessment(snapshot: Any) -> dict[str, Any]:
+    """Re-read an assessment snapshot (live or stored JSON) through a field allowlist."""
+
+    data = snapshot if isinstance(snapshot, Mapping) else {}
+    return {
+        "outcome": _code(data.get("outcome")),
+        "correlation_status": _code(data.get("correlation_status")),
+        "conflict_reasons": _codes(data.get("conflict_reasons")),
+        "uncertainty_reasons": _codes(data.get("uncertainty_reasons")),
+        "notes": _codes(data.get("notes")),
+        "reported_results": [
+            {
+                "evidence_id": _code(item.get("evidence_id")),
+                "sequence": _count(item.get("sequence")),
+                "source": _code(item.get("source")),
+                "result_code": _code(item.get("result_code")),
+                "classification": _code(item.get("classification")),
+            }
+            for item in _mappings(data.get("reported_results"))
+        ],
+        "evidence": [
+            {
+                "evidence_id": _code(item.get("evidence_id")),
+                "sequence": _count(item.get("sequence")),
+                "evidence_type": _code(item.get("evidence_type")),
+                "evidence_source": _code(item.get("evidence_source")),
+                "role": _code(item.get("role")),
+            }
+            for item in _mappings(data.get("evidence"))
+        ],
+        "evidence_through_sequence": _count(data.get("evidence_through_sequence")),
+        "verification_status": _code(data.get("verification_status")),
+        "verification_reasons": _codes(data.get("verification_reasons")),
+        "completion_established": False,
+        "settlement_confirmed": False,
+    }
+
+
+def _code(value: Any) -> str | None:
+    return value if isinstance(value, str) and _CODE.fullmatch(value) else None
+
+
+def _codes(values: Any) -> list[str]:
+    if not isinstance(values, list | tuple):
+        return []
+    return [value for value in values if _code(value) is not None]
+
+
+def _count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _flag(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _mappings(values: Any) -> list[Mapping[str, Any]]:
+    if not isinstance(values, list | tuple):
+        return []
+    return [value for value in values if isinstance(value, Mapping)]
 
 
 # --- Errors ---------------------------------------------------------------------------------

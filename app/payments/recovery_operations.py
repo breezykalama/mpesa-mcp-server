@@ -40,14 +40,12 @@ from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select, update
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.approvals.postgres_repository import (
     STORAGE_UNAVAILABLE_MESSAGE,
-    ApprovalRequestNotFoundError,
-    PostgresApprovalRepository,
     _begin_locked_transaction,
 )
 from app.approvals.reviewer import VerifiedReviewer, normalize_trusted_issuers
@@ -68,6 +66,7 @@ from app.payments.recovery_cases import (
     RecoveryCaseNotFoundError,
     RecoveryCaseRecord,
     RecoveryCaseTransitionError,
+    _to_case,
     assessment_snapshot,
 )
 from app.payments.stk_query_evidence import (
@@ -76,7 +75,11 @@ from app.payments.stk_query_evidence import (
     queryable_checkout_request_id,
 )
 from app.storage.database import SessionFactory
-from app.storage.models import PaymentRecoveryCaseModel, PaymentRecoveryOperationModel
+from app.storage.models import (
+    ApprovalDecisionModel,
+    PaymentRecoveryCaseModel,
+    PaymentRecoveryOperationModel,
+)
 
 OperationStatus = Literal["requested", "recorded", "failed", "uncertain"]
 FinishedStatus = Literal["recorded", "failed", "uncertain"]
@@ -313,6 +316,36 @@ class PostgresRecoveryOperationRepository:
         except SQLAlchemyError as exc:
             raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
 
+    def get_case_in_scope(self, case_id: str, *, issuer: str) -> RecoveryCaseRecord | None:
+        """Return the case only if a verified-human approval from ``issuer`` authorized it.
+
+        Existence and scope are resolved together in one statement: the case row is
+        returned only when its own approval (bound by ``approval_id`` and
+        ``payload_hash``) has an ``approve`` decision from a human authenticated via
+        ``oidc_jwks`` whose issuer is ``issuer``. Unknown and out-of-scope cases both
+        yield ``None`` through the same query, with no extra lookup for either. This
+        equalizes the database work; it does not make SQL execution constant-time.
+        """
+
+        authorized = exists().where(
+            ApprovalDecisionModel.approval_id == PaymentRecoveryCaseModel.approval_id,
+            ApprovalDecisionModel.payload_hash == PaymentRecoveryCaseModel.payload_hash,
+            ApprovalDecisionModel.decision == "approve",
+            ApprovalDecisionModel.principal_type == "human",
+            ApprovalDecisionModel.authentication_method == "oidc_jwks",
+            ApprovalDecisionModel.reviewer_issuer == issuer,
+        )
+        try:
+            with self._session_factory() as session:
+                model = session.scalars(
+                    select(PaymentRecoveryCaseModel).where(
+                        PaymentRecoveryCaseModel.case_id == case_id, authorized
+                    )
+                ).one_or_none()
+                return None if model is None else _to_case(model)
+        except SQLAlchemyError as exc:
+            raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
+
     def list_operations(self, case_id: str) -> tuple[RecoveryOperationRecord, ...]:
         try:
             with self._session_factory() as session:
@@ -374,14 +407,12 @@ class RecoveryInvestigationService:
     def __init__(
         self,
         *,
-        approvals: PostgresApprovalRepository,
         evidence: PostgresExecutionEvidenceRepository,
         cases: PostgresRecoveryCaseRepository,
         operations: PostgresRecoveryOperationRepository,
         status_queries: StkQueryEvidenceService,
         trusted_operator_issuers: frozenset[str] | set[str] | None = None,
     ) -> None:
-        self._approvals = approvals
         self._evidence = evidence
         self._cases = cases
         self._operations = operations
@@ -512,9 +543,10 @@ class RecoveryInvestigationService:
     def _case_and_attempt(
         self, case_id: str, actor: VerifiedReviewer
     ) -> tuple[RecoveryCaseRecord, ExecutionAttemptRecord]:
-        case = self._cases.get_case(case_id)
-        if case is None or actor.issuer not in self._case_scope(case):
-            # Same answer for unknown and out-of-scope cases: no existence disclosure.
+        # Existence and organizational scope are resolved by one scoped query, so unknown
+        # and out-of-scope cases take the same path and get the same answer.
+        case = self._operations.get_case_in_scope(case_id, issuer=actor.issuer)
+        if case is None:
             raise RecoveryCaseNotFoundError("Recovery case not found.")
         attempt = self._evidence.get_attempt(case.claim_id)
         if attempt is None or (
@@ -524,27 +556,6 @@ class RecoveryInvestigationService:
         ) != (case.attempt_id, case.approval_id, case.payload_hash):
             raise ExecutionAttemptNotFoundError("Recovery case attempt not found.")
         return case, attempt
-
-    def _case_scope(self, case: RecoveryCaseRecord) -> frozenset[str]:
-        """The case's organizational scope, from persisted approval data only.
-
-        The issuers of the verified-human (``oidc_jwks``) *approve* decisions recorded
-        for the case's payment approval. Every executed claim required at least one such
-        decision (E1 quorum), and decisions are append-only. The operator's own issuer
-        is never assumed to own a case.
-        """
-
-        try:
-            decisions = self._approvals.list_decisions(case.approval_id)
-        except ApprovalRequestNotFoundError:
-            return frozenset()
-        return frozenset(
-            d.reviewer_issuer
-            for d in decisions
-            if d.decision == "approve"
-            and d.principal_type == "human"
-            and d.authentication_method == "oidc_jwks"
-        )
 
     def _assess(self, attempt: ExecutionAttemptRecord, claim_id: str) -> FinancialOutcomeAssessment:
         return assess_financial_outcome(attempt, self._evidence.list_evidence(claim_id))
