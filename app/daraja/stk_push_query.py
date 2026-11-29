@@ -62,14 +62,18 @@ ProviderReportedResult = Literal[
 SENSITIVE_RESPONSE_KEYS = frozenset(
     {
         "access_token",
-        "Password",
+        "authorization",
         "password",
-        "SecurityCredential",
-        "securityCredential",
-        "Passkey",
         "passkey",
+        "consumer_key",
+        "consumer_secret",
+        "securitycredential",
     }
 )
+"""Credential-bearing keys, compared case-insensitively at every nesting level."""
+CORE_FIELDS = ("CheckoutRequestID", "MerchantRequestID", "ResponseCode", "ResultCode")
+"""Fields whose malformation makes a response unusable (no acceptance, no result)."""
+ERROR_FIELDS = ("errorCode", "errorMessage")
 
 
 class StkPushQueryResult(BaseModel):
@@ -114,13 +118,30 @@ def transport_failure(
 
 
 def redact_provider_payload(payload: object) -> dict[str, object] | None:
-    """Return a shallow copy of a JSON object without credential-bearing keys."""
+    """Return a redacted deep copy of a JSON object; the input is never modified.
+
+    Keys in ``SENSITIVE_RESPONSE_KEYS`` (case-insensitive) are removed from every
+    dictionary, including those nested in dictionaries and lists. Other values are
+    kept so the response stays usable for investigation.
+    """
 
     if not isinstance(payload, dict):
         return None
-    return {
-        str(key): value for key, value in payload.items() if str(key) not in SENSITIVE_RESPONSE_KEYS
-    }
+    redacted = _redact(payload)
+    assert isinstance(redacted, dict)
+    return redacted
+
+
+def _redact(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            str(key): _redact(item)
+            for key, item in value.items()
+            if str(key).lower() not in SENSITIVE_RESPONSE_KEYS
+        }
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    return value
 
 
 def interpret_stk_push_query_response(
@@ -145,17 +166,20 @@ def interpret_stk_push_query_response(
             reasons=tuple(reasons),
         )
 
+    malformed: set[str] = set()
+
     def text(name: str) -> str | None:
         value = payload.get(name)
         if value is None:
             return None
-        if isinstance(value, bool):
-            reasons.append(f"malformed_{name}")
-            return None
-        if isinstance(value, int):
+        if isinstance(value, str) and value != "":
+            return value
+        if isinstance(value, int) and not isinstance(value, bool):
             return str(value)
-        if isinstance(value, str):
-            return value if value != "" else None
+        if isinstance(value, str) and name not in ERROR_FIELDS:
+            return None  # an empty informational field is treated as absent
+        # Present but unusable (wrong type, or an empty error field): never guessed.
+        malformed.add(name)
         reasons.append(f"malformed_{name}")
         return None
 
@@ -171,7 +195,11 @@ def interpret_stk_push_query_response(
     }
 
     acceptance: RequestAcceptance
-    if fields["error_code"] is not None or fields["error_message"] is not None:
+    if malformed & {*CORE_FIELDS, *ERROR_FIELDS}:
+        # A malformed core or error field makes the whole response unusable.
+        acceptance = "unknown"
+        reasons.append("malformed_response")
+    elif fields["error_code"] is not None or fields["error_message"] is not None:
         acceptance = "rejected"
         reasons.append("provider_error_response")
     elif fields["response_code"] == QUERY_ACCEPTED_CODE and transport == "completed":

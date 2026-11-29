@@ -6,6 +6,7 @@ All HTTP is mocked; no live Daraja endpoint is called and no payment is initiate
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import logging
 import re
@@ -21,6 +22,7 @@ from app.daraja.stk_push_query import (
     STK_PUSH_QUERY_PATH,
     StkPushQueryResult,
     interpret_stk_push_query_response,
+    redact_provider_payload,
 )
 from app.payments.provider_verification import (
     SOURCE_CAPABILITIES,
@@ -556,16 +558,12 @@ def test_mapping_never_invents_identifiers() -> None:
     assert observation.settlement_id is None
 
 
-def test_mismatched_query_observation_does_not_correlate() -> None:
+def test_mismatched_query_produces_no_observation_to_correlate() -> None:
     body = {**ACCEPTED, "CheckoutRequestID": "ws_CO_other", "ResultCode": "0"}
     result = interpret_stk_push_query_response(CHECKOUT, http_status=200, payload=body)
 
-    observation = stk_query_observation(result, binding=BINDING)
-
-    assert observation is not None
-    assert observation.checkout_request_id == "ws_CO_other"
-    assert correlate_observation(observation, [CONTEXT]).status != "correlated"
-    assert assess_attempt_correlation(CONTEXT, [observation]).status == "conflicting"
+    assert stk_query_observation(result, binding=BINDING) is None
+    assert "checkout_request_id_mismatch" in result.reasons
 
 
 @pytest.mark.parametrize(
@@ -579,3 +577,168 @@ def test_mismatched_query_observation_does_not_correlate() -> None:
 )
 def test_unaccepted_queries_produce_no_observation(result: StkPushQueryResult) -> None:
     assert stk_query_observation(result) is None
+
+
+# --- Finding A: strict acceptance ---------------------------------------------------------
+
+
+def _interpret(**overrides: Any) -> StkPushQueryResult:
+    return interpret_stk_push_query_response(
+        CHECKOUT, http_status=200, payload={**ACCEPTED, "ResultCode": "0", **overrides}
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"errorCode": {"code": "500.001.1001"}},
+        {"errorCode": ["500.001.1001"]},
+        {"errorCode": True},
+        {"errorCode": ""},
+        {"errorMessage": {"text": "In progress"}},
+        {"errorMessage": ""},
+        {"CheckoutRequestID": {"id": CHECKOUT}},
+        {"MerchantRequestID": [MERCHANT]},
+        {"ResponseCode": {"code": "0"}},
+        {"ResponseCode": False},
+        {"ResultCode": {"code": "0"}},
+    ],
+    ids=[
+        "errorCode-object",
+        "errorCode-list",
+        "errorCode-bool",
+        "errorCode-empty",
+        "errorMessage-object",
+        "errorMessage-empty",
+        "checkout-object",
+        "merchant-list",
+        "responsecode-object",
+        "responsecode-bool",
+        "resultcode-object",
+    ],
+)
+def test_malformed_fields_prevent_acceptance(overrides: dict[str, Any]) -> None:
+    result = _interpret(**overrides)
+
+    assert result.request_acceptance != "accepted"
+    assert result.provider_result != "reported_success"
+    assert result.provider_result == "not_reported"
+    assert any(reason.startswith("malformed_") for reason in result.reasons)
+    assert stk_query_observation(result) is None
+    _assert_never_completion(result)
+
+
+def test_error_free_well_formed_response_is_still_interpreted() -> None:
+    result = _interpret(ResultDesc="Processed")
+
+    assert result.request_acceptance == "accepted"
+    assert result.provider_result == "reported_success"
+    assert not any(reason.startswith("malformed_") for reason in result.reasons)
+
+
+def test_malformed_descriptions_are_recorded_but_do_not_block() -> None:
+    result = _interpret(ResultDesc={"text": "Processed"}, ResponseDescription=["ok"])
+
+    assert result.request_acceptance == "accepted"
+    assert {"malformed_ResultDesc", "malformed_ResponseDescription"} <= set(result.reasons)
+    assert result.result_description is None
+
+
+# --- Finding B: no cross-payment mapping ---------------------------------------------------
+
+
+OTHER_CONTEXT = AttemptCorrelationContext(
+    binding=AttemptBinding(
+        attempt_id="attempt-2", claim_id="claim-2", approval_id="approval-2", payload_hash="b" * 64
+    ),
+    identity=ProviderIdentity(),
+    checkout_request_ids=frozenset({"ws_CO_other"}),
+    merchant_request_ids=frozenset({MERCHANT}),
+)
+
+
+@pytest.mark.parametrize("returned", ["ws_CO_other", None], ids=["other-checkout", "missing"])
+def test_identity_mismatched_query_produces_no_observation(returned: str | None) -> None:
+    payload = {**ACCEPTED, "ResultCode": "0"}
+    payload.pop("CheckoutRequestID")
+    if returned is not None:
+        payload["CheckoutRequestID"] = returned
+    result = interpret_stk_push_query_response(CHECKOUT, http_status=200, payload=payload)
+
+    assert result.identity_matches is False
+    assert stk_query_observation(result) is None
+    assert stk_query_observation(result, binding=BINDING) is None
+    reason = "checkout_request_id_mismatch" if returned else "checkout_request_id_absent"
+    assert reason in result.reasons
+    assert result.checkout_request_id == returned
+    assert result.requested_checkout_request_id == CHECKOUT
+
+
+def test_query_for_one_payment_cannot_correlate_with_another() -> None:
+    payload = {**ACCEPTED, "CheckoutRequestID": "ws_CO_other", "ResultCode": "0"}
+    result = interpret_stk_push_query_response(CHECKOUT, http_status=200, payload=payload)
+
+    observation = stk_query_observation(result)
+
+    assert observation is None
+    # The returned ID belongs to OTHER_CONTEXT, yet nothing can be correlated to it.
+    assert assess_attempt_correlation(OTHER_CONTEXT, []).status == "unresolved"
+
+
+def test_matching_query_maps_to_the_expected_observation() -> None:
+    result = _interpret()
+
+    observation = stk_query_observation(result, binding=BINDING)
+
+    assert observation is not None
+    assert observation.checkout_request_id == CHECKOUT
+    assert observation.binding == BINDING
+    assert correlate_observation(observation, [CONTEXT]).status == "correlated"
+    assert correlate_observation(observation, [CONTEXT]).eligibility.eligible is False
+
+
+# --- Finding C: recursive redaction ---------------------------------------------------------
+
+
+NESTED_SECRETS: dict[str, Any] = {
+    **ACCEPTED,
+    "ResultCode": "0",
+    "debug": {
+        "access_token": "sandbox-token",
+        "Password": "consumer-secret",
+        "trace": [
+            {"AUTHORIZATION": "Bearer sandbox-token", "step": "oauth"},
+            {"Consumer_Key": "consumer-key", "consumer_secret": "consumer-secret"},
+            ["list-entry", {"PassKey": "passkey"}],
+        ],
+    },
+    "items": [{"securityCredential": "encrypted-credential", "name": "Amount", "value": 1}],
+}
+
+
+def test_nested_credentials_are_redacted_and_structure_kept() -> None:
+    original = copy.deepcopy(NESTED_SECRETS)
+
+    redacted = redact_provider_payload(NESTED_SECRETS)
+
+    assert NESTED_SECRETS == original  # input never modified
+    assert redacted is not None
+    assert redacted["CheckoutRequestID"] == CHECKOUT
+    assert redacted["debug"] == {
+        "trace": [{"step": "oauth"}, {}, ["list-entry", {}]],
+    }
+    assert redacted["items"] == [{"name": "Amount", "value": 1}]
+    assert redact_provider_payload(NESTED_SECRETS) == redacted  # deterministic
+
+
+def test_nested_credentials_never_reach_results_or_logs(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    recorders = [Recorder(_respond(**NESTED_SECRETS)), Recorder(_respond(500, **NESTED_SECRETS))]
+
+    results = [_client(recorder).query_stk_push_status(CHECKOUT) for recorder in recorders]
+
+    rendered = " ".join(result.model_dump_json() for result in results)
+    logged = " ".join(f"{record.getMessage()} {record.__dict__}" for record in caplog.records)
+    for value in (*SECRET_VALUES, "encrypted-credential", "Bearer sandbox-token"):
+        assert value not in rendered
+        assert value not in logged

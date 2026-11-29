@@ -26,16 +26,22 @@ def stk_query_observation(
     identity: ProviderIdentity = _DARAJA_MPESA,
     binding: AttemptBinding | None = None,
 ) -> ProviderObservation | None:
-    """Return the query as an unverified observation, or ``None`` if nothing was reported.
+    """Return the query as an unverified observation, or ``None`` if it is unusable.
 
-    Transport failures and rejected or unrecognizable query responses are not provider
-    observations. The returned ``CheckoutRequestID`` is passed through unchanged, so a
-    mismatch with the requested or recorded identifier surfaces in correlation instead
-    of being corrected here. ``MerchantRequestID`` is included only if returned, and no
-    ``MpesaReceiptNumber`` is ever set.
+    Only an accepted query whose returned ``CheckoutRequestID`` exactly matches the
+    requested one is mapped; the identifier is never replaced or invented, and no
+    attempt binding is manufactured. ``MerchantRequestID`` is included only if returned,
+    and no ``MpesaReceiptNumber`` is ever set.
     """
 
-    if result.transport != "completed" or result.request_acceptance != "accepted":
+    if (
+        result.transport != "completed"
+        or result.request_acceptance != "accepted"
+        or result.identity_matches is not True
+    ):
+        # A missing or different CheckoutRequestID is never mapped: the response cannot
+        # be attributed to this payment, nor to the payment whose ID it carries. The
+        # interpreter result keeps the mismatch reason for diagnostics.
         return None
     return ProviderObservation(
         source=STK_PUSH_QUERY_SOURCE,
