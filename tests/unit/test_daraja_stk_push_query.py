@@ -504,7 +504,8 @@ def test_query_is_not_wired_into_any_workflow_or_interface() -> None:
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
         text = path.read_text(encoding="utf-8")
         # E2.3a: only the internal, unwired evidence service calls the query.
-        if path.name not in {"client.py", "stk_query_evidence.py"}:
+        # E2.3c.3: the container's fail-closed stand-in for mock Daraja clients.
+        if path.name not in {"client.py", "stk_query_evidence.py", "container.py"}:
             assert "query_stk_push_status" not in text, path
         if path.name not in {"stk_query_observation.py", "stk_query_evidence.py"}:
             assert "stk_query_observation" not in text, path

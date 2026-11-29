@@ -5,8 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from app.analytics.service import AnalyticsService
-from app.approvals.durable_decisions import DurableApprovalDecisionService
+from app.approvals.durable_decisions import (
+    DurableApprovalDecisionService,
+    trusted_reviewer_issuers_from_settings,
+)
 from app.approvals.durable_store import DurableApprovalStore
+from app.approvals.postgres_repository import PostgresApprovalRepository
 from app.approvals.repository import InMemoryApprovalRepository
 from app.approvals.service import ApprovalService
 from app.audit.logger import InMemoryAuditLogger
@@ -28,12 +32,20 @@ from app.callbacks.source_verifier import (
 )
 from app.config import Settings, allows_development_approval_authority, get_settings
 from app.daraja.client import DarajaClientProtocol, MockDarajaClient, RealDarajaClient
+from app.daraja.stk_push_query import StkPushQueryResult
 from app.observability.metrics import InMemoryMetricsRecorder
+from app.payments.execution_evidence import PostgresExecutionEvidenceRepository
 from app.payments.providers import (
     AirtelMoneyMockProvider,
     DarajaPaymentProvider,
     PaymentProviderProtocol,
 )
+from app.payments.recovery_cases import PostgresRecoveryCaseRepository
+from app.payments.recovery_operations import (
+    PostgresRecoveryOperationRepository,
+    RecoveryInvestigationService,
+)
+from app.payments.stk_query_evidence import StkQueryEvidenceService
 from app.policy.tool_policy import ToolPolicyEngine
 from app.rate_limit.limiter import InMemoryRateLimiter, RateLimiterProtocol, RedisRateLimiter
 from app.receipts.generator import ReceiptGenerator
@@ -89,6 +101,15 @@ class AppContainer:
     Non-executing: reaching quorum never initiates a payment. No live service receives
     it. See ``app.approvals.durable_decisions``.
     """
+    recovery_investigations: RecoveryInvestigationService | None = None
+    """Operator recovery inspection and read-only investigations (E2.3c.3).
+
+    Built only with ``STORAGE_MODE=postgres`` (no in-memory fallback). Used only by the
+    authenticated ``/api/v1/operator/recovery-cases`` routes; never initiates, retries
+    or completes a payment.
+    """
+    recovery_status_queries_available: bool = False
+    """``True`` only when the configured Daraja client can send an STK Push Query."""
 
     @classmethod
     def mock(cls, settings: Settings | None = None) -> AppContainer:
@@ -122,6 +143,11 @@ class AppContainer:
         )
         daraja_client = cls._create_daraja_client(resolved_settings)
         payment_provider = cls._create_payment_provider(resolved_settings, daraja_client)
+        recovery_investigations = (
+            cls._create_recovery_investigations(resolved_settings, session_factory, daraja_client)
+            if session_factory is not None
+            else None
+        )
         payment_policy = PaymentPolicy(max_stk_amount=resolved_settings.max_stk_amount)
         receipt_generator = ReceiptGenerator()
         approval_service = ApprovalService(
@@ -183,6 +209,10 @@ class AppContainer:
             ),
             durable_approval_store=durable_approval_store,
             durable_approval_decisions=durable_approval_decisions,
+            recovery_investigations=recovery_investigations,
+            recovery_status_queries_available=(
+                recovery_investigations is not None and isinstance(daraja_client, RealDarajaClient)
+            ),
         )
 
     @classmethod
@@ -201,6 +231,34 @@ class AppContainer:
         settings = get_settings()
         enforce_startup_safety(settings, check_dependencies=False)
         return cls.mock(settings=settings)
+
+    @staticmethod
+    def _create_recovery_investigations(
+        settings: Settings,
+        session_factory: SessionFactory,
+        daraja_client: DarajaClientProtocol,
+    ) -> RecoveryInvestigationService:
+        """Durable recovery services; trust comes only from the JWKS issuer setting."""
+
+        trusted = trusted_reviewer_issuers_from_settings(settings)
+        evidence = PostgresExecutionEvidenceRepository(session_factory)
+        query_client = (
+            daraja_client
+            if isinstance(daraja_client, RealDarajaClient)
+            else _UnavailableStkQueryClient()
+        )
+        return RecoveryInvestigationService(
+            approvals=PostgresApprovalRepository(session_factory),
+            evidence=evidence,
+            cases=PostgresRecoveryCaseRepository(session_factory, trusted_operator_issuers=trusted),
+            operations=PostgresRecoveryOperationRepository(
+                session_factory,
+                trusted_operator_issuers=trusted,
+                investigation_cooldown_seconds=settings.recovery_investigation_cooldown_seconds,
+            ),
+            status_queries=StkQueryEvidenceService(evidence, query_client),
+            trusted_operator_issuers=trusted,
+        )
 
     @staticmethod
     def _create_daraja_client(settings: Settings) -> DarajaClientProtocol:
@@ -313,3 +371,15 @@ def create_app_container() -> AppContainer:
     """Create the default application container from environment settings."""
 
     return AppContainer.from_environment()
+
+
+class _UnavailableStkQueryClient:
+    """Stand-in when the configured Daraja client cannot query (mock mode).
+
+    The recovery routes refuse investigations before reserving anything when
+    ``recovery_status_queries_available`` is false, so this is never called in practice;
+    if it were, it fails closed without any network call.
+    """
+
+    def query_stk_push_status(self, checkout_request_id: str) -> StkPushQueryResult:
+        raise RuntimeError("STK Push Query is not available with the configured Daraja client.")

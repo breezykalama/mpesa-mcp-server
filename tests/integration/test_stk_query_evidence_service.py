@@ -544,7 +544,13 @@ def test_service_is_not_wired_into_any_interface() -> None:
     module = "app.payments.stk_query_evidence"
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
         # E2.3c.2: the internal, unwired investigation service reuses this service.
-        if path.name in {"stk_query_evidence.py", "recovery_operations.py"}:
+        # E2.3c.3: the authenticated recovery API (container wiring and its routes).
+        if path.name in {
+            "stk_query_evidence.py",
+            "recovery_operations.py",
+            "container.py",
+            "recovery_routes.py",
+        }:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

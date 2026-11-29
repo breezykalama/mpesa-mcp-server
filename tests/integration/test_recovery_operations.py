@@ -912,7 +912,8 @@ def test_sqlite_migration_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 def test_recovery_operations_are_not_wired_anywhere() -> None:
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
-        if path.name == "recovery_operations.py":
+        # E2.3c.3: the authenticated recovery API (container wiring and its routes).
+        if path.name in {"recovery_operations.py", "container.py", "recovery_routes.py"}:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
