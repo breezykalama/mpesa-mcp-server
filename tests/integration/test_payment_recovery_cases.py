@@ -857,7 +857,8 @@ def test_sqlite_migration_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_recovery_cases_are_not_wired_anywhere(no_payment_or_query: list[str]) -> None:
     module = "app.payments.recovery_cases"
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
-        if path.name == "recovery_cases.py":
+        # E2.3c.2: the internal, unwired investigation service reuses the repository.
+        if path.name in {"recovery_cases.py", "recovery_operations.py"}:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

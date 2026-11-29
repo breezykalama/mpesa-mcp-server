@@ -543,7 +543,8 @@ def test_service_is_not_wired_into_any_interface() -> None:
     assert not any("stk" in name or "query" in name for name in AppContainer.__dataclass_fields__)
     module = "app.payments.stk_query_evidence"
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
-        if path.name == "stk_query_evidence.py":
+        # E2.3c.2: the internal, unwired investigation service reuses this service.
+        if path.name in {"stk_query_evidence.py", "recovery_operations.py"}:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
