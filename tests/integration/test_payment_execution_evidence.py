@@ -1190,7 +1190,13 @@ def test_evidence_is_not_exposed_to_agents_or_public_interfaces() -> None:
     for source in (REPOSITORY_ROOT / "app").rglob("*.py"):
         # E2.2a correlation is a pure internal reader of E2.1 record types; it is
         # scanned for exposure by its own tests.
-        if source.name in {"execution_evidence.py", "provider_verification.py"}:
+        # E2.3a: the STK query evidence service is also internal and unwired; its own
+        # test proves nothing in app/ imports it.
+        if source.name in {
+            "execution_evidence.py",
+            "provider_verification.py",
+            "stk_query_evidence.py",
+        }:
             continue
         tree = ast.parse(source.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

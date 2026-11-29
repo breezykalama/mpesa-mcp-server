@@ -26,11 +26,13 @@ as proof that no provider side effect occurred.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from secrets import compare_digest
-from typing import Literal, TypeVar, get_args
+from typing import Any, Literal, TypeVar, get_args
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
@@ -56,13 +58,20 @@ from app.storage.models import (
     PaymentExecutionEvidenceModel,
 )
 
-EvidenceType = Literal["submission_started", "outcome_unknown", "provider_response_observed"]
+EvidenceType = Literal[
+    "submission_started",
+    "outcome_unknown",
+    "provider_response_observed",
+    "provider_query_unresolved",
+]
 EvidenceSource = Literal[
     "execution_worker",
     "provider_initiation_response",
     "provider_callback",
     "provider_status_query",
+    "provider_stk_push_query",
 ]
+StkQueryEvidenceType = Literal["provider_response_observed", "provider_query_unresolved"]
 ProviderObservationSource = Literal[
     "provider_initiation_response",
     "provider_callback",
@@ -90,6 +99,15 @@ DEFAULT_PROVIDER = "daraja"
 DEFAULT_RAIL = "mpesa"
 MAX_OBSERVATION_KEY_LENGTH = 160
 CORRELATION_FIELDS = ("checkout_request_id", "merchant_request_id", "provider_transaction_id")
+STK_QUERY_SOURCE: EvidenceSource = "provider_stk_push_query"
+STK_QUERY_RESULT_FIELDS: dict[str, tuple[int, bool]] = {
+    "result_code": (32, True),
+    "result_description": (255, False),
+    "checkout_request_id": (128, True),
+    "merchant_request_id": (128, False),
+}
+"""Structured columns of an STK query result: (maximum length, required)."""
+"""E2.3a: evidence from our own authenticated STK Push Query (migration 0011)."""
 _T = TypeVar("_T")
 
 
@@ -123,6 +141,14 @@ class SubmissionNotStartedError(ExecutionEvidenceError):
 
 class ConflictingEvidenceError(ExecutionEvidenceError):
     """Raised when an observation key is reused with different content."""
+
+
+class QueryTargetMismatchError(ExecutionEvidenceError):
+    """Raised when an STK query did not target the attempt's own CheckoutRequestID.
+
+    The query was about another (or no established) request, so nothing is recorded
+    against this attempt.
+    """
 
 
 class InvalidEvidenceError(ExecutionEvidenceError):
@@ -168,6 +194,25 @@ class ExecutionEvidenceRecord(BaseModel):
     merchant_request_id: str | None
     provider_transaction_id: str | None
     recorded_at: datetime
+    provider_diagnostics: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class StkQueryEvidence:
+    """One STK Push Query outcome to append (built by ``StkQueryEvidenceService``).
+
+    ``provider_response_observed`` carries a correlated, provider-reported result code
+    and the attempt's ``CheckoutRequestID``; ``provider_query_unresolved`` carries no
+    identifiers or result code. Both keep the redacted outcome in ``diagnostics``.
+    Neither is verified, and neither establishes completion or settlement.
+    """
+
+    evidence_type: StkQueryEvidenceType
+    diagnostics: dict[str, Any]
+    result_code: str | None = None
+    result_description: str | None = None
+    checkout_request_id: str | None = None
+    merchant_request_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -318,6 +363,79 @@ class PostgresExecutionEvidenceRepository:
             )
         )
 
+    def record_stk_query_evidence(
+        self,
+        attempt_id: str,
+        *,
+        query_key: str,
+        requested_checkout_request_id: str,
+        evidence: StkQueryEvidence,
+    ) -> EvidenceOutcome:
+        """Append one STK Push Query outcome to the attempt it was made for (E2.3a).
+
+        Under the attempt row lock this re-checks that ``requested_checkout_request_id``
+        is the attempt's single owner-recorded ``CheckoutRequestID`` (from
+        initiation-response evidence, which requires the claim token); otherwise
+        ``QueryTargetMismatchError`` is raised and nothing is written. A correlated
+        result must carry exactly that identifier; an unresolved outcome carries none.
+        ``query_key`` deduplicates: the same key with identical content is idempotent,
+        with different content ``ConflictingEvidenceError``. The evidence is always
+        ``unverified`` and establishes neither completion nor settlement.
+        """
+
+        key = _bounded("query_key", query_key, MAX_OBSERVATION_KEY_LENGTH)
+        requested = _bounded("requested_checkout_request_id", requested_checkout_request_id, 128)
+        fields: dict[str, str | None]
+        if evidence.evidence_type == "provider_response_observed":
+            # The same rules the classifier applies (structured_field_problem).
+            fields = {
+                name: (
+                    _bounded(name, value, limit)
+                    if required
+                    else _optional_bounded(name, value, limit)
+                )
+                for name, (limit, required) in STK_QUERY_RESULT_FIELDS.items()
+                for value in (getattr(evidence, name),)
+            }
+            if fields["checkout_request_id"] != requested:
+                raise InvalidEvidenceError("A query result must carry the queried identifier.")
+        elif evidence.evidence_type == "provider_query_unresolved":
+            if any(
+                value is not None
+                for value in (
+                    evidence.result_code,
+                    evidence.result_description,
+                    evidence.checkout_request_id,
+                    evidence.merchant_request_id,
+                )
+            ):
+                raise InvalidEvidenceError("Unresolved query evidence carries no identifiers.")
+            fields = {}
+        else:
+            raise InvalidEvidenceError("Unsupported STK query evidence type.")
+        diagnostics = _canonical_diagnostics(evidence.diagnostics)
+
+        def operation(session: Session) -> EvidenceOutcome:
+            # Lock first, then re-check the target against append-only owner evidence.
+            _lock_attempt(session, attempt_id)
+            established = _initiation_checkout_ids(session, attempt_id)
+            if established != {requested}:
+                raise QueryTargetMismatchError(
+                    "Query did not target the attempt's established CheckoutRequestID."
+                )
+            return self._append(
+                session,
+                attempt_id,
+                claim_token=None,
+                evidence_type=evidence.evidence_type,
+                evidence_source=STK_QUERY_SOURCE,
+                observation_key=f"{STK_QUERY_SOURCE}:{key}",
+                fields=fields,
+                diagnostics=diagnostics,
+            )
+
+        return self._write(operation)
+
     # --- Reads --------------------------------------------------------------------------
 
     def get_attempt(self, claim_id: str) -> ExecutionAttemptRecord | None:
@@ -433,6 +551,7 @@ class PostgresExecutionEvidenceRepository:
         evidence_source: EvidenceSource,
         observation_key: str,
         fields: dict[str, str | None],
+        diagnostics: dict[str, Any] | None = None,
     ) -> EvidenceOutcome:
         # The attempt row lock serializes every evidence write for this attempt.
         attempt = session.scalars(
@@ -458,6 +577,8 @@ class PostgresExecutionEvidenceRepository:
             "verification_level": UNVERIFIED,
             **{name: fields.get(name) for name in _CONTENT_FIELDS},
         }
+        if diagnostics is not None:
+            content["provider_diagnostics_sha256"] = _diagnostics_hash(diagnostics)
         evidence_hash = canonical_payload_hash(content)
 
         existing = session.scalars(
@@ -499,6 +620,7 @@ class PostgresExecutionEvidenceRepository:
                 observation_key=observation_key,
                 evidence_hash=evidence_hash,
                 recorded_at=func.clock_timestamp(),
+                provider_diagnostics=diagnostics,
                 **{name: fields.get(name) for name in _CONTENT_FIELDS},
             )
         )
@@ -561,11 +683,35 @@ def _verify_claim_token(claim: PaymentExecutionClaimModel, claim_token: object) 
         raise ClaimOwnershipError("Claim token does not match the execution claim.")
 
 
+def structured_field_problem(value: object, limit: int, *, required: bool) -> str | None:
+    """Why ``value`` cannot be stored in a structured evidence column, or ``None``.
+
+    The single rule set behind ``_bounded``; the STK query classifier uses it to fall
+    back to unresolved evidence instead of failing after a provider call.
+    """
+
+    if value is None:
+        return "missing" if required else None
+    if not isinstance(value, str):
+        return "not_a_string"
+    if not value.strip():
+        return "empty"
+    if value != value.strip():
+        return "untrimmed"
+    if "\x00" in value:
+        return "nul_character"
+    if len(value) > limit:
+        return "too_long"
+    return None
+
+
 def _bounded(name: str, value: object, limit: int) -> str:
-    if not isinstance(value, str) or not value.strip() or value != value.strip():
+    problem = structured_field_problem(value, limit, required=True)
+    if problem in {"missing", "not_a_string", "empty", "untrimmed"}:
         raise InvalidEvidenceError(f"{name} must be a non-empty, trimmed string")
-    if len(value) > limit or "\x00" in value:
+    if problem is not None:
         raise InvalidEvidenceError(f"{name} must be at most {limit} characters")
+    assert isinstance(value, str)
     return value
 
 
@@ -637,5 +783,53 @@ def _to_evidence_record(model: PaymentExecutionEvidenceModel) -> ExecutionEviden
             "merchant_request_id": model.merchant_request_id,
             "provider_transaction_id": model.provider_transaction_id,
             "recorded_at": model.recorded_at.astimezone(UTC),
+            "provider_diagnostics": model.provider_diagnostics,
         }
     )
+
+
+def _lock_attempt(session: Session, attempt_id: str) -> None:
+    attempt = session.scalars(
+        select(PaymentExecutionAttemptModel.attempt_id)
+        .where(PaymentExecutionAttemptModel.attempt_id == attempt_id)
+        .with_for_update()
+    ).one_or_none()
+    if attempt is None:
+        raise ExecutionAttemptNotFoundError("Execution attempt not found.")
+
+
+def _canonical_diagnostics(diagnostics: object) -> dict[str, Any]:
+    """Validate diagnostics as a finite, JSON-native object and return a copy."""
+
+    if not isinstance(diagnostics, dict):
+        raise InvalidEvidenceError("STK query diagnostics must be a JSON object.")
+    try:
+        encoded = json.dumps(diagnostics, sort_keys=True, allow_nan=False, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise InvalidEvidenceError("STK query diagnostics must be finite JSON.") from exc
+    if "\\u0000" in encoded or "\x00" in encoded:
+        raise InvalidEvidenceError("STK query diagnostics cannot contain NUL characters.")
+    decoded: dict[str, Any] = json.loads(encoded)
+    return decoded
+
+
+def _diagnostics_hash(diagnostics: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        diagnostics, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _initiation_checkout_ids(session: Session, attempt_id: str) -> set[str]:
+    """CheckoutRequestIDs the claim owner recorded from the initiation response."""
+
+    return {
+        checkout
+        for checkout in session.scalars(
+            select(PaymentExecutionEvidenceModel.checkout_request_id).where(
+                PaymentExecutionEvidenceModel.attempt_id == attempt_id,
+                PaymentExecutionEvidenceModel.evidence_source == "provider_initiation_response",
+            )
+        )
+        if checkout
+    }

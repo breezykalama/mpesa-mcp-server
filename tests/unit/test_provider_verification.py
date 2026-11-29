@@ -1040,6 +1040,11 @@ def test_module_is_pure_and_not_exposed() -> None:
     )
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
         # The E2.2b STK query mapping is the one internal reader; it is itself unwired.
-        if path.name in {"provider_verification.py", "stk_query_observation.py"}:
+        # E2.3a adds the internal, unwired STK query evidence service.
+        if path.name in {
+            "provider_verification.py",
+            "stk_query_observation.py",
+            "stk_query_evidence.py",
+        }:
             continue
         assert "provider_verification" not in path.read_text(encoding="utf-8"), path
