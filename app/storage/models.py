@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
@@ -533,3 +534,50 @@ class PaymentRecoveryCaseEventModel(Base):
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
     )
+
+
+class PaymentRecoveryOperationModel(Base):
+    """One operator-authorized, read-only provider-status investigation (E2.3c.2).
+
+    Reserved as ``requested`` before any provider call; moves once to ``recorded``,
+    ``failed`` or ``uncertain``. Unique per case and operation key. Migration
+    ``0013_payment_recovery_operations`` adds the PostgreSQL guard triggers.
+    """
+
+    __tablename__ = "payment_recovery_operations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["case_id"],
+            ["payment_recovery_cases.case_id"],
+            name="fk_payment_recovery_operations_case",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_id"],
+            ["payment_execution_evidence.evidence_id"],
+            name="fk_payment_recovery_operations_evidence",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("case_id", "operation_key", name="uq_payment_recovery_operations_key"),
+        Index("ix_payment_recovery_operations_case", "case_id", "requested_at"),
+    )
+
+    operation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    case_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    attempt_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    claim_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    operation_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    operation_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    requested_by_issuer: Mapped[str] = mapped_column(String(512), nullable=False)
+    requested_by_subject: Mapped[str] = mapped_column(String(255), nullable=False)
+    requested_by_display_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    requested_by_authentication_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    dispatched: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    evidence_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    failure_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    result: Mapped[dict[str, Any] | None] = mapped_column(DocumentJSON, nullable=True)
+    requested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -34,6 +34,7 @@ HTTP or the live payment workflow.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 from uuid import uuid4
@@ -105,15 +106,7 @@ class StkQueryEvidenceService:
             raise ExecutionAttemptNotFoundError("Execution attempt not found.")
         records = self._repository.list_evidence(claim_id)
         context = AttemptCorrelationContext.from_records(attempt, records)
-        if context.identity != SUPPORTED_IDENTITY:
-            raise AttemptNotQueryableError("Attempt is not a Daraja M-Pesa payment.")
-        if not any(r.evidence_type == "submission_started" for r in records):
-            raise AttemptNotQueryableError("Attempt has no submission_started evidence.")
-        checkout = context.checkout_request_id
-        if context.identifiers_conflict or checkout is None:
-            raise AttemptNotQueryableError(
-                "Attempt has no single owner-recorded CheckoutRequestID to query."
-            )
+        checkout = queryable_checkout_request_id(context, records)
 
         result = self._client.query_stk_push_status(checkout)
         evidence, correlated = classify_stk_query(result, context)
@@ -129,6 +122,28 @@ class StkQueryEvidenceService:
             created=outcome.created,
             correlated=correlated,
         )
+
+
+def queryable_checkout_request_id(
+    context: AttemptCorrelationContext,
+    records: Sequence[ExecutionEvidenceRecord],
+) -> str:
+    """The attempt's only safe query target, or ``AttemptNotQueryableError``.
+
+    Requires the Daraja/M-Pesa provider, ``submission_started`` and exactly one
+    owner-recorded initiation ``CheckoutRequestID``. Callers never supply the identifier.
+    """
+
+    if context.identity != SUPPORTED_IDENTITY:
+        raise AttemptNotQueryableError("Attempt is not a Daraja M-Pesa payment.")
+    if not any(r.evidence_type == "submission_started" for r in records):
+        raise AttemptNotQueryableError("Attempt has no submission_started evidence.")
+    checkout = context.checkout_request_id
+    if context.identifiers_conflict or checkout is None:
+        raise AttemptNotQueryableError(
+            "Attempt has no single owner-recorded CheckoutRequestID to query."
+        )
+    return checkout
 
 
 def classify_stk_query(

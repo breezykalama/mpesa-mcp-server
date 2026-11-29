@@ -659,7 +659,7 @@ def test_policy_is_pure_and_not_wired_anywhere() -> None:
     assert not any("outcome" in getattr(route, "path", "") for route in app.routes)
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
         # E2.3c.1: the internal, unwired recovery-case service reads the assessment.
-        if path.name in {"outcome_policy.py", "recovery_cases.py"}:
+        if path.name in {"outcome_policy.py", "recovery_cases.py", "recovery_operations.py"}:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
