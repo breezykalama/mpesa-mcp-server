@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 from uuid import uuid4
 
 import httpx
@@ -23,6 +24,12 @@ from app.daraja.configuration import (
     resolve_credential,
     setting_value,
 )
+from app.daraja.stk_push_query import (
+    STK_PUSH_QUERY_PATH,
+    StkPushQueryResult,
+    interpret_stk_push_query_response,
+    transport_failure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +38,8 @@ SAFARICOM_PRODUCTION_BASE_URL = OFFICIAL_DARAJA_BASE_URLS["production"]
 OAUTH_TOKEN_PATH = "/oauth/v1/generate"
 STK_PUSH_PATH = "/mpesa/stkpush/v1/processrequest"
 TRANSACTION_STATUS_PATH = "/mpesa/transactionstatus/v1/query"
+_BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
+"""RFC 6750 ``b64token`` syntax for an OAuth access token used as a Bearer credential."""
 
 
 class StkPushResponse(BaseModel):
@@ -320,9 +329,7 @@ class RealDarajaClient:
             response_code=str(payload.get("ResponseCode", "")),
             response_description=str(payload.get("ResponseDescription", "")),
             status="pending" if str(payload.get("ResponseCode", "")) == "0" else "failed",
-            error_category=None
-            if str(payload.get("ResponseCode", "")) == "0"
-            else "unknown_error",
+            error_category=None if str(payload.get("ResponseCode", "")) == "0" else "unknown_error",
             raw_response=self._safe_raw_response(payload),
         )
 
@@ -355,9 +362,7 @@ class RealDarajaClient:
                 extra={
                     "event_type": "daraja_request_failed",
                     "status": "failed",
-                    "error_category": self._error_category_for_status(
-                        exc.response.status_code
-                    ),
+                    "error_category": self._error_category_for_status(exc.response.status_code),
                 },
             )
             return self._failed_transaction_status_response(
@@ -450,6 +455,146 @@ class RealDarajaClient:
             raw_response=self._safe_raw_response(response_payload),
         )
 
+    def query_stk_push_status(self, checkout_request_id: str) -> StkPushQueryResult:
+        """Query Daraja for an existing STK Push request's status (read-only).
+
+        One authenticated ``POST /mpesa/stkpushquery/v1/query`` with the configured
+        shortcode, the derived password and the given ``CheckoutRequestID``. The query is
+        sent at most once (no automatic retries; the OAuth token request keeps its
+        existing transport retries) and never initiates or retries a payment. Transport,
+        OAuth and provider failures are returned as a structured result with an unknown
+        outcome rather than raised; missing configuration still raises ``ValueError``.
+        The result never establishes completion or settlement.
+        """
+
+        if (
+            not isinstance(checkout_request_id, str)
+            or not checkout_request_id
+            or checkout_request_id != checkout_request_id.strip()
+        ):
+            raise ValueError("checkout_request_id must be a non-empty, trimmed string.")
+
+        # Local configuration is validated before any request, so a missing credential
+        # raises ValueError instead of being reported as a provider failure.
+        for credential_name in ("consumer_key", "consumer_secret", "shortcode", "passkey"):
+            self._required_credential(credential_name)
+
+        try:
+            self._circuit_breaker.before_call()
+        except CircuitBreakerOpenError:
+            return transport_failure(checkout_request_id, "circuit_open")
+
+        logger.info(
+            "Daraja STK push query started.",
+            extra={"event_type": "daraja_stk_push_query_started"},
+        )
+        try:
+            token = self._stk_query_access_token()
+        except httpx.HTTPStatusError as exc:
+            self._circuit_breaker.record_failure()
+            return self._stk_query_failed(
+                checkout_request_id, "oauth_failed", http_status=exc.response.status_code
+            )
+        except httpx.TimeoutException:
+            self._circuit_breaker.record_failure()
+            return self._stk_query_failed(checkout_request_id, "timeout")
+        except httpx.HTTPError:
+            self._circuit_breaker.record_failure()
+            return self._stk_query_failed(checkout_request_id, "connection_error")
+        if token is None:
+            self._circuit_breaker.record_failure()
+            return self._stk_query_failed(checkout_request_id, "oauth_failed")
+
+        timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+        request_payload = {
+            "BusinessShortCode": self._required_credential("shortcode"),
+            "Password": self._build_stk_password(timestamp),
+            "Timestamp": timestamp,
+            "CheckoutRequestID": checkout_request_id,
+        }
+        try:
+            response = self._http_client.post(
+                f"{self._base_url}{STK_PUSH_QUERY_PATH}",
+                headers={"Authorization": f"Bearer {token}"},
+                json=request_payload,
+                timeout=self._settings.daraja_request_timeout_seconds,
+            )
+        except httpx.TimeoutException:
+            self._circuit_breaker.record_failure()
+            return self._stk_query_failed(checkout_request_id, "timeout")
+        except httpx.HTTPError:
+            self._circuit_breaker.record_failure()
+            return self._stk_query_failed(checkout_request_id, "connection_error")
+
+        if response.status_code >= 500:
+            self._circuit_breaker.record_failure()
+        else:
+            self._circuit_breaker.record_success()
+        try:
+            payload = response.json()
+        except ValueError:
+            return self._stk_query_failed(
+                checkout_request_id, "invalid_json", http_status=response.status_code
+            )
+
+        result = interpret_stk_push_query_response(
+            checkout_request_id, http_status=response.status_code, payload=payload
+        )
+        logger.info(
+            "Daraja STK push query completed.",
+            extra={
+                "event_type": "daraja_stk_push_query_completed",
+                "status": f"{result.transport}/{result.request_acceptance}",
+            },
+        )
+        return result
+
+    def _stk_query_access_token(self) -> str | None:
+        """Acquire an OAuth token for the STK query; ``None`` if the body is unusable.
+
+        Same request as ``_get_oauth_token`` (existing endpoint, credentials, timeout and
+        transport retries), but a 2xx body that is not JSON, not a JSON object, or has no
+        non-empty string ``access_token`` is reported as ``None`` instead of raising, so
+        the query can return a structured ``oauth_failed`` result. Transport and HTTP
+        status errors still raise ``httpx`` exceptions for the caller to classify. The
+        response body is never logged. ``_get_oauth_token`` is unchanged.
+        """
+
+        response = self._request_with_retries(
+            "GET",
+            f"{self._base_url}{OAUTH_TOKEN_PATH}",
+            params={"grant_type": "client_credentials"},
+            auth=(
+                self._required_credential("consumer_key"),
+                self._required_credential("consumer_secret"),
+            ),
+            retry_http_statuses={502, 503, 504},
+        )
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError:
+            return None
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        # Only an RFC 6750 b64token is usable in a Bearer header; anything else
+        # (non-ASCII, whitespace, controls, stray "=") is an OAuth failure, never sent.
+        if not isinstance(token, str) or _BEARER_TOKEN.fullmatch(token) is None:
+            return None
+        return token
+
+    def _stk_query_failed(
+        self,
+        checkout_request_id: str,
+        transport: Literal["timeout", "connection_error", "invalid_json", "oauth_failed"],
+        *,
+        http_status: int | None = None,
+    ) -> StkPushQueryResult:
+        logger.warning(
+            "Daraja STK push query failed.",
+            extra={"event_type": "daraja_request_failed", "status": transport},
+        )
+        return transport_failure(checkout_request_id, transport, http_status=http_status)
+
     def _get_oauth_token(self) -> str:
         logger.info(
             "Daraja OAuth token request started.",
@@ -499,9 +644,7 @@ class RealDarajaClient:
             "PartyA": self._required_credential("shortcode"),
             "IdentifierType": self._settings.daraja_identifier_type,
             "ResultURL": self._required_setting("daraja_transaction_status_result_url"),
-            "QueueTimeOutURL": self._required_setting(
-                "daraja_transaction_status_timeout_url"
-            ),
+            "QueueTimeOutURL": self._required_setting("daraja_transaction_status_timeout_url"),
             "Remarks": self._settings.daraja_transaction_status_remarks,
             "Occasion": self._settings.daraja_transaction_status_occasion,
         }
@@ -638,8 +781,4 @@ class RealDarajaClient:
             "password",
             "securityCredential",
         }
-        return {
-            str(key): value
-            for key, value in payload.items()
-            if str(key) not in unsafe_keys
-        }
+        return {str(key): value for key, value in payload.items() if str(key) not in unsafe_keys}

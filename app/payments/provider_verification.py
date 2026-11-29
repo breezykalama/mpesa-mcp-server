@@ -59,6 +59,7 @@ SourceEstablishes = Literal[
     "request_acknowledgment",
     "reported_result_unauthenticated",
     "query_acceptance_only",
+    "provider_reported_status_unverified",
 ]
 CorrelationReason = Literal[
     "matched_checkout_request_id",
@@ -78,12 +79,16 @@ IneligibilityReason = Literal[
     "source_establishes_acknowledgment_only",
     "source_not_provider_authenticated",
     "status_query_result_not_ingested",
+    "verification_policy_not_established",
 ]
 AttemptCorrelationStatus = Literal["unresolved", "correlated", "conflicting"]
+VerificationSource = ProviderObservationSource | Literal["provider_stk_push_query"]
+"""E2.1 evidence sources plus the E2.2b STK Push Query response (not yet storable)."""
 
 INITIATION_SOURCE: ProviderObservationSource = "provider_initiation_response"
 CALLBACK_SOURCE: ProviderObservationSource = "provider_callback"
 STATUS_QUERY_SOURCE: ProviderObservationSource = "provider_status_query"
+STK_PUSH_QUERY_SOURCE: VerificationSource = "provider_stk_push_query"
 INITIATION_ACCEPTED_CODE = "0"
 """Daraja STK Push ``ResponseCode`` for an accepted request (acknowledgment only)."""
 
@@ -116,7 +121,7 @@ class SourceCapability:
     ineligibility: tuple[IneligibilityReason, ...]
 
 
-SOURCE_CAPABILITIES: dict[ProviderObservationSource, SourceCapability] = {
+SOURCE_CAPABILITIES: dict[VerificationSource, SourceCapability] = {
     INITIATION_SOURCE: SourceCapability(
         authentication="tls_response_to_authenticated_request",
         establishes="request_acknowledgment",
@@ -144,6 +149,18 @@ SOURCE_CAPABILITIES: dict[ProviderObservationSource, SourceCapability] = {
             "status_query_result_not_ingested",
         ),
     ),
+    # Synchronous STK Push Query response to our OAuth-authenticated request. It reports
+    # the provider's view of the STK transaction, but it is not a callback, carries no
+    # settlement receipt, and no reviewed policy yet makes it sufficient evidence.
+    STK_PUSH_QUERY_SOURCE: SourceCapability(
+        authentication="tls_response_to_authenticated_request",
+        establishes="provider_reported_status_unverified",
+        authoritative_for_completion=False,
+        ineligibility=(
+            "no_authoritative_verification_mechanism",
+            "verification_policy_not_established",
+        ),
+    ),
 }
 
 
@@ -157,7 +174,7 @@ class ProviderObservation:
     ``binding`` is set when the observation was already stored against an attempt.
     """
 
-    source: ProviderObservationSource
+    source: VerificationSource
     result_code: str | None = None
     checkout_request_id: str | None = None
     merchant_request_id: str | None = None
@@ -279,7 +296,7 @@ class AttemptCorrelationAssessment:
     reasons: tuple[str, ...]
     distinct_observations: int
     duplicate_observations: int
-    sources: frozenset[ProviderObservationSource]
+    sources: frozenset[VerificationSource]
     settlement_ids: frozenset[str]
     eligibility: VerificationEligibility
     completion_established: Literal[False] = False

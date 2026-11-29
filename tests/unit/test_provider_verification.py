@@ -236,6 +236,7 @@ def test_no_source_is_authoritative_for_completion() -> None:
         "provider_initiation_response",
         "provider_callback",
         "provider_status_query",
+        "provider_stk_push_query",
     }
     for capability in SOURCE_CAPABILITIES.values():
         assert capability.authoritative_for_completion is False
@@ -1038,6 +1039,7 @@ def test_module_is_pure_and_not_exposed() -> None:
         for route in app.routes
     )
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
-        if path.name == "provider_verification.py":
+        # The E2.2b STK query mapping is the one internal reader; it is itself unwired.
+        if path.name in {"provider_verification.py", "stk_query_observation.py"}:
             continue
         assert "provider_verification" not in path.read_text(encoding="utf-8"), path
