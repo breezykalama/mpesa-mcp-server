@@ -448,3 +448,88 @@ class PaymentExecutionEvidenceModel(Base):
         nullable=False,
         server_default=text("CURRENT_TIMESTAMP"),
     )
+
+
+class PaymentRecoveryCaseModel(Base):
+    """Human investigation case for an uncertain or conflicting attempt (E2.3c.1).
+
+    Statuses are investigation states, never payment states. Migration
+    ``0012_payment_recovery_cases`` enforces one active case per attempt and, on
+    PostgreSQL, immutability of the attempt binding and opening snapshot, no change to
+    closed cases, single-step versioning and no deletion.
+    """
+
+    __tablename__ = "payment_recovery_cases"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["attempt_id", "claim_id", "approval_id", "payload_hash"],
+            [
+                "payment_execution_attempts.attempt_id",
+                "payment_execution_attempts.claim_id",
+                "payment_execution_attempts.approval_id",
+                "payment_execution_attempts.payload_hash",
+            ],
+            name="fk_payment_recovery_cases_attempt_identity",
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "uq_payment_recovery_cases_active_attempt",
+            "attempt_id",
+            unique=True,
+            postgresql_where=text("status <> 'closed'"),
+            sqlite_where=text("status <> 'closed'"),
+        ),
+        Index("ix_payment_recovery_cases_status", "status"),
+    )
+
+    case_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    attempt_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    claim_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    approval_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    opening_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    opening_assessment: Mapped[dict[str, Any]] = mapped_column(DocumentJSON, nullable=False)
+    assigned_issuer: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    assigned_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    closure_decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+
+class PaymentRecoveryCaseEventModel(Base):
+    """Append-only audit record of one recovery-case action (E2.3c.1)."""
+
+    __tablename__ = "payment_recovery_case_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["case_id"],
+            ["payment_recovery_cases.case_id"],
+            name="fk_payment_recovery_case_events_case",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("case_id", "sequence", name="uq_payment_recovery_case_events_sequence"),
+    )
+
+    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    case_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_issuer: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    actor_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    actor_display_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    actor_authentication_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    from_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    to_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details: Mapped[dict[str, Any] | None] = mapped_column(DocumentJSON, nullable=True)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
