@@ -71,8 +71,6 @@ SENSITIVE_RESPONSE_KEYS = frozenset(
     }
 )
 """Credential-bearing keys, compared case-insensitively at every nesting level."""
-CORE_FIELDS = ("CheckoutRequestID", "MerchantRequestID", "ResponseCode", "ResultCode")
-"""Fields whose malformation makes a response unusable (no acceptance, no result)."""
 ERROR_FIELDS = ("errorCode", "errorMessage")
 
 
@@ -195,8 +193,9 @@ def interpret_stk_push_query_response(
     }
 
     acceptance: RequestAcceptance
-    if malformed & {*CORE_FIELDS, *ERROR_FIELDS}:
-        # A malformed core or error field makes the whole response unusable.
+    if malformed:
+        # Any malformed recognized field (core, error or description) makes the whole
+        # response unusable: no acceptance and no provider result.
         acceptance = "unknown"
         reasons.append("malformed_response")
     elif fields["error_code"] is not None or fields["error_message"] is not None:

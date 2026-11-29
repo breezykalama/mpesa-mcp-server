@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -37,6 +38,8 @@ SAFARICOM_PRODUCTION_BASE_URL = OFFICIAL_DARAJA_BASE_URLS["production"]
 OAUTH_TOKEN_PATH = "/oauth/v1/generate"
 STK_PUSH_PATH = "/mpesa/stkpush/v1/processrequest"
 TRANSACTION_STATUS_PATH = "/mpesa/transactionstatus/v1/query"
+_BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
+"""RFC 6750 ``b64token`` syntax for an OAuth access token used as a Bearer credential."""
 
 
 class StkPushResponse(BaseModel):
@@ -573,7 +576,9 @@ class RealDarajaClient:
         except ValueError:
             return None
         token = payload.get("access_token") if isinstance(payload, dict) else None
-        if not isinstance(token, str) or token == "":
+        # Only an RFC 6750 b64token is usable in a Bearer header; anything else
+        # (non-ASCII, whitespace, controls, stray "=") is an OAuth failure, never sent.
+        if not isinstance(token, str) or _BEARER_TOKEN.fullmatch(token) is None:
             return None
         return token
 

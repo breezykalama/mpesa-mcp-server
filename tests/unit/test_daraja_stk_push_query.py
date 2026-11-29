@@ -636,12 +636,52 @@ def test_error_free_well_formed_response_is_still_interpreted() -> None:
     assert not any(reason.startswith("malformed_") for reason in result.reasons)
 
 
-def test_malformed_descriptions_are_recorded_but_do_not_block() -> None:
-    result = _interpret(ResultDesc={"text": "Processed"}, ResponseDescription=["ok"])
+@pytest.mark.parametrize("result_code", ["0", "1032"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"ResultDesc": {"text": "Processed"}},
+        {"ResultDesc": ["Processed"]},
+        {"ResultDesc": True},
+        {"ResponseDescription": {"text": "Accepted"}},
+        {"ResponseDescription": False},
+        {"ResultDesc": {"text": "x"}, "ResponseDescription": ["y"]},
+    ],
+    ids=[
+        "resultdesc-object",
+        "resultdesc-list",
+        "resultdesc-bool",
+        "responsedesc-object",
+        "responsedesc-bool",
+        "both",
+    ],
+)
+def test_malformed_descriptions_prevent_acceptance(
+    overrides: dict[str, Any], result_code: str
+) -> None:
+    result = _interpret(ResultCode=result_code, **overrides)
 
-    assert result.request_acceptance == "accepted"
-    assert {"malformed_ResultDesc", "malformed_ResponseDescription"} <= set(result.reasons)
-    assert result.result_description is None
+    assert result.request_acceptance == "unknown"
+    assert result.provider_result == "not_reported"
+    assert "malformed_response" in result.reasons
+    assert stk_query_observation(result) is None
+    assert stk_query_observation(result, binding=BINDING) is None
+    _assert_never_completion(result)
+
+
+def test_absent_or_valid_descriptions_remain_acceptable() -> None:
+    absent = dict(ACCEPTED)
+    absent.pop("ResponseDescription")
+    without = interpret_stk_push_query_response(
+        CHECKOUT, http_status=200, payload={**absent, "ResultCode": "0"}
+    )
+    empty = _interpret(ResultDesc="", ResponseDescription="")
+    valid = _interpret(ResultCode="1032", ResultDesc="Request cancelled by user")
+
+    assert (without.request_acceptance, without.provider_result) == ("accepted", "reported_success")
+    assert (empty.request_acceptance, empty.provider_result) == ("accepted", "reported_success")
+    assert (valid.request_acceptance, valid.provider_result) == ("accepted", "reported_failure")
+    assert valid.result_description == "Request cancelled by user"
 
 
 # --- Finding B: no cross-payment mapping ---------------------------------------------------
@@ -742,3 +782,76 @@ def test_nested_credentials_never_reach_results_or_logs(caplog: pytest.LogCaptur
     for value in (*SECRET_VALUES, "encrypted-credential", "Bearer sandbox-token"):
         assert value not in rendered
         assert value not in logged
+
+
+# --- Finding E: bearer token validation ----------------------------------------------------
+
+
+INVALID_TOKENS = [
+    "tok\u00e9n-zz",
+    "tok en-zz",
+    " tokzz",
+    "tokzz ",
+    "tok\tzz",
+    "tok\nzz",
+    "tok\x00zz",
+    "tok\x7fzz",
+    "=tokzz",
+    "tok=zz",
+    "tok,zz",
+    'tok"zz',
+    "===",
+]
+INVALID_TOKEN_IDS = [
+    "non-ascii",
+    "inner-space",
+    "leading-space",
+    "trailing-space",
+    "tab",
+    "newline",
+    "nul",
+    "delete",
+    "leading-equals",
+    "inner-equals",
+    "comma",
+    "quote",
+    "only-padding",
+]
+
+
+@pytest.mark.parametrize("token", INVALID_TOKENS, ids=INVALID_TOKEN_IDS)
+def test_unusable_bearer_token_is_an_oauth_failure(
+    token: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    breaker = CountingBreaker()
+    oauth = _respond(200, access_token=token)
+    recorder = Recorder(_respond(**ACCEPTED, ResultCode="0"), oauth=oauth)
+
+    result = _client(recorder, circuit_breaker=breaker).query_stk_push_status(CHECKOUT)
+
+    assert result.transport == "oauth_failed"
+    assert result.provider_result == "not_reported"
+    assert recorder.query_requests == []
+    assert len(recorder.requests) == 1
+    assert (breaker.failures, breaker.successes) == (1, 0)
+    _assert_never_completion(result)
+    rendered = result.model_dump_json()
+    logged = " ".join(f"{record.getMessage()} {record.__dict__}" for record in caplog.records)
+    assert token not in rendered
+    assert token not in logged
+
+
+@pytest.mark.parametrize("token", ["AbC123", "a-b.c_d~e+f/g", "dG9rZW4=", "dG9r=="])
+def test_valid_bearer_tokens_send_exactly_one_query(token: str) -> None:
+    breaker = CountingBreaker()
+    recorder = Recorder(
+        _respond(**ACCEPTED, ResultCode="0"), oauth=_respond(200, access_token=token)
+    )
+
+    result = _client(recorder, circuit_breaker=breaker).query_stk_push_status(CHECKOUT)
+
+    assert result.transport == "completed"
+    assert len(recorder.query_requests) == 1
+    assert recorder.query_requests[0].headers["Authorization"] == f"Bearer {token}"
+    assert (breaker.failures, breaker.successes) == (0, 1)
