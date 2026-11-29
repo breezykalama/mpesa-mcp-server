@@ -1196,6 +1196,7 @@ def test_evidence_is_not_exposed_to_agents_or_public_interfaces() -> None:
             "execution_evidence.py",
             "provider_verification.py",
             "stk_query_evidence.py",
+            "outcome_policy.py",  # E2.3b: pure, unwired assessment
         }:
             continue
         tree = ast.parse(source.read_text(encoding="utf-8"))

@@ -572,6 +572,8 @@ _CONFLICT_REASONS = frozenset(
         "callback_after_rejected_initiation",
     }
 )
+CONFLICT_REASONS: frozenset[str] = _CONFLICT_REASONS
+"""Assessment reasons that make an attempt ``conflicting`` (public, read-only)."""
 
 
 def observation_from_evidence(
