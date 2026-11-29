@@ -398,7 +398,9 @@ def test_valid_provider_result_without_initiation_merchant_is_still_observed(
     assert recording.correlated is True
     assert recording.evidence.evidence_type == "provider_response_observed"
     assert recording.evidence.result_description == "Processed"
-    assert "structured_field_invalid" not in recording.evidence.provider_diagnostics["reasons"]
+    diagnostics = recording.evidence.provider_diagnostics
+    assert diagnostics is not None
+    assert "structured_field_invalid" not in diagnostics["reasons"]
 
 
 # --- Refusals before any query ------------------------------------------------------------
