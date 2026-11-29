@@ -32,6 +32,7 @@ closes a case or establishes completion or settlement.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -45,6 +46,8 @@ from sqlalchemy.orm import Session
 
 from app.approvals.postgres_repository import (
     STORAGE_UNAVAILABLE_MESSAGE,
+    ApprovalRequestNotFoundError,
+    PostgresApprovalRepository,
     _begin_locked_transaction,
 )
 from app.approvals.reviewer import VerifiedReviewer, normalize_trusted_issuers
@@ -88,6 +91,22 @@ class RecoveryOperationError(ValueError):
 
 class InvalidRecoveryOperationError(RecoveryOperationError):
     """Raised for a missing or malformed operation key or finish request."""
+
+
+class InvestigationCooldownError(RecoveryOperationError):
+    """Raised when the case had an investigation within the configured cooldown.
+
+    Enforced under the case row lock at reservation time, so it holds across
+    application workers and cannot be bypassed with a different operation key.
+    """
+
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("A recent investigation of this case is still cooling down.")
+        self.retry_after_seconds = retry_after_seconds
+
+
+class RecoveryOperationNotFoundError(LookupError):
+    """Raised when the operation does not exist for the requested case."""
 
 
 class RecoveryOperationFinishedError(RecoveryOperationError):
@@ -138,11 +157,19 @@ class PostgresRecoveryOperationRepository:
         session_factory: SessionFactory,
         *,
         trusted_operator_issuers: frozenset[str] | set[str] | None = None,
+        investigation_cooldown_seconds: float = 0,
     ) -> None:
-        """``trusted_operator_issuers`` defaults to empty: every reservation is refused."""
+        """``trusted_operator_issuers`` defaults to empty: every reservation is refused.
 
+        ``investigation_cooldown_seconds`` is the minimum database-clock time between
+        reservations for the same case (any operator, any key); ``0`` disables it.
+        """
+
+        if isinstance(investigation_cooldown_seconds, bool) or investigation_cooldown_seconds < 0:
+            raise ValueError("investigation_cooldown_seconds must be zero or positive")
         self._session_factory = session_factory
         self._trusted_issuers = normalize_trusted_issuers(trusted_operator_issuers)
+        self._cooldown_seconds = float(investigation_cooldown_seconds)
 
     def reserve(
         self,
@@ -175,6 +202,21 @@ class PostgresRecoveryOperationRepository:
                 return ReservationOutcome(_to_operation(existing), created=False)
             if case.status not in ACTIVE_STATUSES:
                 raise RecoveryCaseTransitionError("Recovery case is closed.")
+            if self._cooldown_seconds > 0:
+                # Under the case row lock, so concurrent reservations for this case
+                # serialize here; the database clock decides, not a worker's clock.
+                elapsed = session.execute(
+                    select(
+                        func.extract(
+                            "epoch",
+                            func.clock_timestamp()
+                            - func.max(PaymentRecoveryOperationModel.requested_at),
+                        )
+                    ).where(PaymentRecoveryOperationModel.case_id == case_id)
+                ).scalar_one()
+                if elapsed is not None and float(elapsed) < self._cooldown_seconds:
+                    remaining = self._cooldown_seconds - float(elapsed)
+                    raise InvestigationCooldownError(max(1, math.ceil(remaining)))
             operation_id = str(uuid4())
             session.add(
                 PaymentRecoveryOperationModel(
@@ -332,12 +374,14 @@ class RecoveryInvestigationService:
     def __init__(
         self,
         *,
+        approvals: PostgresApprovalRepository,
         evidence: PostgresExecutionEvidenceRepository,
         cases: PostgresRecoveryCaseRepository,
         operations: PostgresRecoveryOperationRepository,
         status_queries: StkQueryEvidenceService,
         trusted_operator_issuers: frozenset[str] | set[str] | None = None,
     ) -> None:
+        self._approvals = approvals
         self._evidence = evidence
         self._cases = cases
         self._operations = operations
@@ -347,8 +391,8 @@ class RecoveryInvestigationService:
     def inspect_case(self, case_id: str, *, operator: OperatorIdentity) -> RecoveryCaseInspection:
         """Read a case and reassess its attempt now; nothing is modified."""
 
-        self._verify(operator)
-        case, attempt = self._case_and_attempt(case_id)
+        actor = self._verify(operator)
+        case, attempt = self._case_and_attempt(case_id, actor)
         current = assess_financial_outcome(attempt, self._evidence.list_evidence(case.claim_id))
         snapshot = assessment_snapshot(current)
         return RecoveryCaseInspection(
@@ -370,8 +414,8 @@ class RecoveryInvestigationService:
     ) -> InvestigationResult:
         """Run (at most once per key) a read-only STK query for the case's attempt."""
 
-        self._verify(operator)
-        case, attempt = self._case_and_attempt(case_id)
+        actor = self._verify(operator)
+        case, attempt = self._case_and_attempt(case_id, actor)
         if case.status not in ACTIVE_STATUSES:
             raise RecoveryCaseTransitionError("Recovery case is closed.")
         records = self._evidence.list_evidence(case.claim_id)
@@ -446,12 +490,31 @@ class RecoveryInvestigationService:
         )
         return InvestigationResult(finished, True, recording.query, assessment)
 
+    def get_investigation(
+        self,
+        case_id: str,
+        operation_id: str,
+        *,
+        operator: OperatorIdentity,
+    ) -> RecoveryOperationRecord:
+        """Return one of the case's operations; out of scope reads as not found."""
+
+        actor = self._verify(operator)
+        self._case_and_attempt(case_id, actor)
+        operation = self._operations.get_operation(operation_id)
+        if operation is None or operation.case_id != case_id:
+            raise RecoveryOperationNotFoundError("Recovery operation not found.")
+        return operation
+
     def _verify(self, operator: OperatorIdentity) -> VerifiedReviewer:
         return VerifiedReviewer.from_identity(operator, trusted_issuers=self._trusted_issuers)
 
-    def _case_and_attempt(self, case_id: str) -> tuple[RecoveryCaseRecord, ExecutionAttemptRecord]:
+    def _case_and_attempt(
+        self, case_id: str, actor: VerifiedReviewer
+    ) -> tuple[RecoveryCaseRecord, ExecutionAttemptRecord]:
         case = self._cases.get_case(case_id)
-        if case is None:
+        if case is None or actor.issuer not in self._case_scope(case):
+            # Same answer for unknown and out-of-scope cases: no existence disclosure.
             raise RecoveryCaseNotFoundError("Recovery case not found.")
         attempt = self._evidence.get_attempt(case.claim_id)
         if attempt is None or (
@@ -461,6 +524,27 @@ class RecoveryInvestigationService:
         ) != (case.attempt_id, case.approval_id, case.payload_hash):
             raise ExecutionAttemptNotFoundError("Recovery case attempt not found.")
         return case, attempt
+
+    def _case_scope(self, case: RecoveryCaseRecord) -> frozenset[str]:
+        """The case's organizational scope, from persisted approval data only.
+
+        The issuers of the verified-human (``oidc_jwks``) *approve* decisions recorded
+        for the case's payment approval. Every executed claim required at least one such
+        decision (E1 quorum), and decisions are append-only. The operator's own issuer
+        is never assumed to own a case.
+        """
+
+        try:
+            decisions = self._approvals.list_decisions(case.approval_id)
+        except ApprovalRequestNotFoundError:
+            return frozenset()
+        return frozenset(
+            d.reviewer_issuer
+            for d in decisions
+            if d.decision == "approve"
+            and d.principal_type == "human"
+            and d.authentication_method == "oidc_jwks"
+        )
 
     def _assess(self, attempt: ExecutionAttemptRecord, claim_id: str) -> FinancialOutcomeAssessment:
         return assess_financial_outcome(attempt, self._evidence.list_evidence(claim_id))
