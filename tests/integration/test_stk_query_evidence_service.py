@@ -297,6 +297,110 @@ def test_mismatched_response_is_quarantined_on_the_queried_attempt_only(
     assert _stk_rows(engine, attempt_b.attempt_id) == []
 
 
+# --- Structured-field validation (PR #13 finding 1) ----------------------------------------
+
+
+def _attempt_without_initiation_merchant(
+    repositories: tuple[Any, Any, Any], checkout: str
+) -> ClaimOutcome:
+    """An attempt whose owner-recorded initiation response carried no MerchantRequestID."""
+
+    approvals, claims, evidence = repositories
+    claim, attempt = _attempt(repositories, initiation=[])
+    evidence.record_provider_observation(
+        attempt.attempt_id,
+        source="provider_initiation_response",
+        observation_key="initiation-no-merchant",
+        result_code="0",
+        checkout_request_id=checkout,
+        provider_transaction_id=checkout,
+        claim_token=claim.claim_token,
+    )
+    del approvals, claims
+    return claim
+
+
+UNSTOREABLE: dict[str, dict[str, Any]] = {
+    "padded-resultdesc-trailing": {"ResultCode": "0", "ResultDesc": "Success "},
+    "padded-resultdesc-leading": {"ResultCode": "1032", "ResultDesc": " Cancelled"},
+    "whitespace-resultdesc": {"ResultCode": "0", "ResultDesc": "   "},
+    "padded-merchant": {"ResultCode": "0", "MerchantRequestID": "mr-padded "},
+    "overlength-resultdesc": {"ResultCode": "0", "ResultDesc": "d" * 256},
+    "overlength-merchant": {"ResultCode": "0", "MerchantRequestID": "m" * 129},
+    "overlength-resultcode": {"ResultCode": "9" * 33},
+    "nul-resultdesc": {"ResultCode": "0", "ResultDesc": "ok\x00"},
+    "nul-merchant": {"ResultCode": "0", "MerchantRequestID": "mr\x00x"},
+}
+
+
+@pytest.mark.parametrize("body", list(UNSTOREABLE.values()), ids=list(UNSTOREABLE))
+def test_unstoreable_provider_fields_are_recorded_as_unresolved(
+    repositories: tuple[Any, Any, Any],
+    engine: Engine,
+    no_payment_initiation: list[str],
+    body: dict[str, Any],
+) -> None:
+    _, _, evidence = repositories
+    checkout = _checkout()
+    claim = _attempt_without_initiation_merchant(repositories, checkout)
+    attempt = evidence.get_attempt(claim.claim.claim_id)
+    client = FakeQueryClient(
+        lambda c: interpret_stk_push_query_response(
+            c, http_status=200, payload={"ResponseCode": "0", "CheckoutRequestID": c, **body}
+        )
+    )
+
+    recording = StkQueryEvidenceService(evidence, client).query_and_record(claim.claim.claim_id)
+
+    assert client.calls == [checkout]  # one query, no retry
+    assert recording.correlated is False
+    row = recording.evidence
+    assert row.evidence_type == "provider_query_unresolved"
+    assert (row.result_code, row.checkout_request_id, row.merchant_request_id) == (None, None, None)
+    assert row.provider_diagnostics is not None
+    assert "structured_field_invalid" in row.provider_diagnostics["reasons"]
+    assert row.provider_diagnostics["unstorable_fields"]
+    response = row.provider_diagnostics["response"]
+    for key, value in body.items():  # original values kept, never trimmed or altered
+        assert response[key] == value.replace("\x00", "\ufffd")
+    assert recording.completion_established is False
+    assert recording.settlement_confirmed is False
+    assert no_payment_initiation == []
+    assert len(_stk_rows(engine, attempt.attempt_id)) == 1
+
+
+def test_padded_result_code_is_never_a_provider_result(
+    repositories: tuple[Any, Any, Any],
+) -> None:
+    _, _, evidence = repositories
+    checkout = _checkout()
+    claim = _attempt_without_initiation_merchant(repositories, checkout)
+    service = StkQueryEvidenceService(evidence, FakeQueryClient(_reply(ResultCode=" 0")))
+
+    recording = service.query_and_record(claim.claim.claim_id)
+
+    assert recording.evidence.evidence_type == "provider_query_unresolved"
+    assert recording.query.provider_result == "unrecognized"
+
+
+def test_valid_provider_result_without_initiation_merchant_is_still_observed(
+    repositories: tuple[Any, Any, Any],
+) -> None:
+    _, _, evidence = repositories
+    checkout = _checkout()
+    claim = _attempt_without_initiation_merchant(repositories, checkout)
+    service = StkQueryEvidenceService(
+        evidence, FakeQueryClient(_reply(ResultCode="0", ResultDesc="Processed"))
+    )
+
+    recording = service.query_and_record(claim.claim.claim_id)
+
+    assert recording.correlated is True
+    assert recording.evidence.evidence_type == "provider_response_observed"
+    assert recording.evidence.result_description == "Processed"
+    assert "structured_field_invalid" not in recording.evidence.provider_diagnostics["reasons"]
+
+
 # --- Refusals before any query ------------------------------------------------------------
 
 

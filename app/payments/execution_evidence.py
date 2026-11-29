@@ -100,6 +100,13 @@ DEFAULT_RAIL = "mpesa"
 MAX_OBSERVATION_KEY_LENGTH = 160
 CORRELATION_FIELDS = ("checkout_request_id", "merchant_request_id", "provider_transaction_id")
 STK_QUERY_SOURCE: EvidenceSource = "provider_stk_push_query"
+STK_QUERY_RESULT_FIELDS: dict[str, tuple[int, bool]] = {
+    "result_code": (32, True),
+    "result_description": (255, False),
+    "checkout_request_id": (128, True),
+    "merchant_request_id": (128, False),
+}
+"""Structured columns of an STK query result: (maximum length, required)."""
 """E2.3a: evidence from our own authenticated STK Push Query (migration 0011)."""
 _T = TypeVar("_T")
 
@@ -380,17 +387,15 @@ class PostgresExecutionEvidenceRepository:
         requested = _bounded("requested_checkout_request_id", requested_checkout_request_id, 128)
         fields: dict[str, str | None]
         if evidence.evidence_type == "provider_response_observed":
+            # The same rules the classifier applies (structured_field_problem).
             fields = {
-                "result_code": _bounded("result_code", evidence.result_code, 32),
-                "result_description": _optional_bounded(
-                    "result_description", evidence.result_description, 255
-                ),
-                "checkout_request_id": _bounded(
-                    "checkout_request_id", evidence.checkout_request_id, 128
-                ),
-                "merchant_request_id": _optional_bounded(
-                    "merchant_request_id", evidence.merchant_request_id, 128
-                ),
+                name: (
+                    _bounded(name, value, limit)
+                    if required
+                    else _optional_bounded(name, value, limit)
+                )
+                for name, (limit, required) in STK_QUERY_RESULT_FIELDS.items()
+                for value in (getattr(evidence, name),)
             }
             if fields["checkout_request_id"] != requested:
                 raise InvalidEvidenceError("A query result must carry the queried identifier.")
@@ -678,11 +683,35 @@ def _verify_claim_token(claim: PaymentExecutionClaimModel, claim_token: object) 
         raise ClaimOwnershipError("Claim token does not match the execution claim.")
 
 
+def structured_field_problem(value: object, limit: int, *, required: bool) -> str | None:
+    """Why ``value`` cannot be stored in a structured evidence column, or ``None``.
+
+    The single rule set behind ``_bounded``; the STK query classifier uses it to fall
+    back to unresolved evidence instead of failing after a provider call.
+    """
+
+    if value is None:
+        return "missing" if required else None
+    if not isinstance(value, str):
+        return "not_a_string"
+    if not value.strip():
+        return "empty"
+    if value != value.strip():
+        return "untrimmed"
+    if "\x00" in value:
+        return "nul_character"
+    if len(value) > limit:
+        return "too_long"
+    return None
+
+
 def _bounded(name: str, value: object, limit: int) -> str:
-    if not isinstance(value, str) or not value.strip() or value != value.strip():
+    problem = structured_field_problem(value, limit, required=True)
+    if problem in {"missing", "not_a_string", "empty", "untrimmed"}:
         raise InvalidEvidenceError(f"{name} must be a non-empty, trimmed string")
-    if len(value) > limit or "\x00" in value:
+    if problem is not None:
         raise InvalidEvidenceError(f"{name} must be at most {limit} characters")
+    assert isinstance(value, str)
     return value
 
 

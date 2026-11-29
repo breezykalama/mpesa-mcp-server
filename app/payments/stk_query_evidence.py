@@ -40,11 +40,13 @@ from uuid import uuid4
 
 from app.daraja.stk_push_query import StkPushQueryResult, redact_provider_payload
 from app.payments.execution_evidence import (
+    STK_QUERY_RESULT_FIELDS,
     ExecutionAttemptNotFoundError,
     ExecutionEvidenceError,
     ExecutionEvidenceRecord,
     PostgresExecutionEvidenceRepository,
     StkQueryEvidence,
+    structured_field_problem,
 )
 from app.payments.provider_verification import (
     AttemptCorrelationContext,
@@ -55,12 +57,6 @@ from app.payments.stk_query_observation import stk_query_observation
 
 SUPPORTED_IDENTITY = ProviderIdentity()
 REPORTED_RESULTS = frozenset({"reported_success", "reported_failure"})
-_COLUMN_LIMITS = {
-    "result_code": 32,
-    "result_description": 255,
-    "checkout_request_id": 128,
-    "merchant_request_id": 128,
-}
 
 
 class StkPushQueryClient(Protocol):
@@ -151,12 +147,14 @@ def classify_stk_query(
             "checkout_request_id": result.checkout_request_id,
             "merchant_request_id": result.merchant_request_id,
         }
-        oversized = [
-            name
-            for name, value in columns.items()
-            if value is not None and (len(value) > _COLUMN_LIMITS[name] or "\x00" in value)
-        ]
-        if correlation.status == "correlated" and not oversized:
+        # Same rules as the repository: a value it would refuse is never offered to it,
+        # so a predictable validation failure cannot lose the query after it was sent.
+        problems = {
+            name: problem
+            for name, (limit, required) in STK_QUERY_RESULT_FIELDS.items()
+            if (problem := structured_field_problem(columns[name], limit, required=required))
+        }
+        if correlation.status == "correlated" and not problems:
             return (
                 StkQueryEvidence(
                     evidence_type="provider_response_observed",
@@ -168,8 +166,10 @@ def classify_stk_query(
         diagnostics["correlation"] = {
             "status": correlation.status,
             "reasons": list(correlation.reasons),
-            "unstorable_fields": oversized,
         }
+        if problems:
+            diagnostics["reasons"] = [*diagnostics["reasons"], "structured_field_invalid"]
+            diagnostics["unstorable_fields"] = problems
     return (
         StkQueryEvidence(
             evidence_type="provider_query_unresolved",
@@ -217,5 +217,5 @@ def _storable(value: Any) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return repr(value)
     if isinstance(value, str) and "\x00" in value:
-        return value.replace("\x00", "�")
+        return value.replace("\x00", "\ufffd")
     return value

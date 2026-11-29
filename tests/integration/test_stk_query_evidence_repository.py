@@ -677,3 +677,101 @@ def test_sqlite_migration_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyP
     finally:
         sqlite_engine.dispose()
         get_settings.cache_clear()
+
+
+def test_populated_sqlite_migration_round_trip_keeps_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'stk-query-populated.sqlite'}"
+    config = alembic_config(database_url, monkeypatch)
+    sqlite_engine = create_engine(database_url)
+    columns = (
+        "evidence_id, attempt_id, claim_id, approval_id, payload_hash, sequence,"
+        " evidence_type, evidence_source, verification_level, observation_key, evidence_hash,"
+        " result_code, checkout_request_id, provider_diagnostics"
+    )
+    rows = [
+        (
+            "e-1",
+            1,
+            "submission_started",
+            "execution_worker",
+            "submission_started",
+            None,
+            None,
+            None,
+        ),
+        (
+            "e-2",
+            2,
+            "provider_response_observed",
+            "provider_stk_push_query",
+            "q-1",
+            "1032",
+            "ws_CO_sqlite",
+            '{"transport": "completed"}',
+        ),
+        (
+            "e-3",
+            3,
+            "provider_query_unresolved",
+            "provider_stk_push_query",
+            "q-2",
+            None,
+            None,
+            '{"transport": "timeout"}',
+        ),
+    ]
+    try:
+        command.upgrade(config, "head")
+        with sqlite_engine.begin() as connection:
+            for evidence_id, sequence, kind, source, key, code, checkout, diagnostics in rows:
+                connection.execute(
+                    text(
+                        f"INSERT INTO payment_execution_evidence ({columns}) VALUES (:id, 'a-1',"
+                        " 'c-1', 'p-1', :hash, :seq, :kind, :source, 'unverified', :key,"
+                        " :hash, :code, :checkout, :diag)"
+                    ),
+                    {
+                        "id": evidence_id,
+                        "hash": "e" * 64,
+                        "seq": sequence,
+                        "kind": kind,
+                        "source": source,
+                        "key": key,
+                        "code": code,
+                        "checkout": checkout,
+                        "diag": diagnostics,
+                    },
+                )
+
+        def stored() -> list[tuple[Any, ...]]:
+            with sqlite_engine.connect() as connection:
+                return [
+                    tuple(row)
+                    for row in connection.execute(
+                        text(
+                            "SELECT evidence_id, evidence_type, evidence_source, result_code,"
+                            " checkout_request_id FROM payment_execution_evidence"
+                            " ORDER BY sequence"
+                        )
+                    )
+                ]
+
+        before = stored()
+        command.downgrade(config, PREVIOUS_REVISION)
+        assert stored() == before  # no evidence deleted or rewritten
+        columns_after = {
+            c["name"] for c in inspect(sqlite_engine).get_columns("payment_execution_evidence")
+        }
+        assert "provider_diagnostics" not in columns_after  # this column's data is lost
+
+        command.upgrade(config, "head")
+        assert stored() == before
+        columns_after = {
+            c["name"] for c in inspect(sqlite_engine).get_columns("payment_execution_evidence")
+        }
+        assert "provider_diagnostics" in columns_after
+    finally:
+        sqlite_engine.dispose()
+        get_settings.cache_clear()

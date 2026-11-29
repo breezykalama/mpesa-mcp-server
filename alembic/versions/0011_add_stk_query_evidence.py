@@ -24,9 +24,13 @@ change:
 Existing rows and all E2.1 rules (append-only triggers, submission-first, ownership,
 ``verification_level = 'unverified'``) are unchanged.
 
-Downgrade restores the E2.1 CHECK as ``NOT VALID`` on PostgreSQL, so it never fails or
-deletes append-only evidence; existing STK query rows are kept, but their diagnostics
-column is dropped.
+Downgrade never fails on, deletes or rewrites existing evidence. On PostgreSQL it
+restores the E2.1 CHECK as ``NOT VALID``. SQLite has no ``NOT VALID``, so when STK query
+rows exist its downgrade keeps the widened source CHECK (a superset of E2.1's) instead
+of the E2.1 one. In both cases dropping ``provider_diagnostics`` necessarily loses that
+column's data; the rows themselves are kept. Re-upgrading SQLite with such rows skips
+the diagnostics-required CHECK, because those rows no longer have diagnostics
+(PostgreSQL adds it ``NOT VALID``, enforcing it for new rows only).
 """
 
 from __future__ import annotations
@@ -82,6 +86,19 @@ def _is_postgresql() -> bool:
     return op.get_bind().dialect.name == "postgresql"
 
 
+def _has_stk_query_rows() -> bool:
+    count = (
+        op.get_bind()
+        .execute(
+            sa.text(
+                f"SELECT count(*) FROM {TABLE} WHERE evidence_source = 'provider_stk_push_query'"
+            )
+        )
+        .scalar_one()
+    )
+    return bool(count)
+
+
 def upgrade() -> None:
     if _is_postgresql():
         op.add_column(TABLE, sa.Column("provider_diagnostics", DOCUMENT_JSON, nullable=True))
@@ -99,11 +116,15 @@ def upgrade() -> None:
             "provider_diagnostics IS NULL OR jsonb_typeof(provider_diagnostics) = 'object'",
         )
         return
+    # SQLite rebuilds the table and re-checks every row; STK query rows kept by an earlier
+    # downgrade have no diagnostics, so the diagnostics CHECK is only added without them.
+    keep_existing = _has_stk_query_rows()
     with op.batch_alter_table(TABLE) as batch:
         batch.add_column(sa.Column("provider_diagnostics", DOCUMENT_JSON, nullable=True))
         batch.drop_constraint(TYPE_SOURCE_CHECK, type_="check")
         batch.create_check_constraint(TYPE_SOURCE_CHECK, STK_QUERY_TYPE_SOURCE)
-        batch.create_check_constraint(DIAGNOSTICS_CHECK, STK_QUERY_DIAGNOSTICS)
+        if not keep_existing:
+            batch.create_check_constraint(DIAGNOSTICS_CHECK, STK_QUERY_DIAGNOSTICS)
 
 
 def downgrade() -> None:
@@ -118,8 +139,20 @@ def downgrade() -> None:
         )
         op.drop_column(TABLE, "provider_diagnostics")
         return
+    # SQLite has no NOT VALID: with STK query rows present the widened (superset) source
+    # CHECK is kept so the rebuilt table never rejects existing evidence.
+    keep_widened = _has_stk_query_rows()
     with op.batch_alter_table(TABLE) as batch:
-        batch.drop_constraint(DIAGNOSTICS_CHECK, type_="check")
-        batch.drop_constraint(TYPE_SOURCE_CHECK, type_="check")
-        batch.create_check_constraint(TYPE_SOURCE_CHECK, E21_TYPE_SOURCE)
+        if _has_check(DIAGNOSTICS_CHECK):
+            batch.drop_constraint(DIAGNOSTICS_CHECK, type_="check")
+        if not keep_widened:
+            batch.drop_constraint(TYPE_SOURCE_CHECK, type_="check")
+            batch.create_check_constraint(TYPE_SOURCE_CHECK, E21_TYPE_SOURCE)
         batch.drop_column("provider_diagnostics")
+
+
+def _has_check(name: str) -> bool:
+    return any(
+        check.get("name") == name
+        for check in sa.inspect(op.get_bind()).get_check_constraints(TABLE)
+    )
