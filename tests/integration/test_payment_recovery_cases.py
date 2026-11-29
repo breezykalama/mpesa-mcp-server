@@ -362,6 +362,53 @@ def test_concurrent_creation_produces_one_case(
     assert len(stores["cases"].list_events(case_id)) == 1
 
 
+def test_closed_case_flag_after_late_consistent_evidence(
+    stores: dict[str, Any], engine: Engine
+) -> None:
+    claim, checkout = _initiated(stores)
+    service, cases = stores["service"], stores["cases"]
+    opened = service.evaluate_and_open(claim.claim.claim_id)  # missing payment result
+    assert opened.case is not None and opened.created is True
+    assert opened.closed_case_exists is False  # active case
+    closed = cases.close_case(
+        opened.case.case_id,
+        operator=OPERATOR,
+        decision="investigation_complete",
+        rationale="Awaiting no further action.",
+    )
+    still_uncertain = service.evaluate_and_open(claim.claim.claim_id)
+    assert still_uncertain.case == closed
+    assert still_uncertain.closed_case_exists is True  # closed, investigation still required
+
+    _callback(stores, claim, checkout, "0")  # late, consistent provider evidence
+    events_before = cases.list_events(closed.case_id)
+
+    late = service.evaluate_and_open(claim.claim.claim_id)
+
+    assert late.assessment.investigation_required is False
+    assert late.case == closed
+    assert late.created is False
+    assert late.closed_case_exists is True  # flag no longer depends on the assessment
+    assert cases.list_events(closed.case_id) == events_before
+    assert _case_count(engine, closed.attempt_id) == 1
+
+
+def test_closed_case_flag_is_false_without_a_closed_case(stores: dict[str, Any]) -> None:
+    clean, _ = _initiated(stores)
+    _query(stores, clean, _query_reply("0"))
+    none = stores["service"].evaluate_and_open(clean.claim.claim_id)
+    assert none.case is None and none.closed_case_exists is False
+
+    active_claim, checkout = _initiated(stores)
+    first = stores["service"].evaluate_and_open(active_claim.claim.claim_id)
+    _callback(stores, active_claim, checkout, "0")  # assessment becomes clean
+    active = stores["service"].evaluate_and_open(active_claim.claim.claim_id)
+    assert active.assessment.investigation_required is False
+    assert active.case == first.case and active.case is not None
+    assert active.case.status == "open"
+    assert active.closed_case_exists is False
+
+
 def test_unknown_claim_and_unreachable_database_fail_closed(stores: dict[str, Any]) -> None:
     with pytest.raises(ExecutionAttemptNotFoundError):
         stores["service"].evaluate_and_open(str(uuid4()))

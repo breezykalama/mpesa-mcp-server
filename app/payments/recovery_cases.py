@@ -552,7 +552,14 @@ class RecoveryCaseService:
         assessment = assess_financial_outcome(attempt, self._evidence.list_evidence(claim_id))
         if not assessment.investigation_required:
             current = self._cases.get_current_case(attempt.attempt_id)
-            return RecoveryCaseResult(assessment, current, created=False, closed_case_exists=False)
+            # Derived from the returned case, never from the assessment: new evidence
+            # must not change how an existing (possibly closed) case is reported.
+            return RecoveryCaseResult(
+                assessment,
+                current,
+                created=False,
+                closed_case_exists=current is not None and current.status == "closed",
+            )
         if assessment.outcome not in OPENING_REASONS:  # pragma: no cover - policy invariant
             raise InvalidRecoveryCaseInputError("Assessment cannot open a recovery case.")
         reason: OpeningReason = assessment.outcome  # type: ignore[assignment]
