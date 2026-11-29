@@ -127,12 +127,18 @@ class Evidence:
             **fields,
         )
 
-    def unresolved_query(self, transport: str = "timeout") -> ExecutionEvidenceRecord:
+    def unresolved_query(
+        self, transport: str = "timeout", *, diagnostics: Any = None
+    ) -> ExecutionEvidenceRecord:
         return self._record(
             evidence_type="provider_query_unresolved",
             evidence_source="provider_stk_push_query",
             observation_key=f"provider_stk_push_query:q-{self.sequence + 1}",
-            provider_diagnostics={"classification": "unresolved", "transport": transport},
+            provider_diagnostics=(
+                {"classification": "unresolved", "transport": transport}
+                if diagnostics is None
+                else diagnostics
+            ),
         )
 
 
@@ -366,6 +372,235 @@ def test_unsupported_provider_or_rail_conflicts(field: str) -> None:
     assert "unsupported_provider_or_rail" in result.conflict_reasons
     assert result.reported_results == ()
     assert result.investigation_required is True
+
+
+# --- Finding A: bound but uncorrelated contradictory evidence ------------------------------
+
+
+def _every_order(records: list[ExecutionEvidenceRecord]) -> FinancialOutcomeAssessment:
+    results = {
+        assess_financial_outcome(ATTEMPT, list(order) + list(order[:1]))
+        for order in itertools.permutations(records)
+    }
+    assert len(results) == 1
+    return next(iter(results))
+
+
+@pytest.mark.parametrize(("callback_code", "query_code"), [("1032", "0"), ("0", "1032")])
+def test_bound_missing_id_callback_contradicts_a_correlated_query(
+    callback_code: str, query_code: str
+) -> None:
+    e, records = _base()
+    callback = e.callback(callback_code, checkout_request_id=None, provider_transaction_id=None)
+    query = e.query(query_code)
+
+    result = _every_order([*records, callback, query])
+
+    assert result.outcome == "conflicting_provider_evidence"
+    assert result.investigation_required is True
+    assert "contradicting_uncorrelated_provider_report" in result.conflict_reasons
+    assert [r.evidence_id for r in result.reported_results] == [query.evidence_id]
+    roles = {ref.evidence_id: ref.role for ref in result.evidence}
+    assert roles[callback.evidence_id] == "conflict"
+    _never_verified(result)
+
+
+def test_bound_missing_id_query_alone_cannot_establish_an_outcome() -> None:
+    e, records = _base()
+
+    result = _assess(*records, e.query("0", checkout_request_id=None))
+
+    assert result.outcome == "unresolved_provider_evidence"
+    assert result.reported_results == ()
+
+
+def test_agreeing_uncorrelated_evidence_does_not_block_a_clean_result() -> None:
+    e, records = _base()
+    callback = e.callback("0", checkout_request_id=None, provider_transaction_id=None)
+
+    result = _every_order([*records, callback, e.query("0")])
+
+    assert result.outcome == "provider_reported_success_unverified"
+    assert result.conflict_reasons == ()
+    assert len(result.reported_results) == 1
+
+
+# --- Finding B: unresolved query diagnostics -------------------------------------------------
+
+
+def _diagnostics(**values: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "classification": "unresolved",
+        "transport": "completed",
+        "request_acceptance": "accepted",
+        "provider_result": "not_reported",
+        "identity_matches": True,
+        "result_code": None,
+        "reasons": [],
+    }
+    base.update(values)
+    return base
+
+
+def test_recorded_query_correlation_conflict_is_a_conflict() -> None:
+    e, records = _base()
+    unresolved = e.unresolved_query(
+        diagnostics=_diagnostics(
+            provider_result="reported_success",
+            result_code="0",
+            correlation={"status": "conflicting", "reasons": ["merchant_request_id_mismatch"]},
+        )
+    )
+
+    result = _every_order([*records, e.callback("0"), unresolved])
+
+    assert result.outcome == "conflicting_provider_evidence"
+    assert {"recorded_query_correlation_conflict", "merchant_request_id_mismatch"} <= set(
+        result.conflict_reasons
+    )
+    assert result.investigation_required is True
+    assert all(r.evidence_id != unresolved.evidence_id for r in result.reported_results)
+    roles = {ref.evidence_id: ref.role for ref in result.evidence}
+    assert roles[unresolved.evidence_id] == "conflict"
+
+
+def test_unstoreable_contradictory_query_code_conflicts() -> None:
+    e, records = _base()
+    unresolved = e.unresolved_query(
+        diagnostics=_diagnostics(
+            provider_result="reported_failure",
+            result_code="1032",
+            reasons=["structured_field_invalid"],
+        )
+    )
+
+    result = _every_order([*records, e.callback("0"), unresolved])
+
+    assert result.outcome == "conflicting_provider_evidence"
+    assert "contradicting_uncorrelated_provider_report" in result.conflict_reasons
+
+
+@pytest.mark.parametrize(
+    "diagnostics",
+    [
+        _diagnostics(provider_result="reported_success", result_code="0"),
+        _diagnostics(provider_result="reported_failure", result_code="1032"),
+    ],
+    ids=["success", "failure"],
+)
+def test_diagnostic_only_result_never_becomes_an_outcome(diagnostics: dict[str, Any]) -> None:
+    e, records = _base()
+
+    result = _assess(*records, e.unresolved_query(diagnostics=diagnostics))
+
+    assert result.outcome == "unresolved_provider_evidence"
+    assert result.reported_results == ()
+    assert result.investigation_required is True
+    assert "provider_query_unresolved" in result.uncertainty_reasons
+
+
+@pytest.mark.parametrize(
+    "diagnostics",
+    [
+        None,
+        [],
+        "not-a-document",
+        {"correlation": "garbage", "provider_result": 7, "result_code": ["0"]},
+        {"provider_result": "reported_success", "result_code": "abc"},
+        {"provider_result": "reported_success", "result_code": "0", "identity_matches": False},
+        _diagnostics(transport="timeout"),
+        _diagnostics(transport="http_error", request_acceptance="rejected"),
+    ],
+    ids=[
+        "absent",
+        "list",
+        "string",
+        "malformed",
+        "unrecognized-code",
+        "identity-mismatch",
+        "timeout",
+        "http-error",
+    ],
+)
+def test_unusable_or_inconclusive_diagnostics_stay_uncertain(diagnostics: Any) -> None:
+    e, records = _base()
+    # Non-object diagnostics cannot be stored (JSONB object CHECK) or validated; build
+    # them without validation to prove legacy or malformed data never raises.
+    unresolved = e.unresolved_query(diagnostics={}).model_copy(
+        update={"provider_diagnostics": diagnostics}
+    )
+
+    alone = _assess(*records, unresolved)
+    with_report = _every_order([*records, unresolved, e.query("0")])
+
+    assert alone.outcome == "unresolved_provider_evidence"
+    assert alone.reported_results == ()
+    assert with_report.outcome == "provider_reported_success_unverified"
+    assert "provider_query_unresolved" in with_report.uncertainty_reasons
+
+
+# --- Finding C: rejected initiation followed by success -----------------------------------
+
+
+@pytest.mark.parametrize("source", ["callback", "query"])
+def test_success_after_rejected_initiation_conflicts(source: str) -> None:
+    e = Evidence()
+    records = [e.submitted(), e.initiation("1")]
+    report = getattr(e, source)("0")
+
+    result = _every_order([*records, report])
+
+    assert result.outcome == "conflicting_provider_evidence"
+    assert result.investigation_required is True
+    assert result.conflict_reasons  # callback: E2.2a rule; query: the new rule
+    if source == "query":
+        assert "reported_success_after_rejected_initiation" in result.conflict_reasons
+
+
+def test_missing_initiation_code_is_not_a_rejection() -> None:
+    e = Evidence()
+
+    result = _assess(e.submitted(), e.initiation(None), e.query("0"))  # type: ignore[arg-type]
+
+    assert result.outcome == "provider_reported_success_unverified"
+    assert "reported_success_after_rejected_initiation" not in result.conflict_reasons
+
+
+def test_accepted_initiation_with_a_valid_report_is_unchanged() -> None:
+    e, records = _base()
+
+    result = _assess(*records, e.query("1037"))
+
+    assert result.outcome == "provider_reported_failure_unverified"
+    assert result.conflict_reasons == ()
+
+
+def test_rejected_initiation_alone_is_not_a_failed_payment() -> None:
+    e = Evidence()
+
+    result = _assess(e.submitted(), e.initiation("1"))
+
+    assert result.outcome == "no_financial_result_reported"
+    assert result.reported_results == ()
+    assert "initiation_rejected" in result.notes
+    assert result.investigation_required is True
+
+
+def test_conflicts_always_require_investigation() -> None:
+    e, records = _base()
+    scenarios = [
+        [*records, e.callback("0"), e.query("1032")],
+        [
+            *records,
+            e.callback("1032", checkout_request_id=None, provider_transaction_id=None),
+            e.query("0"),
+        ],
+        [e.submitted(), e.initiation("1"), e.query("0")],
+    ]
+    for scenario in scenarios:
+        result = assess_financial_outcome(ATTEMPT, scenario)
+        assert result.outcome == "conflicting_provider_evidence"
+        assert result.investigation_required is True
 
 
 # --- Determinism ---------------------------------------------------------------------------

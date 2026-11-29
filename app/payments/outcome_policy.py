@@ -176,17 +176,33 @@ def assess_financial_outcome(
     )
 
     reported: list[ReportedResult] = []
+    # Contradiction-only evidence: provider-reported codes from this attempt's evidence
+    # that cannot be attributed by identifier (or exist only in stored diagnostics).
+    # They can make an assessment conflicting but never establish an outcome.
+    contradictions: list[tuple[str, str]] = []
+    rejected_initiation = False
     for record, observation in observations:
         outcome = correlate_observation(observation, [context])
         if outcome.status != "correlated" or not supported:
             roles[record.evidence_id] = (
                 "uncertainty" if outcome.status == "uncorrelated" and supported else "conflict"
             )
+            if (
+                supported
+                and record.evidence_source in RESULT_REPORTING_SOURCES
+                and _classify(record.result_code) is not None
+            ):
+                assert record.result_code is not None
+                contradictions.append((record.evidence_id, record.result_code))
             continue
         if record.evidence_source not in RESULT_REPORTING_SOURCES:
-            roles[record.evidence_id] = (
-                "acknowledgment" if record.evidence_source == INITIATION_SOURCE else "context"
-            )
+            if record.evidence_source == INITIATION_SOURCE:
+                roles[record.evidence_id] = "acknowledgment"
+                # Only an explicit, non-"0" initiation code is a rejection.
+                if record.result_code is not None and record.result_code != REPORTED_SUCCESS_CODE:
+                    rejected_initiation = True
+            else:
+                roles[record.evidence_id] = "context"
             continue
         classification = _classify(record.result_code)
         if classification is None:
@@ -212,6 +228,13 @@ def assess_financial_outcome(
         elif record.evidence_type == "provider_query_unresolved":
             uncertain.add("provider_query_unresolved")
             roles[record.evidence_id] = "uncertainty"
+            if supported:
+                recorded_conflicts, code = _unresolved_query_signals(record.provider_diagnostics)
+                if recorded_conflicts:
+                    conflicts.update(recorded_conflicts)
+                    roles[record.evidence_id] = "conflict"
+                if code is not None:
+                    contradictions.append((record.evidence_id, code))
         elif record.evidence_id not in roles:
             roles[record.evidence_id] = "context"
 
@@ -223,6 +246,28 @@ def assess_financial_outcome(
             roles[result.evidence_id] = "conflict"
     elif len({result.source for result in reported}) > 1:
         notes.add("agreeing_sources_are_not_independent_authority")
+
+    # Contradiction-only codes must agree with every correlated report and each other.
+    all_codes = {r.result_code for r in reported} | {code for _, code in contradictions}
+    if contradictions and len(all_codes) > 1:
+        conflicts.add("contradicting_uncorrelated_provider_report")
+        if len({_classify(code) for code in all_codes}) > 1:
+            conflicts.add("provider_success_and_failure_reported")
+        for evidence_id, _ in contradictions:
+            roles[evidence_id] = "conflict"
+        for result in reported:
+            roles[result.evidence_id] = "conflict"
+
+    # A reported success after an explicitly rejected initiation is contradictory (the
+    # callback form is already E2.2a's callback_after_rejected_initiation).
+    if rejected_initiation:
+        notes.add("initiation_rejected")
+        success_ids = [r.evidence_id for r in reported if r.classification == "reported_success"]
+        success_ids += [eid for eid, code in contradictions if code == REPORTED_SUCCESS_CODE]
+        if success_ids:
+            conflicts.add("reported_success_after_rejected_initiation")
+            for evidence_id in success_ids:
+                roles[evidence_id] = "conflict"
 
     submitted = any(r.evidence_type == "submission_started" for r in own)
     status: FinancialOutcomeStatus
@@ -299,6 +344,35 @@ def _classify(code: str | None) -> ReportedClassification | None:
     if code is None or not code.isascii() or not code.isdigit():
         return None
     return "reported_success" if code == REPORTED_SUCCESS_CODE else "reported_failure"
+
+
+def _unresolved_query_signals(diagnostics: object) -> tuple[set[str], str | None]:
+    """Conflicts and a contradiction-only code recorded in unresolved query diagnostics.
+
+    Read conservatively: anything missing, malformed or of the wrong type is ignored
+    (the row stays plain uncertainty). A recorded E2.2a correlation conflict becomes a
+    conflict. A provider-reported result code counts only when the stored interpreter
+    outcome says the query was accepted, matched the queried identifier and carried an
+    all-digit code; it is used for contradiction detection only, never as an outcome.
+    """
+
+    if not isinstance(diagnostics, dict):
+        return set(), None
+    conflicts: set[str] = set()
+    correlation = diagnostics.get("correlation")
+    if isinstance(correlation, dict) and correlation.get("status") in ("conflicting", "ambiguous"):
+        conflicts.add("recorded_query_correlation_conflict")
+        reasons = correlation.get("reasons")
+        if isinstance(reasons, list):
+            conflicts.update(r for r in reasons if isinstance(r, str) and r in CONFLICT_REASONS)
+    code = diagnostics.get("result_code")
+    reported = (
+        diagnostics.get("provider_result") in ("reported_success", "reported_failure")
+        and diagnostics.get("identity_matches") is True
+        and isinstance(code, str)
+        and _classify(code) is not None
+    )
+    return conflicts, code if reported and isinstance(code, str) else None
 
 
 def _cross_source_conflicts(reported: list[ReportedResult]) -> set[str]:

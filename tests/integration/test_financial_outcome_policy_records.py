@@ -304,6 +304,44 @@ def test_assessment_is_identical_in_a_fresh_process(
     assert "agreeing_sources_are_not_independent_authority" in local.notes
 
 
+def test_stored_query_conflict_diagnostics_reach_the_assessment(
+    repositories: tuple[Any, Any, Any],
+    engine: Engine,
+) -> None:
+    _, _, evidence = repositories
+    claim, checkout = _initiated(repositories)
+    _callback(evidence, claim, checkout, "0")
+
+    def mismatched_merchant(c: str) -> StkPushQueryResult:
+        payload = {
+            "ResponseCode": "0",
+            "CheckoutRequestID": c,
+            "MerchantRequestID": "mr-someone-else",
+            "ResultCode": "1032",
+        }
+        return interpret_stk_push_query_response(c, http_status=200, payload=payload)
+
+    recording = StkQueryEvidenceService(
+        evidence, FakeQueryClient(mismatched_merchant)
+    ).query_and_record(claim.claim.claim_id)
+    assert recording.evidence.evidence_type == "provider_query_unresolved"
+    before = _snapshot(engine)
+
+    assessment = assess_claim_outcome(evidence, claim.claim.claim_id)
+
+    assert assessment is not None
+    assert assessment.outcome == "conflicting_provider_evidence"
+    assert {
+        "recorded_query_correlation_conflict",
+        "merchant_request_id_mismatch",
+        "contradicting_uncorrelated_provider_report",
+    } <= set(assessment.conflict_reasons)
+    assert [r.source for r in assessment.reported_results] == ["provider_callback"]
+    assert assessment.investigation_required is True
+    assert assessment.verification_eligible is False
+    assert _snapshot(engine) == before
+
+
 def test_unknown_claim_has_no_assessment(repositories: tuple[Any, Any, Any]) -> None:
     _, _, evidence = repositories
 
