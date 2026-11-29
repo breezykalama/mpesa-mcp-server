@@ -441,6 +441,8 @@ class PaymentExecutionEvidenceModel(Base):
     checkout_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     merchant_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     provider_transaction_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    provider_diagnostics: Mapped[dict[str, Any] | None] = mapped_column(DocumentJSON, nullable=True)
+    """Redacted STK Push Query outcome (migration 0011); only on STK query rows."""
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

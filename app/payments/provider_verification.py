@@ -601,13 +601,16 @@ def observation_from_evidence(
     )
 
 
-def _provider_source(source: EvidenceSource) -> ProviderObservationSource:
+def _provider_source(source: EvidenceSource) -> VerificationSource:
     if source == INITIATION_SOURCE:
         return INITIATION_SOURCE
     if source == CALLBACK_SOURCE:
         return CALLBACK_SOURCE
     if source == STATUS_QUERY_SOURCE:
         return STATUS_QUERY_SOURCE
+    if source == STK_PUSH_QUERY_SOURCE:
+        # Stored E2.3a STK query results keep their own source; never a callback.
+        return STK_PUSH_QUERY_SOURCE
     raise ValueError(f"Not a provider observation source: {source!r}")
 
 
