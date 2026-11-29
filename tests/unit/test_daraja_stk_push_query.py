@@ -325,6 +325,94 @@ def test_oauth_failures_stay_unknown_and_send_no_query() -> None:
         assert recorder.query_requests == []
 
 
+class CountingBreaker(DarajaCircuitBreaker):
+    """Circuit breaker that counts recorded outcomes."""
+
+    def __init__(self) -> None:
+        super().__init__(enabled=True, failure_threshold=5, recovery_seconds=60)
+        self.failures = 0
+        self.successes = 0
+
+    def record_failure(self) -> None:
+        self.failures += 1
+        super().record_failure()
+
+    def record_success(self) -> None:
+        self.successes += 1
+        super().record_success()
+
+
+MALFORMED_OAUTH: list[Callable[[httpx.Request], httpx.Response]] = [
+    lambda request: httpx.Response(200, content=b"not json; access_token=sandbox-token"),
+    lambda request: httpx.Response(200, json=[{"access_token": "sandbox-token"}]),
+    lambda request: httpx.Response(200, content=b"null"),
+    lambda request: httpx.Response(200, json=42),
+    lambda request: httpx.Response(200, json="sandbox-token"),
+    lambda request: httpx.Response(200, json={}),
+    lambda request: httpx.Response(200, json={"access_token": ""}),
+    lambda request: httpx.Response(200, json={"access_token": None}),
+    lambda request: httpx.Response(200, json={"access_token": 12345}),
+]
+MALFORMED_OAUTH_IDS = [
+    "invalid-json",
+    "array",
+    "null",
+    "number",
+    "string",
+    "empty-object",
+    "empty-access",
+    "null-access",
+    "numeric-access",
+]
+
+
+@pytest.mark.parametrize("oauth", MALFORMED_OAUTH, ids=MALFORMED_OAUTH_IDS)
+def test_malformed_oauth_response_is_a_structured_oauth_failure(
+    oauth: Callable[[httpx.Request], httpx.Response],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    breaker = CountingBreaker()
+    recorder = Recorder(_respond(**ACCEPTED, ResultCode="0"), oauth=oauth)
+
+    result = _client(recorder, circuit_breaker=breaker).query_stk_push_status(CHECKOUT)
+
+    assert result.transport == "oauth_failed"
+    assert result.request_acceptance == "unknown"
+    assert result.provider_result == "not_reported"
+    assert stk_query_observation(result) is None
+    assert recorder.query_requests == []
+    assert len(recorder.requests) == 1  # one OAuth request, no automatic retry
+    assert (breaker.failures, breaker.successes) == (1, 0)
+    _assert_never_completion(result)
+    rendered = result.model_dump_json()
+    logged = " ".join(f"{record.getMessage()} {record.__dict__}" for record in caplog.records)
+    for value in SECRET_VALUES:
+        assert value not in rendered
+        assert value not in logged
+
+
+def test_valid_oauth_sends_exactly_one_query_and_records_success() -> None:
+    breaker = CountingBreaker()
+    recorder = Recorder(_respond(**ACCEPTED, ResultCode="0"))
+
+    result = _client(recorder, circuit_breaker=breaker).query_stk_push_status(CHECKOUT)
+
+    assert result.transport == "completed"
+    assert len(recorder.query_requests) == 1
+    assert (breaker.failures, breaker.successes) == (0, 1)
+
+
+@pytest.mark.parametrize("missing", ["passkey", "shortcode", "consumer_secret"])
+def test_missing_local_credentials_still_raise_before_any_request(missing: str) -> None:
+    settings = sandbox_settings().model_copy(update={f"daraja_{missing}": None})
+    recorder = Recorder(_respond(**ACCEPTED))
+
+    with pytest.raises(ValueError, match="DARAJA_"):
+        _client(recorder, settings).query_stk_push_status(CHECKOUT)
+    assert recorder.requests == []
+
+
 def test_malformed_responses_stay_unknown() -> None:
     not_json = Recorder(lambda request: httpx.Response(200, content=b"<html>oops</html>"))
     array = Recorder(lambda request: httpx.Response(200, json=[ACCEPTED]))

@@ -471,6 +471,11 @@ class RealDarajaClient:
         ):
             raise ValueError("checkout_request_id must be a non-empty, trimmed string.")
 
+        # Local configuration is validated before any request, so a missing credential
+        # raises ValueError instead of being reported as a provider failure.
+        for credential_name in ("consumer_key", "consumer_secret", "shortcode", "passkey"):
+            self._required_credential(credential_name)
+
         try:
             self._circuit_breaker.before_call()
         except CircuitBreakerOpenError:
@@ -481,7 +486,7 @@ class RealDarajaClient:
             extra={"event_type": "daraja_stk_push_query_started"},
         )
         try:
-            token = self._get_oauth_token()
+            token = self._stk_query_access_token()
         except httpx.HTTPStatusError as exc:
             self._circuit_breaker.record_failure()
             return self._stk_query_failed(
@@ -493,9 +498,7 @@ class RealDarajaClient:
         except httpx.HTTPError:
             self._circuit_breaker.record_failure()
             return self._stk_query_failed(checkout_request_id, "connection_error")
-        except ValueError as exc:
-            if "access token" not in str(exc):
-                raise  # missing configuration, not a provider failure
+        if token is None:
             self._circuit_breaker.record_failure()
             return self._stk_query_failed(checkout_request_id, "oauth_failed")
 
@@ -542,6 +545,37 @@ class RealDarajaClient:
             },
         )
         return result
+
+    def _stk_query_access_token(self) -> str | None:
+        """Acquire an OAuth token for the STK query; ``None`` if the body is unusable.
+
+        Same request as ``_get_oauth_token`` (existing endpoint, credentials, timeout and
+        transport retries), but a 2xx body that is not JSON, not a JSON object, or has no
+        non-empty string ``access_token`` is reported as ``None`` instead of raising, so
+        the query can return a structured ``oauth_failed`` result. Transport and HTTP
+        status errors still raise ``httpx`` exceptions for the caller to classify. The
+        response body is never logged. ``_get_oauth_token`` is unchanged.
+        """
+
+        response = self._request_with_retries(
+            "GET",
+            f"{self._base_url}{OAUTH_TOKEN_PATH}",
+            params={"grant_type": "client_credentials"},
+            auth=(
+                self._required_credential("consumer_key"),
+                self._required_credential("consumer_secret"),
+            ),
+            retry_http_statuses={502, 503, 504},
+        )
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError:
+            return None
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or token == "":
+            return None
+        return token
 
     def _stk_query_failed(
         self,
