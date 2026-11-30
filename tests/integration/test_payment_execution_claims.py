@@ -966,6 +966,7 @@ def test_claim_creation_is_not_exposed_to_agents_or_public_interfaces() -> None:
             "execution_claims.py",
             "execution_evidence.py",
             "execution_preparation.py",
+            "payment_submission.py",  # E3.2: internal, unwired dispatch
         }:
             continue
         tree = ast.parse(source.read_text(encoding="utf-8"))

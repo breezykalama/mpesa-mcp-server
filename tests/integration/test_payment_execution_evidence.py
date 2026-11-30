@@ -1204,6 +1204,7 @@ def test_evidence_is_not_exposed_to_agents_or_public_interfaces() -> None:
             "container.py",  # E2.3c.3: builds the recovery API's services
             "recovery_routes.py",  # E2.3c.3: maps a missing attempt to a generic 404
             "execution_preparation.py",  # E3.1: internal, unwired preparation
+            "payment_submission.py",  # E3.2: internal, unwired dispatch
         }:
             continue
         tree = ast.parse(source.read_text(encoding="utf-8"))

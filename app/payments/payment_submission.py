@@ -1,0 +1,814 @@
+"""Controlled, single-dispatch provider submission of prepared payments (Slice E3.2).
+
+``PaymentSubmissionService.submit`` sends one E3.1-prepared payment to the provider at
+most once, through the existing ``PaymentProviderProtocol`` adapter
+(``DarajaPaymentProvider`` in practice):
+
+1. The caller must be the trusted internal execution service: an OIDC JWKS-verified
+   *application* principal from a trusted issuer whose subject is explicitly allowed.
+   Humans approve payments; they cannot dispatch them. A claim token alone is never
+   permission to dispatch.
+2. In one locked transaction: load the persisted preparation, lock its claim, require
+   this worker to own the claim and the presented token to match it, re-verify the
+   attempt, the approval and the canonical payload against the preparation, then
+   reserve the single ``payment_dispatch_operations`` row (``reserved``). Commit.
+3. In a second locked transaction: re-verify, write ``submission_started`` evidence and
+   move the operation to ``dispatch_started``. Commit. This is the external-call
+   boundary; from here the provider may have received the request.
+4. With no transaction open and no lock held, call the provider once, with the request
+   built only from the immutable approved payload. The caller supplies no amount,
+   destination or provider identifier.
+5. In a third transaction, record the observation as E2.1 evidence (unverified) and
+   move the operation to ``acknowledged``, ``provider_rejected`` or ``uncertain``.
+
+Safety rules:
+
+* An operation that reached ``dispatch_started`` is never dispatched again, whatever
+  happens next (crash before or after HTTP, a timeout, a database failure). Replays
+  report it and call nothing. A ``reserved`` operation never crossed the boundary, so
+  only the same submission key can continue it; any other key is refused.
+* A provider timeout or transport failure is ``uncertain``, never a rejection and never
+  retry eligibility. A ``CheckoutRequestID`` is recorded only when the provider returned
+  one; none is ever manufactured.
+* No result establishes completion, settlement or safe resubmission. Claims are never
+  released, taken over or reassigned. Nothing is scheduled or retried.
+* Nothing in the application container, HTTP routes or MCP tools builds or calls this
+  service, and the production ``APPROVAL_PERSISTENCE`` gate is unchanged.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.approvals.postgres_repository import (
+    STORAGE_UNAVAILABLE_MESSAGE,
+    UNIQUE_VIOLATION_SQLSTATE,
+    ApprovalIntegrityError,
+    _begin_locked_transaction,
+    _verify_payload_integrity,
+)
+from app.approvals.reviewer import normalize_trusted_issuers
+from app.auth.oidc import OperatorIdentity
+from app.daraja.client import CircuitBreakerOpenError, DarajaProviderError
+from app.infrastructure.health import InfrastructureUnavailableError
+from app.payments.execution_claims import (
+    EXECUTABLE_PAYMENT_ACTIONS,
+    MAX_WORKER_ID_LENGTH,
+)
+from app.payments.execution_evidence import (
+    ClaimOwnershipError,
+    PostgresExecutionEvidenceRepository,
+    ProviderObservationSource,
+    UncertaintyReason,
+    _verify_claim_token,
+)
+from app.payments.execution_preparation import PaymentIntent, _resolve_intent
+from app.payments.providers import PaymentInitiationResponse, PaymentProviderProtocol
+from app.storage.database import SessionFactory
+from app.storage.models import (
+    ApprovalRequestModel,
+    PaymentDispatchOperationModel,
+    PaymentExecutionAttemptModel,
+    PaymentExecutionClaimModel,
+    PaymentExecutionEvidenceModel,
+    PaymentExecutionPreparationModel,
+)
+
+EXECUTION_PRINCIPAL_TYPE = "application"
+EXECUTION_AUTHENTICATION_METHOD = "oidc_jwks"
+ACCEPTED_RESPONSE_CODE = "0"
+INITIATION_SOURCE: ProviderObservationSource = "provider_initiation_response"
+SUBMISSION_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
+SUBMISSION_KEY_CONSTRAINT = "uq_payment_dispatch_operations_submission_key"
+MAX_RESULT_CODE_LENGTH = 32
+MAX_IDENTIFIER_LENGTH = 128
+MAX_DESCRIPTION_LENGTH = 255
+CROSSED_BOUNDARY: frozenset[str] = frozenset(
+    {"dispatch_started", "acknowledged", "provider_rejected", "uncertain"}
+)
+
+DispatchStatus = Literal[
+    "reserved", "dispatch_started", "acknowledged", "provider_rejected", "uncertain", "refused"
+]
+SubmissionStatus = Literal[
+    "acknowledged",
+    "provider_rejected",
+    "uncertain",
+    "outcome_unrecorded",
+    "dispatch_in_doubt",
+    "dispatch_exists",
+    "refused_before_dispatch",
+    "execution_not_authorized",
+    "invalid_submission_key",
+    "submission_key_in_use",
+    "preparation_not_found",
+    "claim_not_owned",
+    "claim_token_invalid",
+    "preparation_binding_invalid",
+    "payload_integrity_failure",
+    "intent_not_resolvable",
+    "attempt_has_prior_evidence",
+    "storage_unavailable",
+]
+
+REASONS: dict[str, str] = {
+    "acknowledged": "Provider accepted the request; the payment outcome is not established.",
+    "provider_rejected": "Provider reported that it did not accept the request.",
+    "uncertain": "The provider call may have reached the provider; the outcome is unknown.",
+    "outcome_unrecorded": "The provider was called but its outcome could not be recorded.",
+    "dispatch_in_doubt": "Dispatch already crossed the provider boundary; it is never resent.",
+    "dispatch_exists": "This payment already has a dispatch operation.",
+    "refused_before_dispatch": "Dispatch was refused before any provider call.",
+    "execution_not_authorized": "Caller is not the authorized payment execution service.",
+    "invalid_submission_key": "Submission key is missing or malformed.",
+    "submission_key_in_use": "Submission key is already used by another payment.",
+    "preparation_not_found": "Payment preparation was not found.",
+    "claim_not_owned": "This worker does not own the execution claim.",
+    "claim_token_invalid": "Claim token does not match the execution claim.",
+    "preparation_binding_invalid": "Preparation, claim, attempt or approval do not match.",
+    "payload_integrity_failure": "Approved payment payload failed its integrity check.",
+    "intent_not_resolvable": "Approved payload does not describe exactly one payment intent.",
+    "attempt_has_prior_evidence": "Execution attempt already has evidence; it is never resent.",
+    "storage_unavailable": "Execution storage is unavailable; nothing was sent by this call.",
+}
+
+
+class DispatchOperationRecord(BaseModel):
+    """Read-only view of a dispatch operation. Never includes the claim token."""
+
+    model_config = ConfigDict(frozen=True)
+
+    operation_id: str
+    preparation_id: str
+    intent_key: str
+    approval_id: str
+    payload_hash: str
+    claim_id: str
+    attempt_id: str
+    submission_key: str
+    status: DispatchStatus
+    executor_worker: str
+    requested_by_issuer: str
+    requested_by_subject: str
+    requested_by_authentication_method: str
+    requested_by_principal_type: str
+    reserved_at: datetime
+    dispatch_started_at: datetime | None
+    finished_at: datetime | None
+    submission_evidence_id: str | None
+    outcome_evidence_id: str | None
+    checkout_request_id: str | None
+    merchant_request_id: str | None
+    response_code: str | None
+    failure_classification: str | None
+
+
+@dataclass(frozen=True)
+class SubmissionResult:
+    """Structured dispatch result. Never claims completion, settlement or safe resend.
+
+    ``dispatched`` is true only when *this call* invoked the provider.
+    ``provider_call_may_have_occurred`` is true once any call crossed the boundary.
+    ``provider_checkout_request_id`` is set only for ``outcome_unrecorded``: the value
+    the provider returned but that could not be stored.
+    """
+
+    status: SubmissionStatus
+    reason: str
+    dispatched: bool
+    provider_call_may_have_occurred: bool
+    replayed: bool = False
+    operation: DispatchOperationRecord | None = None
+    provider_checkout_request_id: str | None = None
+    completion_established: Literal[False] = False
+    settlement_established: Literal[False] = False
+    resubmission_safe: Literal[False] = False
+
+
+@dataclass(frozen=True)
+class _ExecutionPrincipal:
+    issuer: str
+    subject: str
+
+
+@dataclass(frozen=True)
+class _Context:
+    preparation: PaymentExecutionPreparationModel
+    intent: PaymentIntent
+
+
+@dataclass(frozen=True)
+class _ProviderOutcome:
+    """What the single provider call returned, classified conservatively."""
+
+    status: Literal["acknowledged", "provider_rejected", "uncertain"]
+    response_code: str | None = None
+    response_description: str | None = None
+    checkout_request_id: str | None = None
+    merchant_request_id: str | None = None
+    failure_classification: str | None = None
+    uncertainty_reason: UncertaintyReason | None = None
+    """Set when no provider response was observed (``outcome_unknown`` evidence)."""
+
+
+class _Invalid(Exception):  # noqa: N818 - internal control flow, never escapes
+    def __init__(self, status: SubmissionStatus, *, terminal: bool = False) -> None:
+        super().__init__(status)
+        self.status: SubmissionStatus = status
+        self.terminal = terminal
+
+
+class _Stop(Exception):  # noqa: N818 - internal control flow, never escapes
+    def __init__(self, result: SubmissionResult) -> None:
+        super().__init__(result.status)
+        self.result = result
+
+
+class PaymentSubmissionService:
+    """Dispatch prepared payments at most once, as the trusted execution service."""
+
+    def __init__(
+        self,
+        session_factory: SessionFactory,
+        *,
+        worker_id: str,
+        provider: PaymentProviderProtocol,
+        trusted_execution_issuers: frozenset[str] | set[str] | None,
+        allowed_execution_subjects: frozenset[str] | set[str] | None,
+    ) -> None:
+        """Create the service for ``worker_id``, set by trusted internal wiring.
+
+        ``worker_id`` must own the claims it dispatches. Execution authority is granted
+        only to OIDC JWKS application principals whose issuer is in
+        ``trusted_execution_issuers`` and whose subject is in
+        ``allowed_execution_subjects``. Both default to nothing, so every dispatch is
+        refused until they are configured explicitly (fail closed).
+        """
+
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id must be a non-empty string")
+        if worker_id != worker_id.strip() or len(worker_id) > MAX_WORKER_ID_LENGTH:
+            raise ValueError("worker_id must be trimmed and at most 255 characters")
+        self._session_factory = session_factory
+        self._worker_id = worker_id
+        self._provider = provider
+        self._attempts = PostgresExecutionEvidenceRepository(session_factory)
+        self._trusted_issuers = normalize_trusted_issuers(trusted_execution_issuers)
+        self._allowed_subjects = frozenset(
+            subject for subject in allowed_execution_subjects or () if subject.strip()
+        )
+
+    def submit(
+        self,
+        preparation_id: str,
+        *,
+        claim_token: str,
+        submission_key: str,
+        executor: OperatorIdentity,
+    ) -> SubmissionResult:
+        """Dispatch the prepared payment at most once, or refuse or report its state."""
+
+        principal = self._authorize(executor)
+        if principal is None:
+            return _result("execution_not_authorized")
+        if not isinstance(submission_key, str) or not SUBMISSION_KEY_PATTERN.fullmatch(
+            submission_key
+        ):
+            return _result("invalid_submission_key")
+        if not isinstance(claim_token, str):
+            return _result("claim_token_invalid")
+
+        try:
+            with self._session_factory() as session, session.begin():
+                _begin_locked_transaction(session)
+                operation = self._reserve(
+                    session, preparation_id, claim_token, submission_key, principal
+                )
+        except _Stop as stop:
+            return stop.result
+        except IntegrityError as exc:
+            if _constraint_name(exc) == SUBMISSION_KEY_CONSTRAINT:
+                return _result("submission_key_in_use")
+            return _result("storage_unavailable")
+        except SQLAlchemyError:
+            return _result("storage_unavailable")
+
+        if operation.status != "reserved":
+            return _replay(operation)
+        return self._dispatch(preparation_id, operation.operation_id, claim_token)
+
+    def get_operation(self, preparation_id: str) -> DispatchOperationRecord | None:
+        """Return the dispatch operation for ``preparation_id``, or ``None``."""
+
+        try:
+            with self._session_factory() as session:
+                model = session.scalars(
+                    select(PaymentDispatchOperationModel).where(
+                        PaymentDispatchOperationModel.preparation_id == preparation_id
+                    )
+                ).one_or_none()
+                return None if model is None else _to_record(model)
+        except SQLAlchemyError as exc:
+            raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
+
+    # --- Phases -------------------------------------------------------------------------
+
+    def _reserve(
+        self,
+        session: Session,
+        preparation_id: str,
+        claim_token: str,
+        submission_key: str,
+        principal: _ExecutionPrincipal,
+    ) -> DispatchOperationRecord:
+        try:
+            context = self._validate(session, preparation_id, claim_token)
+        except _Invalid as invalid:
+            raise _Stop(_result(invalid.status)) from None
+
+        existing = _lock_operation(session, preparation_id)
+        if existing is not None:
+            record = _to_record(existing)
+            if existing.submission_key != submission_key:
+                raise _Stop(
+                    _result(
+                        "dispatch_exists",
+                        operation=record,
+                        may_have_occurred=existing.status in CROSSED_BOUNDARY,
+                    )
+                )
+            return record
+        if _has_evidence(session, context.preparation.attempt_id):
+            raise _Stop(_result("attempt_has_prior_evidence"))
+        return _insert_operation(
+            session,
+            preparation=context.preparation,
+            submission_key=submission_key,
+            executor_worker=self._worker_id,
+            principal=principal,
+        )
+
+    def _dispatch(
+        self, preparation_id: str, operation_id: str, claim_token: str
+    ) -> SubmissionResult:
+        try:
+            with self._session_factory() as session, session.begin():
+                _begin_locked_transaction(session)
+                started = self._cross_boundary(session, preparation_id, operation_id, claim_token)
+        except _Stop as stop:  # nothing was written
+            return stop.result
+        except SQLAlchemyError:
+            # Not known to be committed, so the provider is not called. If the commit did
+            # land, the operation is dispatch_started and every replay reports it in doubt.
+            return _result("storage_unavailable")
+        if isinstance(started, SubmissionResult):  # committed refusal (nothing sent)
+            return started
+
+        # Boundary committed; no transaction is open and no lock is held from here.
+        outcome = self._call_provider(started.intent)
+        try:
+            with self._session_factory() as session, session.begin():
+                _begin_locked_transaction(session)
+                record = _record_outcome(
+                    session,
+                    self._attempts,
+                    operation_id=operation_id,
+                    attempt_id=started.preparation.attempt_id,
+                    claim_token=claim_token,
+                    outcome=outcome,
+                )
+        except Exception:  # noqa: BLE001 - the outcome stays in doubt, never success
+            return SubmissionResult(
+                status="outcome_unrecorded",
+                reason=REASONS["outcome_unrecorded"],
+                dispatched=True,
+                provider_call_may_have_occurred=True,
+                provider_checkout_request_id=outcome.checkout_request_id,
+            )
+        return SubmissionResult(
+            status=outcome.status,
+            reason=REASONS[outcome.status],
+            dispatched=True,
+            provider_call_may_have_occurred=True,
+            operation=record,
+        )
+
+    def _cross_boundary(
+        self, session: Session, preparation_id: str, operation_id: str, claim_token: str
+    ) -> _Context | SubmissionResult:
+        refusal: _Invalid | None = None
+        try:
+            context = self._validate(session, preparation_id, claim_token)
+        except _Invalid as invalid:
+            if not invalid.terminal:
+                raise _Stop(_result(invalid.status)) from None
+            refusal = invalid
+
+        operation = _lock_operation(session, preparation_id)
+        if operation is None or operation.operation_id != operation_id:  # pragma: no cover
+            raise _Stop(_result("storage_unavailable"))
+        if operation.status != "reserved":
+            # A concurrent worker crossed (or refused) first.
+            raise _Stop(_replay(_to_record(operation)))
+        if refusal is None and _has_evidence(session, operation.attempt_id):
+            refusal = _Invalid("attempt_has_prior_evidence", terminal=True)
+        if refusal is not None:
+            # Returned, not raised, so the terminal refusal is committed.
+            _mark_refused(session, operation, refusal.status)
+            return _result(
+                "refused_before_dispatch", operation=_to_record(_reload(session, operation))
+            )
+
+        evidence = self._attempts.record_submission_started_within(
+            session, operation.attempt_id, claim_token=claim_token
+        )
+        _mark_dispatch_started(session, operation, evidence.evidence.evidence_id)
+        return context
+
+    def _call_provider(self, intent: PaymentIntent) -> _ProviderOutcome:
+        """Call the provider exactly once and classify what happened (never raises)."""
+
+        try:
+            response = self._provider.initiate_payment(
+                phone_number=intent.phone_number,
+                amount=intent.amount,
+                account_reference=intent.account_reference,
+                description=intent.description,
+            )
+        except CircuitBreakerOpenError:
+            return _uncertain("circuit_breaker_open", "connection_error")
+        except DarajaProviderError as exc:
+            if exc.error_category == "timeout":
+                return _uncertain("timeout", "timeout")
+            if exc.error_category == "provider_unavailable":
+                return _uncertain("provider_unavailable", "connection_error")
+            return _uncertain("provider_error", "unexpected_error")
+        except Exception:  # noqa: BLE001 - any failure after the boundary is uncertainty
+            return _uncertain("unexpected_error", "unexpected_error")
+        return _classify_response(response)
+
+    # --- Validation and authority -------------------------------------------------------
+
+    def _authorize(self, executor: object) -> _ExecutionPrincipal | None:
+        if not isinstance(executor, OperatorIdentity):
+            return None
+        issuer = executor.issuer
+        if (
+            executor.principal_type != EXECUTION_PRINCIPAL_TYPE
+            or executor.authentication_method != EXECUTION_AUTHENTICATION_METHOD
+            or not isinstance(issuer, str)
+            or not issuer.strip()
+            or issuer not in self._trusted_issuers
+            or not executor.subject.strip()
+            or executor.subject not in self._allowed_subjects
+        ):
+            return None
+        return _ExecutionPrincipal(issuer=issuer, subject=executor.subject)
+
+    def _validate(self, session: Session, preparation_id: str, claim_token: str) -> _Context:
+        preparation = session.get(PaymentExecutionPreparationModel, preparation_id)
+        if preparation is None:
+            raise _Invalid("preparation_not_found")
+        claim = session.scalars(
+            select(PaymentExecutionClaimModel)
+            .where(PaymentExecutionClaimModel.claim_id == preparation.claim_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if claim is None or (claim.approval_id, claim.payload_hash) != (
+            preparation.approval_id,
+            preparation.payload_hash,
+        ):
+            raise _Invalid("preparation_binding_invalid", terminal=True)
+        if claim.claimed_by != self._worker_id:
+            raise _Invalid("claim_not_owned")
+        try:
+            _verify_claim_token(claim, claim_token)
+        except ClaimOwnershipError:
+            raise _Invalid("claim_token_invalid") from None
+
+        attempt = session.get(PaymentExecutionAttemptModel, preparation.attempt_id)
+        if attempt is None or (
+            attempt.claim_id,
+            attempt.approval_id,
+            attempt.payload_hash,
+            attempt.idempotency_key,
+        ) != (
+            preparation.claim_id,
+            preparation.approval_id,
+            preparation.payload_hash,
+            preparation.intent_key,
+        ):
+            raise _Invalid("preparation_binding_invalid", terminal=True)
+
+        approval = session.get(ApprovalRequestModel, preparation.approval_id)
+        if (
+            approval is None
+            or approval.payload_hash != preparation.payload_hash
+            or approval.status != "approved"
+            or approval.action not in EXECUTABLE_PAYMENT_ACTIONS
+        ):
+            raise _Invalid("preparation_binding_invalid", terminal=True)
+        try:
+            _verify_payload_integrity(approval)
+        except ApprovalIntegrityError:
+            raise _Invalid("payload_integrity_failure", terminal=True) from None
+        intent = _resolve_intent(approval.payment_payload)
+        if intent is None:
+            raise _Invalid("intent_not_resolvable", terminal=True)
+        if (intent.intent_key, intent.amount, intent.currency, intent.payload_hash()) != (
+            preparation.intent_key,
+            preparation.amount,
+            preparation.currency,
+            preparation.payload_hash,
+        ):
+            raise _Invalid("preparation_binding_invalid", terminal=True)
+        return _Context(preparation=preparation, intent=intent)
+
+
+# --- Persistence helpers ----------------------------------------------------------------
+
+
+def _insert_operation(
+    session: Session,
+    *,
+    preparation: PaymentExecutionPreparationModel,
+    submission_key: str,
+    executor_worker: str,
+    principal: _ExecutionPrincipal,
+) -> DispatchOperationRecord:
+    operation_id = str(uuid4())
+    session.add(
+        PaymentDispatchOperationModel(
+            operation_id=operation_id,
+            preparation_id=preparation.preparation_id,
+            intent_key=preparation.intent_key,
+            approval_id=preparation.approval_id,
+            payload_hash=preparation.payload_hash,
+            claim_id=preparation.claim_id,
+            attempt_id=preparation.attempt_id,
+            submission_key=submission_key,
+            status="reserved",
+            executor_worker=executor_worker,
+            requested_by_issuer=principal.issuer,
+            requested_by_subject=principal.subject,
+            requested_by_authentication_method=EXECUTION_AUTHENTICATION_METHOD,
+            requested_by_principal_type=EXECUTION_PRINCIPAL_TYPE,
+            reserved_at=func.clock_timestamp(),
+        )
+    )
+    session.flush()
+    created = session.scalars(
+        select(PaymentDispatchOperationModel)
+        .where(PaymentDispatchOperationModel.operation_id == operation_id)
+        .execution_options(populate_existing=True)
+    ).one()
+    return _to_record(created)
+
+
+def _mark_dispatch_started(
+    session: Session, operation: PaymentDispatchOperationModel, submission_evidence_id: str
+) -> None:
+    operation.status = "dispatch_started"
+    operation.dispatch_started_at = func.clock_timestamp()
+    operation.submission_evidence_id = submission_evidence_id
+    session.flush()
+
+
+def _mark_refused(
+    session: Session, operation: PaymentDispatchOperationModel, classification: str
+) -> None:
+    operation.status = "refused"
+    operation.finished_at = func.clock_timestamp()
+    operation.failure_classification = classification
+    session.flush()
+
+
+def _record_outcome(
+    session: Session,
+    attempts: PostgresExecutionEvidenceRepository,
+    *,
+    operation_id: str,
+    attempt_id: str,
+    claim_token: str,
+    outcome: _ProviderOutcome,
+) -> DispatchOperationRecord:
+    """Append the observation as evidence and finish the operation, atomically."""
+
+    operation = session.scalars(
+        select(PaymentDispatchOperationModel)
+        .where(PaymentDispatchOperationModel.operation_id == operation_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one()
+    if operation.status != "dispatch_started":  # pragma: no cover - single boundary owner
+        raise RuntimeError("Dispatch operation is not awaiting its outcome.")
+
+    if outcome.uncertainty_reason is not None:
+        evidence = attempts.record_outcome_unknown_within(
+            session,
+            attempt_id,
+            claim_token=claim_token,
+            reason=outcome.uncertainty_reason,
+        )
+    else:
+        assert outcome.response_code is not None
+        evidence = attempts.record_provider_observation_within(
+            session,
+            attempt_id,
+            source=INITIATION_SOURCE,
+            observation_key=operation_id,
+            result_code=outcome.response_code,
+            result_description=outcome.response_description,
+            checkout_request_id=outcome.checkout_request_id,
+            merchant_request_id=outcome.merchant_request_id,
+            claim_token=claim_token,
+        )
+    operation.status = outcome.status
+    operation.finished_at = func.clock_timestamp()
+    operation.outcome_evidence_id = evidence.evidence.evidence_id
+    operation.checkout_request_id = outcome.checkout_request_id
+    operation.merchant_request_id = outcome.merchant_request_id
+    operation.response_code = outcome.response_code
+    operation.failure_classification = outcome.failure_classification
+    session.flush()
+    return _to_record(_reload(session, operation))
+
+
+def _lock_operation(session: Session, preparation_id: str) -> PaymentDispatchOperationModel | None:
+    return session.scalars(
+        select(PaymentDispatchOperationModel)
+        .where(PaymentDispatchOperationModel.preparation_id == preparation_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+
+
+def _reload(
+    session: Session, operation: PaymentDispatchOperationModel
+) -> PaymentDispatchOperationModel:
+    return session.scalars(
+        select(PaymentDispatchOperationModel)
+        .where(PaymentDispatchOperationModel.operation_id == operation.operation_id)
+        .execution_options(populate_existing=True)
+    ).one()
+
+
+def _has_evidence(session: Session, attempt_id: str) -> bool:
+    return (
+        session.scalar(
+            select(PaymentExecutionEvidenceModel.evidence_id)
+            .where(PaymentExecutionEvidenceModel.attempt_id == attempt_id)
+            .limit(1)
+        )
+        is not None
+    )
+
+
+# --- Classification and results ---------------------------------------------------------
+
+
+def _classify_response(response: PaymentInitiationResponse) -> _ProviderOutcome:
+    """Classify an initiation response exactly as reported; nothing is inferred."""
+
+    code = _clean(response.response_code)
+    checkout = _clean(response.checkout_request_id)
+    merchant = _clean(response.merchant_request_id)
+    description = _clean(response.response_description)
+    if (
+        code is None
+        or len(code) > MAX_RESULT_CODE_LENGTH
+        or any(
+            value is not None and len(value) > MAX_IDENTIFIER_LENGTH
+            for value in (checkout, merchant)
+        )
+    ):
+        return _uncertain("malformed_provider_response", "unexpected_error")
+    if description is not None and len(description) > MAX_DESCRIPTION_LENGTH:
+        description = description[:MAX_DESCRIPTION_LENGTH]
+    if code != ACCEPTED_RESPONSE_CODE:
+        return _ProviderOutcome(
+            status="provider_rejected",
+            response_code=code,
+            response_description=description,
+            checkout_request_id=checkout,
+            merchant_request_id=merchant,
+        )
+    if checkout is None:
+        return _ProviderOutcome(
+            status="uncertain",
+            response_code=code,
+            response_description=description,
+            merchant_request_id=merchant,
+            failure_classification="acknowledgement_without_correlation",
+        )
+    return _ProviderOutcome(
+        status="acknowledged",
+        response_code=code,
+        response_description=description,
+        checkout_request_id=checkout,
+        merchant_request_id=merchant,
+    )
+
+
+def _uncertain(classification: str, reason: UncertaintyReason) -> _ProviderOutcome:
+    return _ProviderOutcome(
+        status="uncertain", failure_classification=classification, uncertainty_reason=reason
+    )
+
+
+def _clean(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
+def _result(
+    status: SubmissionStatus,
+    *,
+    operation: DispatchOperationRecord | None = None,
+    may_have_occurred: bool = False,
+) -> SubmissionResult:
+    return SubmissionResult(
+        status=status,
+        reason=REASONS[status],
+        dispatched=False,
+        provider_call_may_have_occurred=may_have_occurred,
+        operation=operation,
+    )
+
+
+def _replay(operation: DispatchOperationRecord) -> SubmissionResult:
+    status: SubmissionStatus
+    if operation.status == "dispatch_started":
+        status = "dispatch_in_doubt"
+    elif operation.status == "refused":
+        status = "refused_before_dispatch"
+    elif operation.status in ("acknowledged", "provider_rejected", "uncertain"):
+        status = operation.status
+    else:  # pragma: no cover - reserved operations are continued, not replayed
+        status = "dispatch_exists"
+    return SubmissionResult(
+        status=status,
+        reason=REASONS[status],
+        dispatched=False,
+        provider_call_may_have_occurred=operation.status in CROSSED_BOUNDARY,
+        replayed=True,
+        operation=operation,
+    )
+
+
+def _to_record(model: PaymentDispatchOperationModel) -> DispatchOperationRecord:
+    return DispatchOperationRecord(
+        operation_id=model.operation_id,
+        preparation_id=model.preparation_id,
+        intent_key=model.intent_key,
+        approval_id=model.approval_id,
+        payload_hash=model.payload_hash,
+        claim_id=model.claim_id,
+        attempt_id=model.attempt_id,
+        submission_key=model.submission_key,
+        status=model.status,  # type: ignore[arg-type]
+        executor_worker=model.executor_worker,
+        requested_by_issuer=model.requested_by_issuer,
+        requested_by_subject=model.requested_by_subject,
+        requested_by_authentication_method=model.requested_by_authentication_method,
+        requested_by_principal_type=model.requested_by_principal_type,
+        reserved_at=model.reserved_at.astimezone(UTC),
+        dispatch_started_at=_utc(model.dispatch_started_at),
+        finished_at=_utc(model.finished_at),
+        submission_evidence_id=model.submission_evidence_id,
+        outcome_evidence_id=model.outcome_evidence_id,
+        checkout_request_id=model.checkout_request_id,
+        merchant_request_id=model.merchant_request_id,
+        response_code=model.response_code,
+        failure_classification=model.failure_classification,
+    )
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    return None if value is None else value.astimezone(UTC)
+
+
+def _constraint_name(exc: IntegrityError) -> str | None:
+    if getattr(exc.orig, "sqlstate", None) != UNIQUE_VIOLATION_SQLSTATE:
+        return None
+    name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+    return name if isinstance(name, str) else None
+
+
+__all__ = [
+    "DispatchOperationRecord",
+    "PaymentSubmissionService",
+    "SubmissionResult",
+    "SubmissionStatus",
+]
