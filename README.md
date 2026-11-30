@@ -2,699 +2,400 @@
 
 [![CI](https://github.com/breezykalama/mpesa-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/breezykalama/mpesa-mcp-server/actions/workflows/ci.yml)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
-![FastAPI](https://img.shields.io/badge/FastAPI-ready-009688)
-![MCP](https://img.shields.io/badge/MCP-server-6f42c1)
-![Docker](https://img.shields.io/badge/Docker-compose-2496ed)
-![Tests](https://img.shields.io/badge/tests-passing-brightgreen)
 
-An experimental Model Context Protocol (MCP) server that lets an AI agent interact with guarded payment workflows through typed tools.
+> **Not production-ready.** This repository is a production-shaped prototype. Production-grade startup is deliberately blocked by the `APPROVAL_PERSISTENCE` configuration gate, and the durable payment controls described below are not yet wired into the live payment path. See [Production Readiness](#10-production-readiness).
 
-The project is a production-shaped prototype for safe agent-assisted payments. It demonstrates how an agent can request payment actions, check transaction state, handle STK callbacks, generate receipts, ask revenue questions, and support operator approvals while payment execution remains isolated behind service interfaces and provider adapters.
+## Contents
 
-## Current Status
+1. [Project Overview](#1-project-overview)
+2. [Core Capabilities](#2-core-capabilities)
+3. [Architecture](#3-architecture)
+4. [Payment Lifecycle](#4-payment-lifecycle)
+5. [Security and Financial Safety](#5-security-and-financial-safety)
+6. [Getting Started](#6-getting-started)
+7. [API and MCP Reference](#7-api-and-mcp-reference)
+8. [Testing and Quality](#8-testing-and-quality)
+9. [Implementation Status and Roadmap](#9-implementation-status-and-roadmap)
+10. [Production Readiness](#10-production-readiness)
 
-- Mock mode complete for safe local demos
-- Daraja sandbox STK Push supported
-- Daraja sandbox Transaction Status supported
-- Mock Airtel Money provider demonstrates multi-rail architecture
-- PostgreSQL persistence supported
-- Redis-backed rate limiting supported
-- Reconciliation engine supported
-- Operator dashboard API supported
-- Lightweight operator auth/RBAC supported
-- React operator dashboard supported for demos
-- CI is green on GitHub Actions
+## 1. Project Overview
 
-## Quick Demo
+M-Pesa MCP Server is a Python backend that exposes guarded payment workflows to AI agents through the [Model Context Protocol](https://modelcontextprotocol.io/) (MCP), and to human operators through a FastAPI HTTP API. The first payment rail is Safaricom M-Pesa via the Daraja API.
+
+The project explores AI-native financial infrastructure. An agent may *request* a payment, check its status or ask for analytics. It can never *authorize* a payment: approval belongs to authenticated humans, and payment execution sits behind services and provider adapters that the agent cannot reach directly.
+
+The repository has two layers:
+
+- **The live application.** MCP tools, operator and approval HTTP routes, callbacks, reconciliation, receipts and analytics. It runs in mock mode by default, with Daraja sandbox support.
+- **Durable governance infrastructure** on PostgreSQL. This includes:
+  - human approvals with quorum;
+  - exclusive execution claims, attempts and append-only evidence;
+  - execution preparation and controlled single-dispatch provider submission;
+  - recovery cases and investigations.
+
+  Much of this layer is implemented and tested but **isolated**: the live payment path does not use it yet. [Payment Lifecycle](#4-payment-lifecycle) states exactly which stages are wired.
+
+## 2. Core Capabilities
+
+| Capability | What exists | Wired into the live app? |
+| --- | --- | --- |
+| M-Pesa / Daraja integration | `RealDarajaClient`: sandbox and production-mode OAuth, STK Push, Transaction Status, STK Push Query, timeouts, circuit breaker, normalized error categories. `MockDarajaClient` for local use. `DarajaPaymentProvider` adapter, plus an `AirtelMoneyMockProvider` that demonstrates multiple rails. | Yes (mock by default) |
+| MCP tools | 8 tools ([reference](#mcp-tools)). No approval tools: approve and reject are permanently forbidden to agents. | Yes |
+| HTTP APIs | Operator, approval, durable-approval, recovery-case, callback and health routes ([reference](#http-routes)). | Yes |
+| In-memory approvals | Above-limit STK Push requests create a process-local approval. Human approval through `/approvals` then calls the provider. | Yes (this is the live path) |
+| Durable human approvals | PostgreSQL approval requests with a canonical payload hash, a snapshot of the policy, append-only decisions, and expiry by the database clock. | Decisions only, through `/durable-approvals` (`STORAGE_MODE=postgres`). Nothing in the app creates durable requests yet. |
+| Approval quorum and authorization | Distinct verified human reviewers (OIDC JWKS, trusted issuer, approver role), bound to the payload hash; any rejection is final. | Durable decisions: yes. The in-memory path has its own reviewer checks. |
+| Execution claims and attempts | One exclusive claim per approved request, protected by a token. One execution attempt per claim. Append-only, unverified evidence. | Isolated |
+| Durable payment preparation | One locked transaction binds a payment intent to its approval, claim and attempt; at most one preparation per intent. | Isolated |
+| Controlled provider submission | Dispatch of a prepared payment, at most once, through the provider adapter, with a durable state machine and an external-call boundary. | Isolated |
+| Provider correlation and evidence | Correlation of provider observations to attempts, STK Push Query evidence, and a conservative financial-outcome assessment. | Used by the recovery API |
+| Reconciliation | `ReconciliationService` detects mismatches between local and provider status and stale pending transactions over the transactions table. | Yes (MCP tool and admin route) |
+| Recovery cases and investigations | Durable recovery cases with append-only history, and investigations by an operator using read-only STK Push Query. | Inspection and investigation API: yes. Opening cases: isolated. |
+| Authenticated operator recovery API | `/api/v1/operator/recovery-cases`: approver role, verified OIDC JWKS human, trusted issuer, scoped to the operator's issuer. | Yes (`STORAGE_MODE=postgres`; investigations need a real Daraja client) |
+| Callbacks | STK callback route with an optional shared secret, replay protection, source-verification modes and amount/phone consistency checks. Updates the transactions table only. | Yes |
+| Operator consoles | A React dashboard (`frontend/`) and a minimal HTML console at `/operator/ui`. | Yes (demo) |
+
+## 3. Architecture
+
+```mermaid
+flowchart TB
+    agent["AI agent / MCP client"] --> mcp["FastMCP server<br/>app/mcp"]
+    operator["Human operator"] --> http["FastAPI routes<br/>app/approvals, app/operator"]
+    provider_cb["M-Pesa callbacks"] --> cb["Callback route<br/>app/callbacks"]
+
+    http --> auth["Operator authentication and RBAC<br/>token, development OIDC, OIDC JWKS<br/>app/auth"]
+
+    mcp --> policy["Tool policy and rate limits<br/>app/policy, app/rate_limit"]
+    policy --> payment["PaymentService<br/>safety policy, in-memory approvals<br/>app/services"]
+    auth --> payment
+    payment --> adapter["PaymentProviderProtocol<br/>DarajaPaymentProvider / Airtel mock<br/>app/payments/providers.py"]
+    adapter --> daraja["Daraja client<br/>mock, sandbox, production mode<br/>app/daraja"]
+    payment --> txstore["Transactions and audit<br/>memory or PostgreSQL<br/>app/storage, app/audit"]
+    cb --> txstore
+
+    subgraph durable["Durable PostgreSQL controls (STORAGE_MODE=postgres)"]
+        dapprovals["Durable approvals and decisions<br/>app/approvals/postgres_repository.py"]
+        claims["Execution claims (E1)"]
+        evidence["Attempts and evidence (E2.1)"]
+        prep["Execution preparation (E3.1)"]
+        submit["Controlled submission (E3.2)"]
+        recovery["Recovery cases and investigations (E2.3)"]
+    end
+
+    auth --> dapprovals
+    auth --> recovery
+    dapprovals -.-> prep
+    prep -.-> claims
+    prep -.-> evidence
+    submit -.-> adapter
+    submit -.-> evidence
+    recovery --> evidence
+
+    classDef isolated stroke-dasharray: 5 5;
+    class claims,prep,submit isolated;
+```
+
+Solid arrows are wired in the running application. Dashed boxes and arrows are implemented and tested but not called by the live payment path.
+
+| Component | Location | Notes |
+| --- | --- | --- |
+| MCP server and tools | [`app/mcp/`](app/mcp/) | Thin wrappers that validate input, apply tool policy and rate limits, then delegate to services. |
+| HTTP application | [`app/main.py`](app/main.py) | Mounts callback, approval, durable-approval, operator, recovery-case, UI and observability routers. |
+| Authentication and authorization | [`app/auth/`](app/auth/), [`app/approvals/reviewer.py`](app/approvals/reviewer.py) | Bearer token, development OIDC or OIDC JWKS (`AUTH_MODE`, `OIDC_PROVIDER_MODE`). Roles: `viewer`, `approver`, `admin`. |
+| Payment services | [`app/services/payment_service.py`](app/services/payment_service.py), [`app/safety/policy.py`](app/safety/policy.py) | Live initiation: amount policy, in-memory approvals, idempotency through the transactions table. |
+| Durable approvals | [`app/approvals/`](app/approvals/) | `durable_store.py` (creation and expiry), `durable_decisions.py` (human decisions), `postgres_repository.py`. |
+| Execution controls | [`app/payments/`](app/payments/) | `execution_claims.py`, `execution_evidence.py`, `execution_preparation.py`, `payment_submission.py`. |
+| Correlation and outcome assessment | [`app/payments/`](app/payments/) | `provider_verification.py`, `stk_query_evidence.py`, `outcome_policy.py`. |
+| Recovery | [`app/payments/recovery_cases.py`](app/payments/recovery_cases.py), [`app/payments/recovery_operations.py`](app/payments/recovery_operations.py), [`app/operator/recovery_routes.py`](app/operator/recovery_routes.py) | Cases, investigations and the operator API. |
+| Persistence | [`app/storage/`](app/storage/), [`alembic/versions/`](alembic/versions/) | SQLAlchemy models and Alembic migrations `0001` to `0015`. PostgreSQL triggers enforce append-only and state-machine rules. |
+| Daraja provider | [`app/daraja/`](app/daraja/), [`app/payments/providers.py`](app/payments/providers.py) | Endpoints restricted to the official sandbox and production base URLs. |
+| Wiring | [`app/bootstrap/container.py`](app/bootstrap/container.py) | `AppContainer` builds live dependencies. It does not build claims, preparation or submission services. |
+
+## 4. Payment Lifecycle
+
+```mermaid
+flowchart LR
+    A["1. Intent<br/>MCP or service request"] --> B["2. Human approval"]
+    B --> C["3. Durable execution preparation"]
+    C --> D["4. Exclusive execution ownership<br/>claim and attempt"]
+    D --> E["5. Controlled provider submission"]
+    E --> F["6. Provider evidence"]
+    F --> G["7. Investigation and recovery"]
+```
+
+| Stage | Durable implementation | Status in the running application |
+| --- | --- | --- |
+| 1. Intent | The idempotency key of the approved payload is the payment intent identifier (E3.1). | **Wired, not durable.** `PaymentService.initiate_stk_push` applies the amount policy. At or below `MAX_STK_AMOUNT` **it calls the provider directly, with no approval**. Idempotency is a check-then-write on the transactions table, not atomic across workers. |
+| 2. Human approval | Durable requests with a canonical SHA-256 payload hash, a quorum of distinct verified humans, and database-clock expiry. | **Wired in memory.** Above-limit requests create an in-memory approval. `POST /approvals/{id}/approve` then calls the provider under a process-local lock. Durable decisions are available at `/durable-approvals`, but no live flow creates durable requests. |
+| 3. Durable execution preparation | `PaymentExecutionPreparationService` re-verifies the approved request, quorum, deadline and exact intent match. It then reserves the claim, records the attempt and writes the preparation in one transaction. | **Isolated.** Not built by the container. |
+| 4. Exclusive execution ownership | One claim per approval and one preparation per intent, enforced by unique keys and row locks. The claim token is returned once, never re-issued, and never released or taken over. | **Isolated.** |
+| 5. Controlled provider submission | `PaymentSubmissionService` checks the execution authority, claim ownership and token, and the payload. It commits `dispatch_started` with `submission_started` evidence before calling the provider once with no transaction open, then records the outcome. | **Isolated.** No HTTP or MCP entry point. |
+| 6. Provider evidence | Append-only, always `unverified` evidence: submission started, outcome unknown, initiation response, STK Push Query results. Correlation to the attempt uses owner-recorded identifiers only. | **Partly wired.** The recovery API records STK Push Query evidence. Callbacks update only the transactions table and write no durable evidence. |
+| 7. Investigation and recovery | Recovery cases opened from a conservative assessment of the outcome. Read-only investigations reserved before the provider call, with a database-clock cooldown. | **Partly wired.** The authenticated recovery API can inspect and investigate *existing* cases. Nothing in the app opens cases, and the live path creates no claims or attempts for them to refer to. |
+
+Two properties hold throughout the durable design:
+
+- **Acknowledgement is not completion.** An accepted STK Push request (`ResponseCode` `0` with a `CheckoutRequestID`) only means the provider accepted the request. Callbacks and STK Push Query results are recorded as unverified, provider-reported observations. No component in this repository establishes financial completion or settlement, and no verification authority exists yet.
+- **No automatic resubmission.** Once a dispatch operation reaches `dispatch_started`, the request may have reached the provider. Crashes, timeouts and database failures leave it in doubt, and it is never sent again automatically. This is *at most one dispatch attempt per payment intent*; it is not exactly-once delivery, which an external provider cannot guarantee.
+
+### Controlled submission states (E3.2)
+
+| `payment_dispatch_operations.status` | Meaning |
+| --- | --- |
+| `reserved` | Committed; no provider call has started. Only the same submission key can continue it. |
+| `dispatch_started` | Committed with `submission_started` evidence before the provider call. The request may have been sent. |
+| `acknowledged` | The provider accepted the request and returned a `CheckoutRequestID`. Not proof of payment. |
+| `provider_rejected` | The provider returned a non-zero `ResponseCode`. Unverified. |
+| `uncertain` | Timeout, transport failure, or a response without usable correlation. The outcome is not established. |
+| `refused` | Refused locally before the boundary; nothing was sent. |
+
+PostgreSQL triggers enforce these transitions, require each row to match its preparation and claim owner, and forbid updates to finished rows, deletion and truncation.
+
+## 5. Security and Financial Safety
+
+- **Human-only approval.** No MCP tool can approve or reject. `approve_payment_request` and `reject_payment_request` are not registered, the tool policy blocks them unconditionally, and no `ENABLED_MCP_TOOLS` value re-enables them. The reviewer is always the server-authenticated principal; request bodies cannot supply it.
+- **Verified OIDC/JWKS authentication.** The JWKS provider verifies token signature, issuer and audience. Only delegated user tokens (`scp` claim) count as verified humans; app-only tokens (`idtyp=app`) are application principals and cannot decide approvals. Durable decisions and the recovery API trust only `OIDC_ISSUER` with `AUTH_MODE=oidc` and `OIDC_PROVIDER_MODE=jwks`. Static tokens, the development OIDC provider and disabled auth trust no issuer.
+- **Reviewer eligibility in the live in-memory flow:**
+
+  | Authentication | Outside local development | Local development tier |
+  | --- | --- | --- |
+  | OIDC JWKS delegated user token | Approve and reject; counts toward quorum | Same |
+  | OIDC JWKS app-only or unclassified token | Denied (`403 reviewer_not_authorized`) | Denied |
+  | Static bearer token, development OIDC, disabled auth | Denied | Single-reviewer approvals only |
+
+  See [Approval Authority](docs/security-model.md#approval-authority) and [deployment tiers](docs/security-model.md#deployment-tiers).
+- **Approval and payload binding.** Durable payloads are stored canonically and hashed with SHA-256. Decisions, claims, attempts, preparations and dispatch operations all carry the hash, joined by composite foreign keys, and stored payloads are re-verified before each use. Approval rows cannot change once resolved, and their immutable fields are protected by triggers.
+- **Execution authority is separate from approval authority.** Controlled submission accepts only an OIDC JWKS *application* principal from a trusted issuer whose subject is explicitly allowed. It also requires the claim-owning worker and the claim token. Humans and agents cannot dispatch, and a claim token alone is never enough. No configuration defines execution-service identities yet, so this service cannot be enabled.
+- **Idempotency and concurrency controls.** Durable state changes run in READ COMMITTED transactions with row locks (`SELECT ... FOR UPDATE`) and bounded lock timeouts. Database unique keys back them up: one claim per approval, one attempt per claim, one preparation per intent, one dispatch operation per preparation and submission key. The live path's approval lock is process-local and is not a multi-worker guarantee.
+- **Append-only audit evidence.** Approval decisions, execution evidence, preparations, recovery-case events and finished dispatch and investigation records cannot be updated, deleted or truncated (PostgreSQL triggers). Operational audit events record operator identity, never credentials or raw tokens.
+- **Secrets management.** `.env` is ignored by git, and `.env.example` contains no secrets. Startup validation rejects unsafe configurations, and gitleaks scans every push and pull request. See [Secret Handling](docs/security-model.md#secret-handling) and [CI Secret Scanning](docs/security-model.md#ci-secret-scanning).
+- **Information disclosure.** The recovery API returns allowlisted fields only. Notes, closure rationales, provider payloads and exception text are never returned, and unknown and out-of-scope cases receive the same 404.
+- **Callbacks.** Optional `X-Callback-Secret`, replay protection (memory or Redis), source-verification modes (`development`, `trusted_proxy`, `strict_block`), and consistency checks against the stored transaction. This is a prototype control, not provider-grade verification. See [Callback Source Verification](docs/security-model.md#callback-source-verification).
+
+## 6. Getting Started
+
+### Prerequisites
+
+- Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
+- Docker (optional: Docker Compose runtime, or a disposable PostgreSQL for integration tests)
+- Node.js 24 and npm (optional: React dashboard; CI uses Node 24)
+
+### Environment setup
 
 ```bash
-uv sync
-uv run pytest
-uv run python scripts/smoke_mcp_tools.py
-docker compose up --build
+uv sync --group dev
+cp .env.example .env
 ```
 
-The smoke script runs fully in memory and now demonstrates the legacy M-Pesa flow, generic Daraja-backed payment tools, and the mock Airtel Money rail. Docker Compose starts FastAPI, PostgreSQL, and Redis in mock payment mode.
+[`.env.example`](.env.example) is an explicit local development configuration:
 
-## Project Purpose
+- `APP_ENV=development` and `STORAGE_MODE=memory`;
+- `DARAJA_MODE=mock` and `PAYMENT_PROVIDER=daraja`;
+- `AUTH_MODE=token` with `OPERATOR_AUTH_ENABLED=false`, which gives a synthetic local principal;
+- in-memory rate limiting and callback replay protection.
 
-This project is a backend architecture prototype for agent-assisted payment operations, starting with M-Pesa. It is designed to answer questions like:
+It lists every supported setting, with credentials left empty. Never commit real credentials.
 
-- "Initiate an STK push for this invoice."
-- "Check the status of this checkout request."
-- "Generate a receipt for this completed payment."
-- "Show today's M-Pesa revenue."
-- "Show today's failed transactions."
+Startup classifies the configuration as local development, non-production testing (`APP_ENV=staging`) or production-grade, and refuses unsafe combinations before serving. See [Production Configuration Safety Gate](docs/security-model.md#production-configuration-safety-gate).
 
-The emphasis is on safe tool boundaries, testable service layers, and replaceable infrastructure. Mock mode remains the default for local demos and CI.
+Frequently used settings:
 
-Daraja/M-Pesa is the first real payment rail. The project also includes a mock Airtel Money provider to demonstrate that the service layer can support additional rails without changing the MCP tool API.
+| Setting | Purpose |
+| --- | --- |
+| `STORAGE_MODE` | `memory` or `postgres`. Durable approvals, the recovery API and every durable control require `postgres`. |
+| `DATABASE_URL` | SQLAlchemy URL. `postgresql+asyncpg://` URLs are normalized to the `psycopg` driver. |
+| `DARAJA_MODE` | `mock`, `sandbox` or `production` (production is blocked by the startup gate). |
+| `PAYMENT_PROVIDER` | `daraja` or `airtel_mock`. |
+| `MAX_STK_AMOUNT` | Amounts above this require approval (default `10000`). |
+| `APPROVAL_EXPIRY_MINUTES`, `APPROVAL_REQUIRED_REVIEWERS`, `HIGH_RISK_APPROVAL_REQUIRED_REVIEWERS`, `HIGH_RISK_AMOUNT_THRESHOLD` | Approval expiry and quorum policy. |
+| `AUTH_MODE`, `OIDC_PROVIDER_MODE`, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_*_GROUPS` | Operator authentication and group-to-role mapping. See [Operator Identity](docs/operator-identity.md) and [Entra ID setup](docs/entra-id-setup.md). |
+| `RATE_LIMIT_MODE`, `CALLBACK_REPLAY_MODE`, `REDIS_URL` | `memory` or `redis` for rate limiting and callback replay protection. |
+| `ENABLED_MCP_TOOLS`, `BLOCKED_MCP_TOOLS`, `APPROVAL_REQUIRED_MCP_TOOLS` | MCP tool governance. |
 
-## Not A Payment Platform
+### Database setup and migrations
 
-This repository is not a production payment platform yet.
+With `STORAGE_MODE=postgres`, apply the Alembic migrations to the database in `DATABASE_URL`:
 
-It does not currently:
-
-- enable production Safaricom Daraja mode
-- cryptographically verify callback signatures or source IPs
-- provide enterprise-grade approval controls such as SSO, policy delegation, or reviewer groups
-- provide merchant settlement, refunds, chargebacks, or compliance workflows
-- generate legal/tax-compliant PDF receipts
-
-Instead, it is a controlled MCP-first backend and operator console that shows how those concerns can be introduced behind explicit interfaces.
-
-## Architecture
-
-```text
-AI Agent / MCP Client
-        |
-        v
-FastMCP Server
-app/mcp/server.py
-        |
-        v
-Thin MCP Tool Wrappers
-app/mcp/tools.py
-        |
-        v
-Service Layer
-app/services/
-  - PaymentService
-  - TransactionService
-  - ReceiptService
-  - AnalyticsService
-  - ReconciliationService
-        |
-        +-------------------+
-        |                   |
-        v                   v
-Safety Policy          Domain Utilities
-app/safety/            app/receipts/
-  - PaymentPolicy        - ReceiptGenerator
-        |
-        v
-Interfaces / Adapters
-app/payments/   app/storage/       app/audit/
-  - Daraja rail   - In-memory repo   - Structured audit repo
-  - Airtel mock   - PostgreSQL repo
-
-FastAPI Operator Routes
-app/operator/routes.py
-app/approvals/routes.py
-        |
-        +--> Bearer token auth + RBAC
-        |
-        v
-Operator Dashboard / Approval API
-
-FastAPI Callback Route
-app/callbacks/routes.py
-        |
-        +--> Optional shared-secret validation
-        |
-        v
-STK Callback Handler
-app/callbacks/handlers.py
+```bash
+uv run alembic upgrade head
 ```
 
-Business logic lives in services, handlers, policies, and generators. MCP and FastAPI layers are intentionally thin adapters.
+`scripts/start_app.py` runs `alembic upgrade head` automatically before starting the server when `STORAGE_MODE=postgres`, and a migration failure stops startup. The current head is `0015_payment_dispatch_operations`.
 
-## Available MCP Tools
+### Local development
 
-| Tool | Purpose | Current behavior |
-| --- | --- | --- |
-| `initiate_payment` | Start a provider-agnostic payment request | Uses the configured `PaymentProviderProtocol` implementation |
-| `initiate_stk_push` | Start a legacy M-Pesa STK Push request | Preserved for M-Pesa compatibility and routed through the same payment service |
-| `check_payment_status` | Check provider transaction status | Uses the configured payment provider |
-| `check_transaction_status` | Check a legacy M-Pesa transaction reference | Uses mock mode by default; sandbox mode can submit a Daraja Transaction Status query |
-| `generate_receipt` | Generate a receipt for a completed transaction | Generates structured receipt data only for completed transactions |
-| `get_today_summary` | Show today's revenue summary | Counts transactions from the configured repository and only includes completed transactions in revenue |
-| `get_failed_transactions` | Show failed transactions | Returns transactions with `failed` status from the configured repository |
-| `run_reconciliation` | Detect local/provider transaction mismatches | Read-only reconciliation summary with detailed findings |
-
-AI agents may request payments, but they never authorize them. There is no MCP tool that approves or rejects an approval request. `approve_payment_request` and `reject_payment_request` are permanently denied for agents: they are not registered on the MCP server, the tool policy blocks them unconditionally, and no `ENABLED_MCP_TOOLS` value can re-enable them. Approval decisions are made only by authenticated human operators through the operator approval API (see [Human Approval Authority](#human-approval-authority)).
-
-## Safety Rules
-
-The `PaymentPolicy` enforces the first safety boundary:
-
-- Read-only actions are allowed:
-  - `check_transaction_status`
-  - `get_today_transactions`
-  - `get_failed_transactions`
-  - `generate_receipt`
-- `initiate_stk_push` requires:
-  - `amount`
-  - `phone_number`
-  - amount greater than `0`
-- STK push amounts above `MAX_STK_AMOUNT` return `approval_required`
-- Unknown actions are blocked
-
-The default maximum STK amount is `10000`.
-
-## Safety & Governance
-
-This project treats payment-capable AI tools as controlled operations, not open-ended API access.
-
-Key safeguards include:
-
-- **Tool governance:** operators can enable, block, or require approval for MCP tools with `ENABLED_MCP_TOOLS`, `BLOCKED_MCP_TOOLS`, and `APPROVAL_REQUIRED_MCP_TOOLS`.
-- **Payment policy:** STK Push requests require amount and phone number validation, block invalid amounts, and route above-limit payments into approval.
-- **Approval workflow:** risky STK Push requests create approval records and are not sent to Daraja until explicitly approved.
-- **Approval expiry:** pending approvals expire after `APPROVAL_EXPIRY_MINUTES` and cannot be approved or executed after expiry.
-- **Multi-reviewer approval:** high-risk approvals require multiple distinct, IdP-verified human reviewers before payment execution. Shared static tokens and development identities cannot satisfy a multi-reviewer requirement.
-- **Human approval authority:** approve and reject decisions require a server-authenticated operator identity; MCP agents cannot approve or reject.
-- **Idempotency:** repeated STK Push requests with the same idempotency key return the existing transaction instead of initiating a duplicate.
-- **Transaction state machine:** pending transactions can move only into terminal states, and terminal states cannot be overwritten by duplicate or late callbacks.
-- **Database integrity:** PostgreSQL models and migrations enforce critical transaction uniqueness and allowed status values.
-- **Infrastructure failure policy:** configured Postgres and Redis dependencies are checked at startup, and Redis-backed safety controls fail closed at runtime.
-- **Rate limiting:** sensitive MCP tools can be limited in memory or Redis.
-- **Callback security:** callbacks can require `X-Callback-Secret`, and duplicate callback payloads are rejected with replay protection.
-- **Callback trust validation:** callbacks must match a known transaction and any supplied amount or phone metadata must match the original request.
-- **Audit trail:** payment initiation, callbacks, approvals, receipt generation, and rejected security events are captured as structured audit events.
-- **Correlation IDs:** FastAPI requests and MCP tool execution carry correlation IDs through logs and audit events for traceability.
-- **Structured logs:** operational logs are JSON by default and avoid known secret fields.
-
-These controls are intentionally modular. Local development can run fully in memory, while Docker Compose can run the backend with PostgreSQL and Redis. Daraja sandbox support is available behind the same provider abstraction.
-
-## Operator Security
-
-Operator and approval HTTP endpoints are protected with lightweight bearer-token authentication and role-based access control.
-
-Roles:
-
-- `viewer`: can read operator dashboard endpoints
-- `approver`: can read operator endpoints and approve or reject payment approvals
-- `admin`: can access everything, including reconciliation runs
-
-Protected endpoints:
-
-- `GET /operator/transactions` requires `viewer+`
-- `GET /operator/transactions/{transaction_id}` requires `viewer+`
-- `GET /operator/audit-events` requires `viewer+`
-- `GET /operator/analytics/today` requires `viewer+`
-- `POST /operator/reconciliation/run` requires `admin`
-- `GET /operator/ui` serves the minimal browser console
-- `GET /approvals/pending` requires `approver+`
-- `GET /approvals/{approval_id}` requires `approver+`
-- `POST /approvals/{approval_id}/approve` requires `approver+`
-- `POST /approvals/{approval_id}/reject` requires `approver+`
-- `POST /approvals/expire-stale` requires `approver+`
-
-### Human Approval Authority
-
-The reviewer of every approve or reject decision is the server-authenticated principal. Request bodies cannot supply or change the reviewer identity, and there is no default or synthetic reviewer.
-
-Reviewer eligibility depends on how the operator authenticated:
-
-| Authentication | Outside local development (staging, production-grade, or any `DARAJA_MODE=production` deployment) | Local development tier (see [deployment tiers](docs/security-model.md#deployment-tiers)) |
-| --- | --- | --- |
-| OIDC JWKS, delegated user token (`scp` claim) | Approve and reject; counts toward multi-reviewer quorum | Same |
-| OIDC JWKS, app-only token (`idtyp=app`) or no delegation evidence | Denied (`403 reviewer_not_authorized`) | Denied |
-| Static bearer token | Denied | Single-reviewer approvals only |
-| Development OIDC provider | Denied | Single-reviewer approvals only |
-| `OPERATOR_AUTH_ENABLED=false` local principal | Denied | Single-reviewer approvals only |
-
-Other rules:
-
-- Rejection is only possible from `pending`. Approved, rejected, and expired approvals return `blocked` and keep their state.
-- Repeated or duplicate decisions are deterministic and never trigger additional payment actions.
-- Reviewer eligibility is checked before any approval state handling. An ineligible principal always gets `403 reviewer_not_authorized`, receives no approval details, and cannot expire or otherwise change an approval, whether it is pending, expired, or terminal. Denied attempts are audited as `approval_decision_denied`.
-- Approval decisions, expiry, and approved-payment execution share one process-local lock. **The lock is held across the payment-provider call**, so a slow provider can temporarily block approval listing (`GET /approvals/pending`, which runs expiry) and `POST /approvals/expire-stale` in the same process. The lock is **not** a cross-process or cross-worker concurrency guarantee: approvals are not yet safe with multiple processes or workers. Removing the lock depends on durable, transactional approval and execution controls; see the production readiness checklist.
-- Decision audit events record `operator_subject`, `operator_email`, `operator_display_name`, and `operator_roles` with actor `authenticated_operator`. Agent-originated requests are recorded with actor `mcp_agent`. Credentials and raw tokens are never recorded.
-
-Configure local tokens with:
-
-```env
-OPERATOR_AUTH_ENABLED=false
-OPERATOR_VIEWER_TOKEN=
-OPERATOR_APPROVER_TOKEN=
-OPERATOR_ADMIN_TOKEN=
-
-APPROVAL_EXPIRY_MINUTES=30
-APPROVAL_REQUIRED_REVIEWERS=1
-HIGH_RISK_APPROVAL_REQUIRED_REVIEWERS=2
-HIGH_RISK_AMOUNT_THRESHOLD=50000
-```
-
-Requests use:
-
-```text
-Authorization: Bearer <operator-token>
-```
-
-When `OPERATOR_AUTH_ENABLED=false`, local development access uses a synthetic admin principal. Raw tokens are never logged.
-
-## Operator Console UI
-
-The project includes two operator UI options.
-
-The polished demo dashboard lives in `frontend/` and uses Vite, React, TypeScript, Tailwind CSS, Axios, and TanStack Query.
-
-Run the backend:
+Run the API server (port 8000):
 
 ```bash
 uv run python scripts/start_app.py
 ```
 
-Run the frontend:
-
-```bash
-cd frontend
-npm ci
-npm run dev
-```
-
-Open:
-
-```text
-http://localhost:5173
-```
-
-The dashboard reads `VITE_API_BASE_URL`, defaulting to `http://localhost:8000`. Operators paste a bearer token into the login screen; the token is stored only in browser `localStorage` and sent as `Authorization: Bearer <token>`.
-
-The dashboard includes:
-
-- login/token screen
-- today's analytics cards
-- recent transactions table
-- pending approvals with approve/reject actions
-- recent audit events
-- reconciliation panel
-- system status panel
-
-The FastAPI app still serves the original minimal HTML fallback at:
-
-```text
-GET /operator/ui
-```
-
-Both UIs are demo consoles for reviewing the backend workflow. The React dashboard is production-minded, but it is still a project dashboard rather than a fully managed enterprise frontend.
-
-## Callback Security
-
-The callback route supports an optional shared-secret guard for development and sandbox deployments:
-
-- Set `CALLBACK_SHARED_SECRET` in the environment to require callback authentication.
-- Send the same value in the `X-Callback-Secret` request header.
-- Missing or invalid secrets are rejected with `401`.
-- Rejected callback attempts are written to the audit log as `stk_callback_rejected`.
-- Duplicate callback payloads are rejected with `409` as `duplicate_callback`.
-- Malformed callbacks are rejected as `invalid_callback`.
-- Unknown transaction callbacks are rejected as `unknown_transaction`.
-- Supplied callback amount and phone metadata must match the stored transaction.
-- If `CALLBACK_SHARED_SECRET` is empty, callbacks are accepted for local mock development.
-
-`CALLBACK_SOURCE_VERIFICATION_MODE=development` intentionally allows local callbacks and is unsafe for production. `strict_block` rejects all callbacks. `trusted_proxy` requires a trusted reverse proxy, API gateway, ingress controller, or edge worker to inject the configured trusted proxy header before the app accepts the callback.
-
-This is a pragmatic prototype control, not a complete production verification strategy. A production adapter should add source validation, stronger payload integrity checks, and provider-specific verification when available.
-
-## Local Mock Mode
-
-Mock mode remains available for fast local development, CI, and safe demos:
-
-- Daraja calls are handled by `MockDarajaClient`
-- transactions are stored in `InMemoryTransactionRepository`
-- audit events are stored in `InMemoryAuditLogger`
-- callback payloads can update in-memory transactions
-- receipt generation returns structured data, not PDFs
-
-This makes the system deterministic, fast to test, and safe to demo without live payment credentials. Outside mock mode, the project also includes Daraja sandbox, PostgreSQL, Redis, and provider-aware transaction storage adapters.
-
-## Daraja Sandbox And Production-Mode Hardening
-
-`RealDarajaClient` supports sandbox OAuth token retrieval, STK Push initiation, and Transaction Status query submission.
-
-The client is also production-mode capable behind `DARAJA_MODE=production`, but production use still requires Safaricom production onboarding, real production credentials, callback validation, and a controlled low-value real-money validation before launch. No production credentials should ever be committed.
-
-Daraja hardening includes:
-
-- separate sandbox and production base URLs
-- separate sandbox and production credential variables with backwards-compatible fallbacks
-- configured HTTP timeouts
-- retry support for OAuth and transaction status transient failures
-- conservative STK Push retry behavior; STK Push is not retried by the Daraja client unless the platform can prove the request is safe through idempotency context
-- a small circuit breaker for provider outages
-- normalized provider error categories such as `auth_error`, `validation_error`, `timeout`, `rate_limited`, and `provider_unavailable`
-
-For transaction status, Daraja expects an M-Pesa transaction ID or another suitable Daraja transaction reference. The public project method remains `check_transaction_status(checkout_request_id)` for compatibility, but sandbox status checks should be called with the correct Daraja transaction reference once real transaction IDs are available.
-
-## Multi-Rail Provider Abstraction
-
-Payment execution goes through a generic `PaymentProviderProtocol`. The current real adapter is `DarajaPaymentProvider`, backed by the Daraja client.
-
-The project also includes `AirtelMoneyMockProvider`, selected with:
-
-```env
-PAYMENT_PROVIDER=airtel_mock
-```
-
-This mock provider does not call Airtel or require credentials. It exists to prove that transactions can be stored with provider-aware metadata such as `provider="airtel"` and `rail="airtel_money"` while preserving the current MCP tool contract.
-
-The MCP server now exposes both legacy M-Pesa-specific tools and provider-agnostic tools:
-
-- Legacy compatibility:
-  - `initiate_stk_push`
-  - `check_transaction_status`
-- Generic multi-rail tools:
-  - `initiate_payment`
-  - `check_payment_status`
-
-The generic tools call the same service layer and honor the same policy, rate limit, approval, idempotency, audit, and provider configuration controls.
-
-## Setup
-
-Requirements:
-
-- Python 3.12
-- `uv`
-
-Install dependencies:
-
-```bash
-uv sync --group dev
-```
-
-Create a local environment file:
-
-```bash
-cp .env.example .env
-```
-
-`.env.example` is an explicit local development configuration (`APP_ENV=development`, mock Daraja, in-memory components, operator auth disabled). Startup classifies every configuration into local development, non-production testing (`APP_ENV=staging`), or production-grade, and rejects unsafe combinations before serving; see [Production Configuration Safety Gate](docs/security-model.md#production-configuration-safety-gate). Production-grade startup, including any `DARAJA_MODE=production` deployment, is currently blocked until durable approval persistence exists. Daraja endpoints are restricted to the official sandbox and production URLs (use `DARAJA_MODE=mock` for local stubs), legacy unprefixed `DARAJA_*` credentials are honoured only in local development, and serving is refused with `503` even if the ASGI lifespan is disabled; see [Daraja endpoint trust policy](docs/security-model.md#daraja-endpoint-trust-policy).
-
-The current `.env.example` includes:
-
-```env
-APP_ENV=development
-DATABASE_URL=postgresql+asyncpg://mpesa:mpesa@localhost:5432/mpesa_mcp
-STORAGE_MODE=memory
-
-DARAJA_MODE=mock
-DARAJA_SANDBOX_BASE_URL=https://sandbox.safaricom.co.ke
-DARAJA_PRODUCTION_BASE_URL=https://api.safaricom.co.ke
-DARAJA_CONSUMER_KEY=
-DARAJA_CONSUMER_SECRET=
-DARAJA_PASSKEY=
-DARAJA_SHORTCODE=
-DARAJA_CALLBACK_URL=
-DARAJA_SANDBOX_CONSUMER_KEY=
-DARAJA_SANDBOX_CONSUMER_SECRET=
-DARAJA_SANDBOX_PASSKEY=
-DARAJA_SANDBOX_SHORTCODE=
-DARAJA_SANDBOX_CALLBACK_URL=
-DARAJA_PRODUCTION_CONSUMER_KEY=
-DARAJA_PRODUCTION_CONSUMER_SECRET=
-DARAJA_PRODUCTION_PASSKEY=
-DARAJA_PRODUCTION_SHORTCODE=
-DARAJA_PRODUCTION_CALLBACK_URL=
-DARAJA_INITIATOR_NAME=
-DARAJA_SECURITY_CREDENTIAL=
-DARAJA_TRANSACTION_STATUS_RESULT_URL=
-DARAJA_TRANSACTION_STATUS_TIMEOUT_URL=
-DARAJA_IDENTIFIER_TYPE=4
-DARAJA_TRANSACTION_STATUS_REMARKS=Transaction status query
-DARAJA_TRANSACTION_STATUS_OCCASION=Mpesa MCP status check
-DARAJA_REQUEST_TIMEOUT_SECONDS=10
-DARAJA_MAX_RETRIES=2
-DARAJA_RETRY_BACKOFF_SECONDS=0.5
-DARAJA_CIRCUIT_BREAKER_ENABLED=true
-DARAJA_CIRCUIT_BREAKER_FAILURE_THRESHOLD=5
-DARAJA_CIRCUIT_BREAKER_RECOVERY_SECONDS=60
-CALLBACK_SHARED_SECRET=
-CALLBACK_SOURCE_VERIFICATION_MODE=development
-TRUSTED_PROXY_SHARED_SECRET=
-TRUSTED_PROXY_HEADER_NAME=X-Trusted-Callback-Proxy
-
-MAX_STK_AMOUNT=10000
-
-RATE_LIMIT_ENABLED=true
-RATE_LIMIT_MODE=memory
-RATE_LIMIT_WINDOW_SECONDS=60
-RATE_LIMIT_MAX_STK_PUSH=5
-RATE_LIMIT_MAX_APPROVAL_ACTIONS=10
-RATE_LIMIT_MAX_STATUS_CHECKS=30
-
-REDIS_URL=redis://localhost:6379/0
-
-OPERATOR_AUTH_ENABLED=true
-OPERATOR_VIEWER_TOKEN=
-OPERATOR_APPROVER_TOKEN=
-OPERATOR_ADMIN_TOKEN=
-```
-
-## Running Tests
-
-```bash
-uv run pytest
-```
-
-Quality checks:
-
-```bash
-uv run ruff check app tests scripts
-uv run mypy app tests scripts
-python -m compileall app tests scripts
-```
-
-## Continuous Integration
-
-GitHub Actions runs on every push and pull request.
-
-The backend job uses Python 3.12 and `uv` to install dependencies, compile modules, run the pytest suite, run Ruff, and run mypy.
-
-The frontend job uses Node.js LTS, installs dependencies with `npm ci`, runs Vitest, and runs the React dashboard production build.
-
-The workflow does not start PostgreSQL, Redis, or call Daraja. Tests use in-memory adapters and mocked HTTP clients, so CI does not require production credentials or repository secrets.
-
-## Docker Runtime
-
-The default Docker runtime starts the FastAPI app with PostgreSQL and Redis for local validation. Daraja remains in mock mode, so no Safaricom credentials are required.
-
-For a guided walkthrough of the demo, see [docs/demo-guide.md](docs/demo-guide.md).
-
-For the prioritized path from prototype to production, see [docs/production-readiness-checklist.md](docs/production-readiness-checklist.md).
-
-For the controlled first real-money validation process, see [docs/production-validation-runbook.md](docs/production-validation-runbook.md).
-
-For secret handling, startup validation, and CI secret scanning expectations, see [docs/security-model.md](docs/security-model.md).
-
-For token and future OIDC operator identity architecture, see [docs/operator-identity.md](docs/operator-identity.md).
-
-For Microsoft Entra ID setup using the standards-based OIDC/JWKS implementation, see [docs/entra-id-setup.md](docs/entra-id-setup.md).
-
-For non-production validation against a real Entra tenant, see [docs/entra-validation-runbook.md](docs/entra-validation-runbook.md).
-
-```bash
-docker compose up --build
-```
-
-When `STORAGE_MODE=postgres`, the app container runs `alembic upgrade head` before starting FastAPI. Migration failures stop startup so schema issues are visible immediately.
-
-In another terminal, check the app health endpoint:
-
-```bash
-curl http://localhost:8000/health
-```
-
-Expected response:
-
-```json
-{
-  "status": "ok",
-  "storage_mode": "postgres"
-}
-```
-
-The app service uses `STORAGE_MODE=postgres`, `RATE_LIMIT_MODE=redis`, and `DARAJA_MODE=mock` by default. The MCP server remains optional and can still be started separately with `uv run python scripts/run_mcp_server.py`.
-
-To open the demo operator console:
-
-```text
-http://localhost:8000/operator/ui
-```
-
-Paste a configured operator token into the token field before loading protected data.
-
-To run the React operator dashboard instead:
-
-```bash
-cd frontend
-cp .env.example .env
-npm ci
-npm run dev
-```
-
-Then open:
-
-```text
-http://localhost:5173
-```
-
-## Running The MCP Server
+Run the MCP server (stdio, built from the environment):
 
 ```bash
 uv run python scripts/run_mcp_server.py
 ```
 
-The server is created with `FastMCP` and registers the existing tool wrappers. It uses mock dependencies by default, so it is safe to run locally without Daraja credentials.
-
-## Local MCP Smoke Demo
-
-To see the tool flow without Docker, credentials, or a running MCP client, run:
+Run the in-memory MCP smoke demo. It calls the tool wrappers directly and needs no Docker, credentials or MCP client:
 
 ```bash
 uv run python scripts/smoke_mcp_tools.py
 ```
 
-The script uses `AppContainer` in mock mode and calls the MCP tool wrappers directly. It demonstrates:
+Run the React dashboard. It reads `VITE_API_BASE_URL`, defaulting to `http://localhost:8000`:
 
-- legacy `initiate_stk_push` and `check_transaction_status`
-- generic `initiate_payment` and `check_payment_status` with Daraja
-- generic `initiate_payment` and `check_payment_status` with `PAYMENT_PROVIDER=airtel_mock`
-- provider metadata: `provider`, `rail`, `provider_transaction_id`, `provider_reference`
-- callback simulation, receipt generation, analytics, approval workflow, and reconciliation
-
-## Callback Route
-
-The FastAPI app includes a thin STK callback route:
-
-```text
-POST /callbacks/mpesa/stk
+```bash
+cd frontend
+cp .env.example .env
+npm ci
+npm run dev
 ```
 
-The route delegates to `StkCallbackHandler`, which parses the callback payload, updates local transaction state, and writes an audit event.
+The minimal HTML console is served at `http://localhost:8000/operator/ui`. Paste an operator bearer token into the console before loading protected data.
 
-When `CALLBACK_SHARED_SECRET` is configured, requests must include:
+### Running with Docker Compose
 
-```text
-X-Callback-Secret: <configured shared secret>
+```bash
+docker compose up --build
+curl http://localhost:8000/health
 ```
 
-## Example Tool Flows
+Compose starts the API with PostgreSQL 16 and Redis 7. It uses `STORAGE_MODE=postgres`, `RATE_LIMIT_MODE=redis`, `CALLBACK_REPLAY_MODE=redis`, `DARAJA_MODE=mock` and `OPERATOR_AUTH_ENABLED=false`. No Safaricom credentials are required. The MCP server is not part of Compose.
 
-### Initiate STK Push
+### Running tests
 
-```text
-Agent calls initiate_stk_push
-  -> MCP wrapper validates input
-  -> PaymentService runs PaymentPolicy
-  -> MockDarajaClient returns fake checkout IDs
-  -> repository saves pending transaction
-  -> audit event is written
-  -> tool returns pending response
+```bash
+uv run pytest
 ```
 
-### Process STK Callback
+PostgreSQL integration tests run only when `MPESA_TEST_POSTGRES_URL` is set; otherwise they are skipped. The URL must point at a **local, disposable** database whose name ends in `_test`, because each test module downgrades the schema to `base` and re-applies every migration. For example:
 
-```text
-M-Pesa callback payload hits POST /callbacks/mpesa/stk
-  -> route checks X-Callback-Secret if CALLBACK_SHARED_SECRET is set
-  -> route delegates to StkCallbackHandler
-  -> handler parses CheckoutRequestID, ResultCode, receipt metadata
-  -> repository marks transaction completed or failed
-  -> audit event is written
+```bash
+docker run -d --name mpesa-test-pg -e POSTGRES_USER=ci_test -e POSTGRES_PASSWORD=ci_test \
+  -e POSTGRES_DB=mpesa_ci_test -p 15432:5432 postgres:16
+export MPESA_TEST_POSTGRES_URL=postgresql+psycopg://ci_test:ci_test@127.0.0.1:15432/mpesa_ci_test
+uv run pytest
 ```
 
-### Generate Receipt
+Never point it at a database you need: the tests destroy and recreate the schema.
 
-```text
-Agent calls generate_receipt
-  -> MCP wrapper validates checkout_request_id
-  -> ReceiptService fetches local transaction
-  -> ReceiptGenerator allows only completed transactions
-  -> audit event is written
-  -> structured receipt is returned
-```
+## 7. API and MCP Reference
 
-### Ask For Today's Revenue
+Interactive OpenAPI documentation is served at `/docs` and `/redoc`.
 
-```text
-Agent calls get_today_summary
-  -> AnalyticsService reads today's transactions from the configured repository
-  -> completed, failed, and pending counts are calculated
-  -> total_revenue counts completed transactions only
-```
+### HTTP routes
 
-## Roadmap
+Protected routes take `Authorization: Bearer <credential>`. The credential is either an operator token (`AUTH_MODE=token`) or an OIDC access token.
 
-### Completed
+| Route | Access | Notes |
+| --- | --- | --- |
+| `GET /health`, `GET /health/ready`, `GET /metrics` | Public | Liveness, dependency readiness and in-memory metrics. |
+| `POST /callbacks/mpesa/stk` | Callback controls | Optional `X-Callback-Secret`, replay protection and source verification. |
+| `GET /operator/transactions`, `GET /operator/transactions/{transaction_id}` | `viewer` | |
+| `GET /operator/audit-events`, `GET /operator/analytics/today`, `GET /operator/system/status` | `viewer` | |
+| `GET /operator/receipts/{reference}` | `viewer` | Structured receipt data. |
+| `POST /operator/reconciliation/run` | `admin` | Read-only reconciliation run. |
+| `GET /operator/ui` | Public page; data calls need a token | Minimal HTML console. |
+| `GET /approvals/pending`, `GET /approvals/{approval_id}`, `POST /approvals/expire-stale` | `approver` | In-memory approvals. |
+| `POST /approvals/{approval_id}/approve` | `approver`, eligible reviewer | **Records the decision and, at quorum, calls the payment provider** (live path). |
+| `POST /approvals/{approval_id}/reject` | `approver`, eligible reviewer | |
+| `GET /durable-approvals/{approval_id}` | `approver` | `STORAGE_MODE=postgres` only. |
+| `POST /durable-approvals/{approval_id}/approve`, `.../reject` | `approver`, verified OIDC JWKS human, trusted issuer | Records a durable decision. **Never executes a payment.** |
+| `GET /api/v1/operator/recovery-cases/{case_id}` | `approver`, verified OIDC JWKS human, trusted issuer | Scoped to cases whose approval was approved by a verified human from the operator's issuer; unknown and out-of-scope cases both return 404. |
+| `POST /api/v1/operator/recovery-cases/{case_id}/investigations` | Same, plus an `Idempotency-Key` header | One read-only STK Push Query per key, with a per-case database cooldown (`RECOVERY_INVESTIGATION_COOLDOWN_SECONDS`, default 300). Requires a real Daraja client; otherwise refused before reservation. |
+| `GET /api/v1/operator/recovery-cases/{case_id}/investigations/{operation_id}` | Same | |
 
-**Agent and MCP layer**
+There are no HTTP routes for execution claims, preparation or provider submission.
 
-- MCP runtime and tool registration
-- legacy M-Pesa-specific tools
-- generic multi-rail payment tools
-- MCP wrappers for payment initiation, status checks, receipts, analytics, approvals, and reconciliation
+### MCP tools
 
-**Payment provider layer**
+| Tool | Behavior |
+| --- | --- |
+| `initiate_payment` | Provider-agnostic payment request through `PaymentService`, using the configured provider. |
+| `initiate_stk_push` | M-Pesa STK Push request through the same `PaymentService`. |
+| `check_payment_status` | Provider status check by provider transaction ID. |
+| `check_transaction_status` | Daraja Transaction Status check (mock by default). |
+| `generate_receipt` | Structured receipt for completed transactions only. |
+| `get_today_summary` | Daily counts; revenue includes completed transactions only. |
+| `get_failed_transactions` | Transactions with `failed` status. |
+| `run_reconciliation` | Read-only reconciliation summary. |
 
-- real Daraja sandbox adapter
-- Daraja OAuth token handling
-- STK Push sandbox request submission
-- Daraja transaction status query submission
-- Daraja production-mode configuration, timeouts, retries, circuit breaker, and normalized errors
-- Airtel Money mock provider to prove the multi-rail architecture
+Agent requests are recorded with origin `mcp_agent`, which never confers approval authority. Payment-initiation and status-check tools are rate limited when `RATE_LIMIT_ENABLED=true`.
 
-**Persistence and infrastructure**
+### Further documentation
 
-- PostgreSQL persistence
-- SQLAlchemy transaction and audit models
-- Alembic migrations
-- durable audit trail
-- Docker runtime with PostgreSQL and Redis
-- automatic Alembic migrations on Docker startup
-- GitHub Actions backend and frontend CI
+- [Security Model](docs/security-model.md): secrets, configuration gate, approval authority, callbacks, dependency failure policy
+- [Operator Identity](docs/operator-identity.md), [Entra ID setup](docs/entra-id-setup.md), [Entra validation runbook](docs/entra-validation-runbook.md)
+- [Demo guide](docs/demo-guide.md)
+- [Production readiness checklist](docs/production-readiness-checklist.md), [Production validation runbook](docs/production-validation-runbook.md) (currently blocked)
 
-**Safety and governance**
+## 8. Testing and Quality
 
-- payment safety policy
-- callback shared secret validation
-- callback replay protection
-- Redis-backed MCP tool rate limiting
-- idempotency for payment initiation
-- approval workflow
-- approval expiry
-- stale approval handling
-- multi-reviewer approvals
-- high-risk approval thresholds
-- operator RBAC
+| Area | How |
+| --- | --- |
+| Unit tests | `tests/unit/`: services, policies, Daraja client (mocked HTTP), correlation, outcome policy, configuration validation. |
+| PostgreSQL integration tests | `tests/integration/`. These cover the migrations, triggers and constraints, and the durable approval, claim, evidence, preparation, submission and recovery repositories. Concurrency is tested with independent engines. No test calls a real provider; provider clients are fakes. |
+| Static analysis | `uv run ruff check app tests scripts alembic`, `uv run ruff format --check`, `uv run mypy app tests scripts` |
+| Compile check | `python -m compileall app tests scripts alembic` |
+| Secret scanning | gitleaks (v8.24.3, [`.gitleaks.toml`](.gitleaks.toml)) over the commit range of every push and pull request. |
+| Frontend | `npm run test` (Vitest) and `npm run build` in `frontend/`. |
 
-**Operator experience**
+The [CI workflow](.github/workflows/ci.yml) runs on every push and pull request:
 
-- React operator dashboard
-- transaction monitoring
-- receipt lookup and JSON export
-- audit and callback timelines
-- filtering, search, and sorting for transactions
-- daily revenue and failure summaries
-- approval review progress
+- **Secret Scan:** gitleaks.
+- **Test:** Python 3.12 and `uv`, with a PostgreSQL 16 service container. It runs the compile check, pytest, Ruff and mypy, and **fails if the PostgreSQL tests were skipped**.
+- **Frontend Build:** Node 24, Vitest and a production build.
 
-**Observability and operations**
+CI uses no repository secrets beyond the default `GITHUB_TOKEN` and never contacts Daraja.
 
-- health and readiness endpoints
-- in-memory metrics endpoint
-- structured application logs
-- correlation ID tracing
-- reconciliation engine
-- Docker Compose local runtime
+## 9. Implementation Status and Roadmap
 
-### Next Roadmap
+### Implemented and integrated
 
-- dynamic risk scoring
-- configurable limits per environment or merchant
-- provider/source verification strategy
-- payload integrity checks
-- controlled low-value Daraja production validation
-- SSO/OAuth-backed operator identity
-- receipt PDF export
-- more payment rails beyond Daraja and Airtel mock
+- MCP server with 8 tools, tool policy and rate limiting (memory or Redis).
+- `PaymentService` live path: amount policy, in-memory approvals with multiple reviewers and expiry, idempotency through the transactions table.
+- Daraja mock, sandbox and production-mode clients (production blocked at startup), and the Airtel Money mock rail.
+- PostgreSQL persistence for transactions and audit events, with Alembic migrations.
+- Operator RBAC, with token, development OIDC and OIDC JWKS authentication.
+- Callbacks with secret, replay and source-verification controls.
+- Reconciliation, receipts, analytics, health, readiness and metrics.
+- React dashboard and HTML console.
+- Durable human decisions through `/durable-approvals`.
+- Authenticated recovery-case inspection and read-only investigations through `/api/v1/operator/recovery-cases`.
 
-## Development Status
+### Implemented but isolated (not called by the live payment path)
 
-The project now has tested backend and frontend vertical slices for agent-facing MCP tools, payment workflows, callback handling, approval governance, operator APIs, and the React operator dashboard.
+- Durable approval creation and expiry (`DurableApprovalStore`); expiry is not scheduled.
+- Execution claims (E1), attempts and append-only evidence (E2.1).
+- Provider correlation (E2.2), STK Push Query evidence (E2.3a) and the outcome assessment (E2.3b).
+- Recovery-case opening (`RecoveryCaseService.evaluate_and_open`).
+- Durable payment preparation (E3.1).
+- Controlled provider submission (E3.2).
 
-Daraja sandbox and PostgreSQL adapters exist. Mock mode remains available for local development, demos, and tests, so contributors can work without live credentials or real payment calls.
+### Known gaps in the current increment
 
-CI validates backend tests, linting, typing, and frontend tests/builds. Docker Compose can run the backend with PostgreSQL and Redis for local runtime validation.
+- No configuration or role defines the trusted execution-service identity required by controlled submission, and nothing wires the service.
+- An uncertain dispatch without a `CheckoutRequestID` opens a recovery case, but it cannot be investigated with STK Push Query. That query requires an identifier recorded by the claim owner, and none is ever invented.
+- Callbacks are not linked to durable attempts or dispatch operations.
+
+### Planned or blocked
+
+- Moving the live `PaymentService` and MCP payment tools onto durable approvals, preparation and controlled submission, and retiring the provider calls made directly and under the in-memory lock.
+- A defined execution-service identity, and the wiring for it.
+- A verification authority for financial outcomes. Today, nothing establishes completion or settlement.
+- Scheduled approval expiry and recovery-case opening.
+- Tenant or organization scope.
+- Controlled low-value production validation, after the gate below is lifted.
+
+## 10. Production Readiness
+
+**Do not treat the current implementation as production-ready, and do not use it with real money.**
+
+- **`APPROVAL_PERSISTENCE` gate.** Startup validation reports `APPROVAL_PERSISTENCE` for every production-grade configuration, including any `DARAJA_MODE=production` deployment, so production-grade startup is impossible by design. The live approval workflow is process-local and in memory; `STORAGE_MODE=postgres` does not make it durable. The gate must not be weakened; it is lifted only once the live path uses durable approvals. See [Durable approval blocker](docs/security-model.md#durable-approval-blocker).
+- **Remaining lifecycle integration.** The durable preparation and controlled-submission controls do not yet protect the live path:
+  - The live path still calls the provider directly at or below `MAX_STK_AMOUNT`.
+  - Above it, the provider call runs under a process-local lock.
+- **Missing verification authority.** Provider acknowledgements, callbacks and STK Push Query results are recorded as unverified observations. Nothing establishes financial completion, settlement or safe resubmission.
+- **Execution identity.** Controlled submission requires a trusted execution-service principal that is not yet defined in configuration.
+- **Tenant isolation.** There is no organization or tenant model. Recovery-case access is scoped by OIDC issuer only, so operators from the same trusted issuer share visibility. Currency is assumed to be KES, because approval payloads do not store it.
+- **Operational gaps.** These are tracked in the [production readiness checklist](docs/production-readiness-checklist.md): production Daraja onboarding, provider-grade callback verification, secret-manager integration, alerting, backups and runbooks.
