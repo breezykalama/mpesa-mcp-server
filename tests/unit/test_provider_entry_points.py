@@ -302,5 +302,6 @@ def test_the_preparation_harness_is_test_only() -> None:
             source = path.read_text(encoding="utf-8")
             relative = path.relative_to(REPOSITORY_ROOT).as_posix()
             assert "preparation_harness" not in source, relative
+            assert "postgres_target" not in source, relative
             assert "DisposablePreparationHarness" not in source, relative
             assert "from tests" not in source and "import tests" not in source, relative

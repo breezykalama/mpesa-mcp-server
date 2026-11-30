@@ -6,10 +6,11 @@ a worker dying after commit, a lost claim token) use this harness instead. It li
 under ``tests/``, so application code cannot import it, and before doing anything it
 positively verifies that its database is the guarded disposable test database:
 
-* the engine URL must be a local PostgreSQL instance whose host and database name equal
-  those of ``MPESA_TEST_POSTGRES_URL`` (``disposable_postgres_url`` enforces a local host
-  and a ``_test`` database name), and
-* the live connection's ``current_database()`` must end with ``_test``.
+* the engine URL must pass the shared static guard (``postgres_target``: loopback host,
+  explicit port, ``_test`` name, no query-string or environment overrides, and driver
+  arguments equal to the URL) and name exactly ``MPESA_TEST_POSTGRES_URL``'s target, and
+* a live connection from that engine must pass the shared live check (database name,
+  non-public server address and the disposable-database marker).
 
 The one-time claim token of a successful preparation is dropped immediately; the harness
 reports only whether one was issued.
@@ -22,13 +23,17 @@ from dataclasses import dataclass
 from app.auth.execution_identity import ExecutionAuthenticator
 from app.payments.execution_orchestration import PaymentExecutionOrchestrator
 from app.payments.execution_preparation import PreparationRecord
-from sqlalchemy import text
-from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
-from tests.integration.postgres_support import LOCAL_HOSTS, disposable_postgres_url
+from tests.integration.postgres_support import disposable_postgres_url
+from tests.integration.postgres_target import (
+    UnsafeDatabaseTargetError,
+    approved_target,
+    require_target,
+    verify_live_target,
+)
 
 
-class NotDisposableDatabaseError(RuntimeError):
+class NotDisposableDatabaseError(UnsafeDatabaseTargetError):
     """The harness refused a database it could not positively verify as disposable."""
 
 
@@ -76,17 +81,13 @@ class DisposablePreparationHarness:
 def _require_disposable(session_factory: sessionmaker[Session]) -> None:
     bind = session_factory.kw.get("bind")
     url = getattr(bind, "url", None)
-    if url is None:
+    if bind is None or url is None:
         raise NotDisposableDatabaseError("harness requires an engine-bound session factory")
-    expected = make_url(disposable_postgres_url())
-    if (
-        not url.drivername.startswith("postgresql")
-        or url.host not in LOCAL_HOSTS
-        or (url.host, url.port, url.database) != (expected.host, expected.port, expected.database)
-        or not (url.database or "").endswith("_test")
-    ):
-        raise NotDisposableDatabaseError("refusing to prepare on a non-disposable database")
-    with session_factory() as session:
-        current = session.execute(text("SELECT current_database()")).scalar_one()
-    if not str(current).endswith("_test"):
-        raise NotDisposableDatabaseError("connected database is not a disposable test database")
+    try:
+        expected = approved_target(disposable_postgres_url())
+        require_target(url, expected)
+        with bind.connect() as connection:
+            verify_live_target(connection, expected, mark_pristine=False)
+            connection.rollback()
+    except UnsafeDatabaseTargetError as exc:
+        raise NotDisposableDatabaseError(f"refusing to prepare: {exc}") from exc

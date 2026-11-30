@@ -305,6 +305,18 @@ def test_development_configuration_on_a_non_disposable_database_cannot_prepare()
     )
     with pytest.raises(NotDisposableDatabaseError):
         _harness(other_local)
+    # The reported bypass: a local-looking URL whose query string redirects psycopg.
+    # Refused statically, before any connection is attempted.
+    redirected = create_engine(
+        "postgresql+psycopg://user:password@127.0.0.1:15432/payments_test?host=remote.example.test"
+    )
+
+    def no_connection(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("a rejected target must not be connected to")
+
+    redirected.connect = no_connection  # type: ignore[method-assign]
+    with pytest.raises(NotDisposableDatabaseError):
+        _harness(sessionmaker(bind=redirected))
 
 
 # --- Read-only inspection -------------------------------------------------------------------

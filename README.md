@@ -283,7 +283,7 @@ export MPESA_TEST_POSTGRES_URL=postgresql+psycopg://ci_test:ci_test@127.0.0.1:15
 uv run pytest
 ```
 
-Never point it at a database you need: the tests destroy and recreate the schema.
+Never point it at a database you need: the tests destroy and recreate the schema. Before any destructive step, a shared test-only guard (`tests/integration/postgres_target.py`) checks the URL statically and then the live connection that does the work. The URL must name a loopback host, an explicit port and a `_test` database, with no query-string or `PG*` environment overrides. The live connection must report that database name, a non-public server address, and the database comment `mpesa-mcp-server:disposable-test-database`. An empty database is marked automatically (as in CI); a database that already holds tables must be marked once by hand, for example with `psql -c "COMMENT ON DATABASE mpesa_ci_test IS 'mpesa-mcp-server:disposable-test-database'"`.
 
 ## 7. API and MCP Reference
 
