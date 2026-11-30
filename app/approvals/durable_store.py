@@ -27,6 +27,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from app.approvals.models import ApprovalStatus
 from app.approvals.postgres_repository import (
     DEFAULT_EXPIRY_BATCH_SIZE,
@@ -98,6 +100,43 @@ class DurableApprovalStore:
         ``InfrastructureUnavailableError`` (never an in-memory fallback).
         """
 
+        return self._repository.create(
+            action=action,
+            payload=payload,
+            reason=reason,
+            requested_by=request_origin,
+            correlation_id=correlation_id,
+            approval_id=approval_id,
+            **self._policy_values(payload),
+        )
+
+    def create_approval_request_within(
+        self,
+        session: Session,
+        *,
+        action: str,
+        payload: dict[str, Any],
+        reason: str,
+        request_origin: str,
+        correlation_id: str | None = None,
+    ) -> str:
+        """``create_approval_request`` inside the caller's transaction (E3.3a admission).
+
+        The same quorum, expiry and policy snapshot are applied. Nothing is committed
+        here; the new request's ID is returned.
+        """
+
+        return self._repository.create_within(
+            session,
+            action=action,
+            payload=payload,
+            reason=reason,
+            requested_by=request_origin,
+            correlation_id=correlation_id,
+            **self._policy_values(payload),
+        )
+
+    def _policy_values(self, payload: dict[str, Any]) -> dict[str, Any]:
         created_at = datetime.now(UTC)
         required_reviewers = required_reviewers_for_payload(
             payload,
@@ -105,19 +144,13 @@ class DurableApprovalStore:
             high_risk_required_reviewers=self._high_risk_required_reviewers,
             high_risk_amount_threshold=self._high_risk_amount_threshold,
         )
-        return self._repository.create(
-            action=action,
-            payload=payload,
-            reason=reason,
-            created_at=created_at,
-            expires_at=created_at + timedelta(minutes=self._expiry_minutes),
-            required_reviewers=required_reviewers,
-            policy_version=DURABLE_APPROVAL_POLICY_VERSION,
-            policy_snapshot=self._policy_snapshot(required_reviewers),
-            requested_by=request_origin,
-            correlation_id=correlation_id,
-            approval_id=approval_id,
-        )
+        return {
+            "created_at": created_at,
+            "expires_at": created_at + timedelta(minutes=self._expiry_minutes),
+            "required_reviewers": required_reviewers,
+            "policy_version": DURABLE_APPROVAL_POLICY_VERSION,
+            "policy_snapshot": self._policy_snapshot(required_reviewers),
+        }
 
     def get_approval_request(self, approval_id: str) -> DurableApprovalRecord | None:
         """Return a durable approval request, or ``None`` if it does not exist."""

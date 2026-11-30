@@ -400,10 +400,12 @@ def test_failed_creation_rolls_back(
 def test_repository_exposes_no_generic_mutation_operations() -> None:
     public = {name for name in vars(PostgresApprovalRepository) if not name.startswith("_")}
 
-    # Besides create, the only state changes are record_decision (Slice D3) and the
-    # conditional pending -> expired transitions (Slice D4.3). No generic update/delete.
+    # Besides create (and its in-transaction form for E3.3a admission), the only state
+    # changes are record_decision (Slice D3) and the conditional pending -> expired
+    # transitions (Slice D4.3). No generic update/delete.
     assert public == {
         "create",
+        "create_within",
         "get",
         "list_by_status",
         "list_decisions",

@@ -703,3 +703,37 @@ class PaymentDispatchOperationModel(Base):
     merchant_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     response_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     failure_classification: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class PaymentIntentAdmissionModel(Base):
+    """One durable approval request per admitted payment intent (E3.3a).
+
+    Written in the same transaction that creates the request. The requester is
+    attribution only (``mcp_agent`` carries no identity). Migration
+    ``0016_payment_intent_admissions`` adds the PostgreSQL binding and append-only
+    triggers.
+    """
+
+    __tablename__ = "payment_intent_admissions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["approval_id", "payload_hash"],
+            ["approval_requests.approval_id", "approval_requests.payload_hash"],
+            name="fk_payment_intent_admissions_approval_payload_hash",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("approval_id", name="uq_payment_intent_admissions_approval_id"),
+    )
+
+    intent_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    approval_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    requester_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    requester_issuer: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    requester_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    requester_principal_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    admitted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
