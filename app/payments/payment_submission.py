@@ -8,8 +8,9 @@ most once, through the existing ``PaymentProviderProtocol`` adapter
    accepted proof is a ``VerifiedExecutionIdentity`` that the service's own
    ``ExecutionAuthenticator`` minted from a verified OIDC JWKS token (app-only, execution
    audience and role, allowlisted subject) and still verifies. Caller-built identity
-   objects are refused. Humans approve payments; they cannot dispatch them. A claim
-   token alone is never permission to dispatch.
+   objects are refused, and (E3.4a) the service's ``worker_id`` must be the claim
+   owner derived from that identity (``execution_owner_id``). Humans approve payments;
+   they cannot dispatch them. A claim token alone is never permission to dispatch.
 2. In one locked transaction: load the persisted preparation, lock its claim, require
    this worker to own the claim and the presented token to match it, re-verify the
    attempt, the approval and the canonical payload against the preparation, then
@@ -62,6 +63,7 @@ from app.auth.execution_identity import (
     ExecutionAuthenticator,
     ExecutionPrincipal,
     VerifiedExecutionIdentity,
+    execution_owner_id,
 )
 from app.daraja.client import (
     CircuitBreakerOpenError,
@@ -281,6 +283,10 @@ class PaymentSubmissionService:
 
         principal = self._authorize(executor)
         if principal is None:
+            return _result("execution_not_authorized")
+        # E3.4a: this service may act only as the claim owner bound to the authenticated
+        # executor, so no executor can borrow another principal's worker identity.
+        if self._worker_id != execution_owner_id(principal):
             return _result("execution_not_authorized")
         if not isinstance(submission_key, str) or not SUBMISSION_KEY_PATTERN.fullmatch(
             submission_key

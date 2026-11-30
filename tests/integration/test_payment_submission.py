@@ -27,7 +27,12 @@ from uuid import uuid4
 import httpx
 import pytest
 from app.approvals.postgres_repository import PostgresApprovalRepository
-from app.auth.execution_identity import ExecutionAuthenticator, VerifiedExecutionIdentity
+from app.auth.execution_identity import (
+    ExecutionAuthenticator,
+    ExecutionPrincipal,
+    VerifiedExecutionIdentity,
+    execution_owner_id,
+)
 from app.auth.oidc import OperatorIdentity
 from app.bootstrap.container import AppContainer
 from app.config import Settings
@@ -76,9 +81,16 @@ from tests.unit.test_oidc_jwks_provider import ISSUER as EXECUTION_ISSUER
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 TRUSTED = frozenset({VERIFIED_TEST_ISSUER})
 OTHER_ISSUER = "https://login.example.test/other-tenant/v2.0"
-WORKER = "submission-worker-1"
 EXECUTOR_SUBJECT = EXECUTOR
-AUTHENTICATOR = make_execution_authenticator()
+SECOND_EXECUTOR = "svc-payment-executor-2"
+AUTHENTICATOR = make_execution_authenticator(
+    execution_allowed_subjects=f"{EXECUTOR},{SECOND_EXECUTOR}"
+)
+WORKER = execution_owner_id(ExecutionPrincipal(issuer=EXECUTION_ISSUER, subject=EXECUTOR))
+"""The claim owner bound to the authenticated executor (E3.4a)."""
+SECOND_WORKER = execution_owner_id(
+    ExecutionPrincipal(issuer=EXECUTION_ISSUER, subject=SECOND_EXECUTOR)
+)
 """Execution authority for these tests: a real ``ExecutionAuthenticator`` over a mock JWKS."""
 RESTRICT_VIOLATION = "23001"
 UNIQUE_VIOLATION = "23505"
@@ -95,10 +107,12 @@ class _Crash(BaseException):
     """Simulates a process dying (not an ordinary, catchable error)."""
 
 
-def _executor(authenticator: ExecutionAuthenticator = AUTHENTICATOR) -> VerifiedExecutionIdentity:
+def _executor(
+    authenticator: ExecutionAuthenticator = AUTHENTICATOR, *, subject: str = EXECUTOR
+) -> VerifiedExecutionIdentity:
     """An execution identity minted from a signed execution-service token."""
 
-    result = authenticator.authenticate(execution_token())
+    result = authenticator.authenticate(execution_token(subject=subject))
     assert result.identity is not None, result
     return result.identity
 
@@ -541,10 +555,53 @@ def test_authenticated_executor_cannot_use_another_workers_claim(
     engine: Engine,
 ) -> None:
     prep = prepared()
-    other_worker = _service(session_factory, daraja, worker_id="submission-worker-2")
+    other_worker = _service(session_factory, daraja, worker_id=SECOND_WORKER)
 
-    _refused(_submit(other_worker, prep), "claim_not_owned")
+    # A different authenticated executor, correctly bound to its own owner ID, still
+    # cannot use a claim owned by the first executor.
+    result = _submit(other_worker, prep, executor=_executor(subject=SECOND_EXECUTOR))
+    _refused(result, "claim_not_owned")
     assert daraja.calls == [] and _operations(engine, prep.preparation_id) == []
+
+
+@pytest.mark.parametrize(
+    ("worker_id", "subject"),
+    [
+        ("arbitrary-worker", EXECUTOR),
+        (SECOND_WORKER, EXECUTOR),
+        (WORKER, SECOND_EXECUTOR),
+    ],
+    ids=["unbound-worker-id", "other-executors-owner-id", "impersonated-owner-id"],
+)
+def test_worker_id_must_be_the_owner_bound_to_the_authenticated_executor(
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    daraja: FakeDaraja,
+    engine: Engine,
+    worker_id: str,
+    subject: str,
+) -> None:
+    prep = prepared()
+    unbound = _service(session_factory, daraja, worker_id=worker_id)
+
+    result = _submit(unbound, prep, executor=_executor(subject=subject))
+
+    _refused(result, "execution_not_authorized")
+    assert daraja.calls == [] and _operations(engine, prep.preparation_id) == []
+
+
+def test_owner_id_is_deterministic_per_principal_and_distinct_across_principals() -> None:
+    first = ExecutionPrincipal(issuer=EXECUTION_ISSUER, subject=EXECUTOR)
+
+    assert execution_owner_id(first) == WORKER
+    assert (
+        execution_owner_id(ExecutionPrincipal(issuer=EXECUTION_ISSUER, subject=EXECUTOR)) == WORKER
+    )
+    assert WORKER != SECOND_WORKER
+    assert WORKER != execution_owner_id(
+        ExecutionPrincipal(issuer="https://other.example.test", subject=EXECUTOR)
+    )
+    assert len(WORKER) <= 255 and EXECUTOR not in WORKER
 
 
 def test_storage_outage_never_authorizes_or_dispatches(
@@ -617,9 +674,9 @@ def test_a_worker_that_does_not_own_the_claim_cannot_dispatch(
     engine: Engine,
 ) -> None:
     prep = prepared()
-    other = _service(session_factory, daraja, worker_id="another-worker")
+    other = _service(session_factory, daraja, worker_id=SECOND_WORKER)
 
-    _refused(_submit(other, prep), "claim_not_owned")
+    _refused(_submit(other, prep, executor=_executor(subject=SECOND_EXECUTOR)), "claim_not_owned")
     assert daraja.calls == [] and _operations(engine, prep.preparation_id) == []
 
 
