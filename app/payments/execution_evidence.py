@@ -296,15 +296,28 @@ class PostgresExecutionEvidenceRepository:
         """Record, before calling the provider, that the payment may now be sent."""
 
         return self._write(
-            lambda session: self._append(
-                session,
-                attempt_id,
-                claim_token=claim_token,
-                evidence_type="submission_started",
-                evidence_source="execution_worker",
-                observation_key="submission_started",
-                fields={},
+            lambda session: self.record_submission_started_within(
+                session, attempt_id, claim_token=claim_token
             )
+        )
+
+    def record_submission_started_within(
+        self, session: Session, attempt_id: str, *, claim_token: str
+    ) -> EvidenceOutcome:
+        """``record_submission_started`` inside the caller's locked transaction (E3.2).
+
+        For trusted internal composition only. Nothing is committed here, and errors are
+        raised unmapped for the caller to handle.
+        """
+
+        return self._append(
+            session,
+            attempt_id,
+            claim_token=claim_token,
+            evidence_type="submission_started",
+            evidence_source="execution_worker",
+            observation_key="submission_started",
+            fields={},
         )
 
     def record_outcome_unknown(
@@ -315,15 +328,31 @@ class PostgresExecutionEvidenceRepository:
         if reason not in UNCERTAINTY_REASONS:
             raise InvalidEvidenceError(f"Unsupported uncertainty reason: {reason!r}")
         return self._write(
-            lambda session: self._append(
-                session,
-                attempt_id,
-                claim_token=claim_token,
-                evidence_type="outcome_unknown",
-                evidence_source="execution_worker",
-                observation_key="outcome_unknown",
-                fields={"uncertainty_reason": reason},
+            lambda session: self.record_outcome_unknown_within(
+                session, attempt_id, claim_token=claim_token, reason=reason
             )
+        )
+
+    def record_outcome_unknown_within(
+        self,
+        session: Session,
+        attempt_id: str,
+        *,
+        claim_token: str,
+        reason: UncertaintyReason,
+    ) -> EvidenceOutcome:
+        """``record_outcome_unknown`` inside the caller's locked transaction (E3.2)."""
+
+        if reason not in UNCERTAINTY_REASONS:
+            raise InvalidEvidenceError(f"Unsupported uncertainty reason: {reason!r}")
+        return self._append(
+            session,
+            attempt_id,
+            claim_token=claim_token,
+            evidence_type="outcome_unknown",
+            evidence_source="execution_worker",
+            observation_key="outcome_unknown",
+            fields={"uncertainty_reason": reason},
         )
 
     def record_provider_observation(
@@ -349,27 +378,16 @@ class PostgresExecutionEvidenceRepository:
         No argument can make an observation authoritative.
         """
 
-        if source not in PROVIDER_OBSERVATION_SOURCES:
-            raise InvalidEvidenceError(f"Unsupported observation source: {source!r}")
-        # The initiation response's token is verified (and required) in ``_append``.
-        if source not in OWNER_VERIFIED_SOURCES and claim_token is not None:
-            raise InvalidEvidenceError(
-                "Only the provider initiation response is recorded with the claim token."
-            )
-        key = _bounded("observation_key", observation_key, MAX_OBSERVATION_KEY_LENGTH)
-        fields = {
-            "result_code": _bounded("result_code", result_code, 32),
-            "result_description": _optional_bounded("result_description", result_description, 255),
-            "checkout_request_id": _optional_bounded(
-                "checkout_request_id", checkout_request_id, 128
-            ),
-            "merchant_request_id": _optional_bounded(
-                "merchant_request_id", merchant_request_id, 128
-            ),
-            "provider_transaction_id": _optional_bounded(
-                "provider_transaction_id", provider_transaction_id, 128
-            ),
-        }
+        key, fields = _observation_request(
+            source,
+            observation_key,
+            claim_token=claim_token,
+            result_code=result_code,
+            result_description=result_description,
+            checkout_request_id=checkout_request_id,
+            merchant_request_id=merchant_request_id,
+            provider_transaction_id=provider_transaction_id,
+        )
         return self._write(
             lambda session: self._append(
                 session,
@@ -377,9 +395,45 @@ class PostgresExecutionEvidenceRepository:
                 claim_token=claim_token,
                 evidence_type="provider_response_observed",
                 evidence_source=source,
-                observation_key=f"{source}:{key}",
+                observation_key=key,
                 fields=fields,
             )
+        )
+
+    def record_provider_observation_within(
+        self,
+        session: Session,
+        attempt_id: str,
+        *,
+        source: ProviderObservationSource,
+        observation_key: str,
+        result_code: str,
+        result_description: str | None = None,
+        checkout_request_id: str | None = None,
+        merchant_request_id: str | None = None,
+        provider_transaction_id: str | None = None,
+        claim_token: str | None = None,
+    ) -> EvidenceOutcome:
+        """``record_provider_observation`` inside the caller's locked transaction (E3.2)."""
+
+        key, fields = _observation_request(
+            source,
+            observation_key,
+            claim_token=claim_token,
+            result_code=result_code,
+            result_description=result_description,
+            checkout_request_id=checkout_request_id,
+            merchant_request_id=merchant_request_id,
+            provider_transaction_id=provider_transaction_id,
+        )
+        return self._append(
+            session,
+            attempt_id,
+            claim_token=claim_token,
+            evidence_type="provider_response_observed",
+            evidence_source=source,
+            observation_key=key,
+            fields=fields,
         )
 
     def record_stk_query_evidence(
@@ -693,6 +747,39 @@ def assess_attempt(
     else:
         stage = "no_attempt"
     return AttemptAssessment(stage=stage, observed_result_codes=codes, conflicting=conflicting)
+
+
+def _observation_request(
+    source: str,
+    observation_key: str,
+    *,
+    claim_token: str | None,
+    result_code: str,
+    result_description: str | None,
+    checkout_request_id: str | None,
+    merchant_request_id: str | None,
+    provider_transaction_id: str | None,
+) -> tuple[str, dict[str, str | None]]:
+    """Validate a provider observation; return its stored key and bounded fields."""
+
+    if source not in PROVIDER_OBSERVATION_SOURCES:
+        raise InvalidEvidenceError(f"Unsupported observation source: {source!r}")
+    # The initiation response's token is verified (and required) in ``_append``.
+    if source not in OWNER_VERIFIED_SOURCES and claim_token is not None:
+        raise InvalidEvidenceError(
+            "Only the provider initiation response is recorded with the claim token."
+        )
+    key = _bounded("observation_key", observation_key, MAX_OBSERVATION_KEY_LENGTH)
+    fields = {
+        "result_code": _bounded("result_code", result_code, 32),
+        "result_description": _optional_bounded("result_description", result_description, 255),
+        "checkout_request_id": _optional_bounded("checkout_request_id", checkout_request_id, 128),
+        "merchant_request_id": _optional_bounded("merchant_request_id", merchant_request_id, 128),
+        "provider_transaction_id": _optional_bounded(
+            "provider_transaction_id", provider_transaction_id, 128
+        ),
+    }
+    return f"{source}:{key}", fields
 
 
 def _verify_claim_token(claim: PaymentExecutionClaimModel, claim_token: object) -> None:

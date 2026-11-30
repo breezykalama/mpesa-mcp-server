@@ -6,9 +6,11 @@ import json
 from typing import Any
 
 import httpx
+import pytest
 from app.config import Settings
 from app.daraja.client import (
     DarajaCircuitBreaker,
+    DarajaProviderError,
     RealDarajaClient,
     TransactionStatusResponse,
 )
@@ -530,3 +532,148 @@ def transaction_status_error_response(status_code: int) -> TransactionStatusResp
     client = RealDarajaClient(settings=settings, http_client=http_client)
 
     return client.check_transaction_status("LKXXXX1234")
+
+
+# --- STK Push response integrity (PR #19) ----------------------------------------------
+
+_MISSING = object()
+
+
+def _stk_response(**fields: object) -> Any:
+    """Initiate an STK Push against a mocked transport returning ``fields`` as JSON."""
+
+    body: dict[str, object] = {
+        "MerchantRequestID": "merchant_123",
+        "CheckoutRequestID": "ws_CO_123",
+        "ResponseCode": "0",
+        "ResponseDescription": "Success. Request accepted for processing",
+    }
+    for name, value in fields.items():
+        if value is _MISSING:
+            body.pop(name, None)
+        else:
+            body[name] = value
+    return _stk_with_body(body)
+
+
+def _stk_with_body(body: object) -> Any:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth/v1/generate":
+            return httpx.Response(200, json={"access_token": "sandbox-token"})
+        if request.url.path == "/mpesa/stkpush/v1/processrequest":
+            return httpx.Response(200, json=body)
+        return httpx.Response(404)
+
+    client = RealDarajaClient(
+        settings=sandbox_settings(),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    return client.initiate_stk_push(
+        phone_number="254700000000",
+        amount=1_000,
+        account_reference="INV-001",
+        description="Invoice payment",
+    )
+
+
+def _never_coerced(response: Any) -> None:
+    for value in (
+        response.checkout_request_id,
+        response.merchant_request_id,
+        response.response_code,
+        response.provider_transaction_id,
+        response.provider_reference,
+    ):
+        assert value not in ("None", "null", "True", "False")
+
+
+@pytest.mark.parametrize("response_code", ["0", 0])
+def test_stk_push_acknowledgement_accepts_string_or_integer_code(response_code: object) -> None:
+    response = _stk_response(ResponseCode=response_code)
+
+    assert (response.response_code, response.status, response.error_category) == (
+        "0",
+        "pending",
+        None,
+    )
+    assert (response.checkout_request_id, response.merchant_request_id) == (
+        "ws_CO_123",
+        "merchant_123",
+    )
+    assert response.provider_transaction_id == "ws_CO_123"
+
+
+@pytest.mark.parametrize(
+    "checkout",
+    [None, _MISSING, "", "   ", 12345, True, ["ws_CO_123"], {"id": "ws_CO_123"}],
+    ids=["null", "missing", "empty", "blank", "integer", "boolean", "list", "object"],
+)
+def test_stk_push_never_manufactures_a_checkout_request_id(checkout: object) -> None:
+    response = _stk_response(CheckoutRequestID=checkout)
+
+    _never_coerced(response)
+    assert response.checkout_request_id == "" and response.provider_transaction_id == ""
+    # Accepted without a usable identifier is not an acknowledgement, nor a rejection.
+    assert (response.status, response.error_category) == ("unknown", "unknown_error")
+
+
+@pytest.mark.parametrize("merchant", [None, _MISSING, "", 99])
+def test_stk_push_never_manufactures_a_merchant_request_id(merchant: object) -> None:
+    response = _stk_response(MerchantRequestID=merchant)
+
+    _never_coerced(response)
+    assert response.merchant_request_id == "" and response.provider_reference == ""
+    assert (response.checkout_request_id, response.status) == ("ws_CO_123", "pending")
+
+
+@pytest.mark.parametrize(
+    "response_code",
+    [None, _MISSING, "", " 0", "abc", "0.0", 0.0, 1.5, True, False, [0], {"code": 0}, -1],
+    ids=[
+        "null",
+        "missing",
+        "empty",
+        "padded",
+        "text",
+        "decimal-text",
+        "float-zero",
+        "float",
+        "true",
+        "false",
+        "list",
+        "object",
+        "negative",
+    ],
+)
+def test_stk_push_malformed_or_missing_response_code_is_unknown_not_rejected(
+    response_code: object,
+) -> None:
+    response = _stk_response(ResponseCode=response_code)
+
+    _never_coerced(response)
+    assert response.response_code == ""
+    assert (response.status, response.error_category) == ("unknown", "unknown_error")
+
+
+@pytest.mark.parametrize("response_code", ["1", 1, "2001"])
+def test_stk_push_explicit_non_zero_code_is_a_rejection(response_code: object) -> None:
+    response = _stk_response(ResponseCode=response_code, CheckoutRequestID=None)
+
+    assert response.response_code == str(response_code)
+    assert (response.status, response.error_category) == ("failed", "unknown_error")
+    assert response.checkout_request_id == ""
+
+
+@pytest.mark.parametrize("body", [["ResponseCode", "0"], "accepted", 0, None])
+def test_stk_push_non_object_response_is_a_provider_error(body: object) -> None:
+    with pytest.raises(DarajaProviderError) as raised:
+        _stk_with_body(body)
+    assert raised.value.error_category == "unknown_error"
+
+
+def test_stk_push_raw_response_keeps_provider_types_for_cross_checks() -> None:
+    response = _stk_response(CheckoutRequestID=None, ResponseCode=0)
+
+    assert response.raw_response is not None
+    assert response.raw_response["CheckoutRequestID"] is None
+    assert response.raw_response["ResponseCode"] == 0
