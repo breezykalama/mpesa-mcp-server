@@ -1391,3 +1391,81 @@ def test_admission_is_not_wired_and_the_production_gate_is_unchanged() -> None:
         "providers",
     ):
         assert forbidden not in source, forbidden
+
+
+# --- Correlation ID (E3.3b) ---------------------------------------------------------------
+# approval_requests.correlation_id is String(128). A caller-supplied correlation ID is
+# validated as storable text before any session opens; it is never truncated or trimmed.
+
+MAX_CORRELATION_ID = 128
+
+
+@pytest.mark.parametrize(
+    "correlation_id",
+    [
+        f"corr-marker{NUL}tail",
+        f"corr-marker{HIGH_SURROGATE}tail",
+        f"corr-marker{LOW_SURROGATE}tail",
+        "corr-marker" + "c" * MAX_CORRELATION_ID,
+        "",
+        "   ",
+        12345,
+        b"corr-marker",
+        ["corr-marker"],
+    ],
+    ids=[
+        "nul",
+        "high-surrogate",
+        "low-surrogate",
+        "over-128",
+        "empty",
+        "whitespace",
+        "integer",
+        "bytes",
+        "list",
+    ],
+)
+def test_malformed_correlation_id_is_refused_before_storage(
+    service: PaymentAdmissionService,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    correlation_id: Any,
+) -> None:
+    request = _request()
+    before = _row_counts(engine)
+    with monkeypatch.context() as patched:
+        patched.setattr(service, "_session_factory", _no_session)
+        result = service.admit(request, requester=MCP_AGENT, correlation_id=correlation_id)
+
+    _refused(result, "invalid_request")
+    shown = repr(result)
+    assert "corr-marker" not in shown and "Error" not in shown
+    assert _row_counts(engine) == before
+
+
+@pytest.mark.parametrize(
+    "correlation_id",
+    [None, "c" * MAX_CORRELATION_ID, "3f2b7c1e-5a4d-4e8f-9b0a-1c2d3e4f5a6b", " padded "],
+    ids=["absent", "exactly-128", "uuid", "untrimmed-kept-as-is"],
+)
+def test_valid_correlation_ids_are_stored_exactly(
+    service: PaymentAdmissionService, engine: Engine, correlation_id: str | None
+) -> None:
+    result = service.admit(_request(), requester=MCP_AGENT, correlation_id=correlation_id)
+
+    assert result.status == "approval_required"
+    with engine.connect() as connection:
+        stored = connection.execute(
+            text("SELECT correlation_id FROM approval_requests WHERE approval_id = :id"),
+            {"id": result.approval_id},
+        ).scalar_one()
+    assert stored == correlation_id
+
+
+def test_correlation_id_limit_matches_the_persisted_column(engine: Engine) -> None:
+    lengths = {
+        column["name"]: getattr(column["type"], "length", None)
+        for column in inspect(engine).get_columns("approval_requests")
+    }
+    assert lengths["correlation_id"] == payment_admission.MAX_CORRELATION_ID_LENGTH
+    assert MAX_CORRELATION_ID == 128

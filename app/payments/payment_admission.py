@@ -68,6 +68,8 @@ REQUESTER_PRINCIPAL_TYPES = frozenset({"human", "application"})
 # Lengths of payment_intent_admissions.requester_issuer / requester_subject (0016).
 MAX_REQUESTER_ISSUER_LENGTH = 512
 MAX_REQUESTER_SUBJECT_LENGTH = 255
+# Length of approval_requests.correlation_id.
+MAX_CORRELATION_ID_LENGTH = 128
 
 AdmissionStatus = Literal[
     "approval_required",
@@ -198,6 +200,13 @@ class PaymentAdmissionService:
         if resolved is None:
             return _refusal("requester_not_authorized")
 
+        # A correlation ID is optional, but when given it is stored exactly as given, so
+        # it must be storable text; it is never truncated, trimmed or replaced.
+        if correlation_id is not None and not _storable_text(
+            correlation_id, MAX_CORRELATION_ID_LENGTH
+        ):
+            return _refusal("invalid_request")
+
         # Types are checked before the policy model, which would otherwise coerce values
         # (for example "100" -> 100). Nothing is ever coerced into a new intent.
         if not _field_types_valid(request):
@@ -284,9 +293,9 @@ class PaymentAdmissionService:
             method != REQUESTER_AUTHENTICATION_METHOD
             or not isinstance(principal_type, str)
             or principal_type not in REQUESTER_PRINCIPAL_TYPES
-            or not _storable_identity_text(issuer, MAX_REQUESTER_ISSUER_LENGTH)
+            or not _storable_text(issuer, MAX_REQUESTER_ISSUER_LENGTH)
             or issuer not in self._trusted_issuers
-            or not _storable_identity_text(subject, MAX_REQUESTER_SUBJECT_LENGTH)
+            or not _storable_text(subject, MAX_REQUESTER_SUBJECT_LENGTH)
         ):
             return None
         return _Requester(
@@ -455,8 +464,8 @@ def _request_origin(requester: _Requester) -> str:
     return f"operator:{requester.principal_type}"
 
 
-def _storable_identity_text(value: object, max_length: int) -> TypeGuard[str]:
-    """Whether an identity attribute can be persisted exactly as given.
+def _storable_text(value: object, max_length: int) -> TypeGuard[str]:
+    """Whether a caller-influenced text value can be persisted exactly as given.
 
     It must be a non-blank ``str`` of at most ``max_length`` characters (the column
     length), without NUL, and encodable as UTF-8 (no unpaired surrogates).
