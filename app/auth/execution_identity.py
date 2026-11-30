@@ -293,6 +293,25 @@ class ExecutionAuthenticator:
         return hmac.new(self._secret, material.encode("ascii"), hashlib.sha256).hexdigest()
 
 
+def execution_owner_id(principal: ExecutionPrincipal) -> str:
+    """The execution-claim owner (worker) ID bound to an authenticated principal.
+
+    Claims, preparations and dispatch operations record their owner as a worker ID.
+    Deriving it deterministically from the verified ``(issuer, subject)`` binds claim
+    ownership to the execution principal: a caller cannot choose a worker ID that
+    impersonates another owner, and every process authenticated as the same execution
+    principal acts as the same owner. A versioned SHA-256 keeps it within the 255
+    character column and never exposes the subject.
+    """
+
+    material = json.dumps(
+        ["execution-owner/v1", principal.issuer, principal.subject],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    return "exec-" + hashlib.sha256(material.encode("ascii")).hexdigest()
+
+
 def _is_exclusive_audience(audience: object, expected: str) -> bool:
     """Whether a verified ``aud`` claim names exactly ``expected`` and nothing else.
 

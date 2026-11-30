@@ -199,7 +199,11 @@ def test_dashboard_never_calls_the_retired_legacy_approve_route() -> None:
 def test_execution_identity_boundary_is_not_wired_to_any_entry_point() -> None:
     """E3.3c: the authenticated execution boundary exists, but nothing activates it."""
 
-    allowed = {"app/auth/execution_identity.py", "app/payments/payment_submission.py"}
+    allowed = {
+        "app/auth/execution_identity.py",
+        "app/payments/payment_submission.py",
+        "app/payments/execution_orchestration.py",
+    }
     for directory in SCANNED:
         for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
             relative = path.relative_to(REPOSITORY_ROOT).as_posix()
@@ -220,3 +224,35 @@ def test_execution_identity_boundary_is_not_wired_to_any_entry_point() -> None:
             getattr(route, "endpoint", None)
         }:
             assert getattr(call, "__module__", "") != "app.auth.execution_identity", route
+
+
+def test_execution_orchestrator_is_internal_and_never_dispatches() -> None:
+    """E3.4a: the orchestrator is built by nothing and reaches no submission or provider."""
+
+    for directory in SCANNED:
+        for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            if relative == "app/payments/execution_orchestration.py":
+                continue
+            source = path.read_text(encoding="utf-8")
+            assert "PaymentExecutionOrchestrator" not in source, relative
+            assert "execution_orchestration" not in source, relative
+
+    source = (REPOSITORY_ROOT / "app/payments/execution_orchestration.py").read_text(
+        encoding="utf-8"
+    )
+    for forbidden in ("payment_submission", "PaymentSubmissionService", "providers", "submit("):
+        assert forbidden not in source, forbidden
+
+    from app.bootstrap.container import AppContainer
+    from app.payments.execution_orchestration import PaymentExecutionOrchestrator
+
+    container = AppContainer.mock()
+    assert not any(
+        isinstance(value, PaymentExecutionOrchestrator) for value in vars(container).values()
+    )
+    for route in app.routes:
+        for call in _dependency_calls(getattr(route, "dependant", None)) | {
+            getattr(route, "endpoint", None)
+        }:
+            assert getattr(call, "__module__", "") != "app.payments.execution_orchestration"
