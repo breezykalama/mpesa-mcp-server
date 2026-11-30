@@ -24,6 +24,7 @@ from uuid import uuid4
 import pytest
 from app.approvals.durable_decisions import DurableApprovalDecisionService
 from app.approvals.durable_store import DurableApprovalStore
+from app.approvals.integrity import NonCanonicalPayloadError, canonical_payload_hash
 from app.approvals.postgres_repository import PostgresApprovalRepository
 from app.approvals.reviewer import ReviewerNotEligibleError
 from app.auth.oidc import OperatorIdentity
@@ -32,7 +33,10 @@ from app.config import Settings
 from app.config_validation import APPROVAL_PERSISTENCE_ISSUE, collect_config_issues
 from app.daraja.client import MockDarajaClient, RealDarajaClient
 from app.payments import payment_admission
-from app.payments.execution_preparation import PaymentExecutionPreparationService
+from app.payments.execution_preparation import (
+    PaymentExecutionPreparationService,
+    PaymentIntent,
+)
 from app.payments.payment_admission import (
     MCP_AGENT,
     AdmissionResult,
@@ -360,6 +364,111 @@ def test_same_intent_key_with_a_different_payload_fails_closed(
     approvals = _approvals_for(engine, first.intent_key)
     assert [row["approval_id"] for row in approvals] == [first.approval_id]
     assert approvals[0]["payload_hash"] == first.payload_hash  # never substituted
+
+
+NUL = "\x00"
+
+
+def _row_counts(engine: Engine) -> dict[str, int]:
+    tables = ("approval_requests", "approval_decisions", "payment_intent_admissions")
+    with engine.connect() as connection:
+        return {
+            table: connection.execute(
+                text(f"SELECT count(*) FROM {table}")  # noqa: S608 - fixed table names
+            ).scalar_one()
+            for table in (*tables, *EXECUTION_TABLES)
+        }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"phone_number": f"2547{NUL}00000033"},
+        {"account_reference": f"INV{NUL}E33"},
+        {"description": f"Supplier{NUL}settlement"},
+        {"idempotency_key": f"idem-e33{NUL}-nul"},
+        {"description": NUL},
+        {"account_reference": f"{NUL}"},
+    ],
+    ids=["recipient", "account-reference", "description", "intent-key", "only-nul", "nul-ref"],
+)
+def test_noncanonical_text_is_an_invalid_request_and_creates_nothing(
+    service: PaymentAdmissionService, engine: Engine, overrides: dict[str, Any]
+) -> None:
+    request = _request(**overrides)
+    before = _row_counts(engine)
+
+    result = service.admit(request, requester=MCP_AGENT)  # must not raise
+
+    _refused(result, "invalid_request")
+    assert result.intent_key == ""
+    assert NUL not in repr(result) and "NonCanonical" not in repr(result)
+    # No approval, decision, admission, claim, attempt, preparation or dispatch row.
+    assert _row_counts(engine) == before
+
+
+@pytest.mark.parametrize(
+    "field", ["phone_number", "account_reference", "description", "intent_key"]
+)
+def test_payment_intent_rejects_text_the_canonical_encoding_cannot_store(field: str) -> None:
+    values: dict[str, Any] = {
+        "intent_key": "idem-e33-direct",
+        "phone_number": "254700000033",
+        "amount": 100,
+        "account_reference": "INV",
+        "description": "desc",
+    }
+    values[field] = f"a{NUL}b"
+    with pytest.raises(ValueError, match="canonical"):
+        PaymentIntent(**values)
+    with pytest.raises(NonCanonicalPayloadError):
+        canonical_payload_hash({**values, field: f"a{NUL}b"})
+
+
+def test_canonicalization_failure_inside_the_transaction_is_invalid_request(
+    service: PaymentAdmissionService, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _request()
+
+    def noncanonical(*_args: object, **_kwargs: object) -> Any:
+        raise NonCanonicalPayloadError("Payment payload is not JSON-serializable.")
+
+    monkeypatch.setattr(DurableApprovalStore, "create_approval_request_within", noncanonical)
+    result = service.admit(request, requester=MCP_AGENT)
+
+    _refused(result, "invalid_request")
+    assert result.intent_key == ""
+    assert _approvals_for(engine, request.idempotency_key or "") == []
+    assert _admission_row(engine, request.idempotency_key or "") is None
+
+
+def test_storage_failure_is_never_reported_as_invalid_request(
+    service: PaymentAdmissionService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing(*_args: object, **_kwargs: object) -> Any:
+        raise OperationalError("INSERT", {}, Exception("connection lost"))
+
+    monkeypatch.setattr(DurableApprovalStore, "create_approval_request_within", failing)
+    _refused(service.admit(_request(), requester=MCP_AGENT), "storage_unavailable")
+
+
+def test_valid_unicode_text_is_admitted_unchanged(
+    service: PaymentAdmissionService, engine: Engine
+) -> None:
+    description = "Malipo ya ankara \u2014 caf\u00e9 \u2615"
+    reference = "INV-\u00c5RHUS-\u65e5\u672c"
+    request = _request(description=description, account_reference=reference)
+
+    first = service.admit(request, requester=MCP_AGENT)
+    again = service.admit(request, requester=MCP_AGENT)
+
+    assert (first.status, again.status) == ("approval_required", "existing_approval")
+    assert again.approval_id == first.approval_id
+    payload = _approvals_for(engine, first.intent_key)[0]["payment_payload"]
+    assert (payload["description"], payload["account_reference"]) == (description, reference)
+    intent = service.intent_for(first.intent_key)
+    assert intent is not None and intent.payload_hash() == first.payload_hash
+    assert canonical_payload_hash(payload) == first.payload_hash
 
 
 def test_derived_intent_key_matches_the_legacy_derivation(

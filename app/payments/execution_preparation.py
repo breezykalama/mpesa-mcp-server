@@ -45,7 +45,11 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.approvals.integrity import canonical_payload_hash
+from app.approvals.integrity import (
+    NonCanonicalPayloadError,
+    canonical_payload_hash,
+    canonical_payload_json,
+)
 from app.approvals.postgres_repository import (
     STORAGE_UNAVAILABLE_MESSAGE,
     UNIQUE_VIOLATION_SQLSTATE,
@@ -162,6 +166,13 @@ class PaymentIntent:
                 raise ValueError(f"{name} must be a string")
         if self.currency != SUPPORTED_CURRENCY:
             raise ValueError(f"currency must be {SUPPORTED_CURRENCY}")
+        # The intent must be storable and hashable exactly as given (for example, no NUL
+        # characters): it is never normalized into a different intent. The offending
+        # value is deliberately not included in the message.
+        try:
+            canonical_payload_json(self.canonical_payload())
+        except NonCanonicalPayloadError:
+            raise ValueError("payment intent text cannot be canonically encoded") from None
 
     def canonical_payload(self) -> dict[str, Any]:
         """Return the approval payload ``PaymentService`` records for this intent."""

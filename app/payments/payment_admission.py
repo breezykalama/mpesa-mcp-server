@@ -44,6 +44,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.approvals.durable_store import DurableApprovalStore
+from app.approvals.integrity import NonCanonicalPayloadError
 from app.approvals.postgres_repository import (
     STORAGE_UNAVAILABLE_MESSAGE,
     ApprovalIntegrityError,
@@ -214,6 +215,11 @@ class PaymentAdmissionService:
                 )
         except _Conflict:
             return _refusal("intent_conflict", intent.intent_key, decision.status)
+        except NonCanonicalPayloadError:
+            # Defensive: the intent is canonical-checked before this transaction. Only
+            # this specific validation error maps to invalid_request; storage errors
+            # still report storage_unavailable. The rejected key is not echoed.
+            return _refusal("invalid_request", policy_status=decision.status)
         except IntegrityError:
             # A concurrent admission of the same intent committed first; resolve to it.
             return self._resolve_after_race(intent, decision.status)
@@ -319,6 +325,8 @@ class PaymentAdmissionService:
                 return _existing(session, existing, intent, policy_status)
         except _Conflict:
             return _refusal("intent_conflict", intent.intent_key, policy_status)
+        except NonCanonicalPayloadError:
+            return _refusal("invalid_request", policy_status=policy_status)
         except (SQLAlchemyError, ApprovalIntegrityError):
             return _refusal("storage_unavailable", intent.intent_key, policy_status)
 
