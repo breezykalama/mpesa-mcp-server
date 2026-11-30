@@ -1006,6 +1006,69 @@ def test_uncertain_and_acknowledged_dispatches_feed_existing_recovery(
     assert len(daraja.calls) == 2
 
 
+# --- External-call boundary -------------------------------------------------------------
+
+
+def test_no_transaction_or_lock_is_held_during_the_provider_call(
+    make_service: Callable[..., PaymentSubmissionService],
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+) -> None:
+    prep = prepared()
+    observed: dict[str, Any] = {}
+    competing: list[SubmissionResult] = []
+    probing = FakeDaraja()
+    service = make_service(daraja=probing)
+    competitor = make_service(daraja=probing)
+
+    def observe_while_in_flight() -> StkPushResponse:
+        # Runs inside the single provider call, from connections the service does not use.
+        for table, column, value in (
+            ("approval_requests", "approval_id", prep.approval_id),
+            ("payment_execution_claims", "claim_id", prep.claim_id),
+            ("payment_execution_attempts", "attempt_id", prep.attempt_id),
+            ("payment_dispatch_operations", "preparation_id", prep.preparation_id),
+        ):
+            with engine.begin() as connection:
+                # NOWAIT fails immediately if the service still holds this row lock.
+                connection.execute(
+                    text(f"SELECT 1 FROM {table} WHERE {column} = :v FOR UPDATE NOWAIT"),  # noqa: S608
+                    {"v": value},
+                )
+        with engine.connect() as connection:
+            observed["operations"] = [
+                row["status"] for row in _operations(engine, prep.preparation_id)
+            ]
+            observed["evidence"] = [
+                row["evidence_type"] for row in _evidence(engine, prep.attempt_id)
+            ]
+            observed["open_transactions"] = connection.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND pid <> pg_backend_pid()"
+                    " AND state LIKE 'idle in transaction%'"
+                )
+            ).scalar_one()
+        # Competing workers, from another engine, can proceed without waiting but can
+        # never dispatch while the first call is in flight.
+        competing.append(_submit(competitor, prep, key="submit-in-flight"))
+        competing.append(_submit(competitor, prep, key="submit-competing-key"))
+        return _accepted()
+
+    probing.behavior = observe_while_in_flight
+    result = _submit(service, prep, key="submit-in-flight")
+
+    assert (result.status, result.dispatched) == ("acknowledged", True)
+    assert observed["operations"] == ["dispatch_started"]
+    assert observed["evidence"] == ["submission_started"]
+    assert observed["open_transactions"] == 0
+    assert [(r.status, r.dispatched, r.provider_call_may_have_occurred) for r in competing] == [
+        ("dispatch_in_doubt", False, True),
+        ("dispatch_exists", False, True),
+    ]
+    assert len(probing.calls) == 1
+
+
 # --- Database guards --------------------------------------------------------------------
 
 
