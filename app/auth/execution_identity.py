@@ -10,8 +10,10 @@ the execution service) are separate steps. ``ExecutionAuthenticator.authenticate
 returns a ``VerifiedExecutionIdentity`` only when all of these hold:
 
 * **Authentication.** The token's signature verifies against the issuer's JWKS, its
-  issuer is ``OIDC_ISSUER``, its audience is ``EXECUTION_OIDC_AUDIENCE`` (which must
-  differ from the operator API's ``OIDC_AUDIENCE``), and it is within its lifetime.
+  issuer is ``OIDC_ISSUER``, its audience is exactly ``EXECUTION_OIDC_AUDIENCE`` and
+  nothing else (which must differ from the operator API's ``OIDC_AUDIENCE``), and it is
+  within its lifetime. The operator API, in turn, refuses any token that names the
+  execution audience, so one token can never serve both.
 * **Authorization.** The token is app-only (``idtyp=app``, no delegated ``scp``), its
   roles claim (``OIDC_ROLES_CLAIM``) contains ``EXECUTION_REQUIRED_APP_ROLE``, and its
   subject is well formed and listed in ``EXECUTION_ALLOWED_SUBJECTS``.
@@ -212,6 +214,11 @@ class ExecutionAuthenticator:
         claims = self._jwks.verify_claims(credential, audience=self._audience)
         if claims is None:
             return ExecutionAuthentication("authentication_failed")
+        # Verification above checked audience *membership* only. An execution token
+        # must be addressed to the execution audience alone, so it can never double as
+        # a token for the operator API or any other service.
+        if not _is_exclusive_audience(claims.get("aud"), self._audience):
+            return ExecutionAuthentication("authentication_failed")
         issuer = claims.get("iss")
         subject = claims.get("sub")
         expires_at = claims.get("exp")
@@ -284,6 +291,23 @@ class ExecutionAuthenticator:
             separators=(",", ":"),
         )
         return hmac.new(self._secret, material.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def _is_exclusive_audience(audience: object, expected: str) -> bool:
+    """Whether a verified ``aud`` claim names exactly ``expected`` and nothing else.
+
+    Accepts the string ``expected`` or the one-element list ``[expected]``. Multiple
+    audiences (even duplicates of ``expected``), empty or malformed claims are refused.
+    """
+
+    if isinstance(audience, str):
+        return audience == expected
+    return (
+        isinstance(audience, list)
+        and len(audience) == 1
+        and isinstance(audience[0], str)
+        and audience[0] == expected
+    )
 
 
 def _valid_subject(subject: object) -> bool:

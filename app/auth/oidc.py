@@ -158,6 +158,10 @@ class JWKSOIDCIdentityProvider:
 
         try:
             claims = self._verify_token(credential)
+            if self._names_execution_audience(claims):
+                # A token addressed to the execution service is never an operator token,
+                # even when it also names OIDC_AUDIENCE (E3.3c audience isolation).
+                raise ValueError("OIDC token is addressed to the execution audience.")
             groups = self._extract_groups(claims)
             from app.auth.role_mapping import OIDCRoleMapper
 
@@ -196,6 +200,18 @@ class JWKSOIDCIdentityProvider:
                 exc_info=True,
             )
             return None
+
+    def _names_execution_audience(self, claims: dict[str, object]) -> bool:
+        """Whether verified claims name the configured execution audience."""
+
+        execution_audience = (self._settings.execution_oidc_audience or "").strip()
+        if not execution_audience:
+            return False
+        audience = claims.get("aud")
+        if isinstance(audience, str):
+            return audience == execution_audience
+        # jwt.decode accepts only a string or a list of strings; refuse anything else.
+        return not isinstance(audience, list) or execution_audience in audience
 
     def verify_claims(self, credential: str | None, *, audience: str) -> dict[str, object] | None:
         """Verify a bearer JWT for ``audience`` and return its claims, or ``None``.

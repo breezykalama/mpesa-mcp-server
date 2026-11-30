@@ -640,3 +640,47 @@ def test_multi_reviewer_approvals_in_development_never_execute() -> None:
         response = post(container, f"/approvals/{approval_id}/approve", token=bearer)
         assert_approve_retired(container, approval_id, response)
     assert approval_status(container, approval_id) == "pending"
+
+
+# --- Audience isolation (E3.3c, PR #22 review) ---------------------------------------------
+
+EXECUTION_AUDIENCE = "mpesa-payment-execution"
+
+
+def _get(container: AppContainer, path: str, token: str) -> httpx.Response:
+    app.dependency_overrides[get_app_container] = lambda: container
+    return TestClient(app).get(path, headers={"Authorization": f"Bearer {token}"})
+
+
+@pytest.mark.parametrize(
+    "audience",
+    [[AUDIENCE, EXECUTION_AUDIENCE], [EXECUTION_AUDIENCE, AUDIENCE], EXECUTION_AUDIENCE],
+    ids=["operator-plus-execution", "execution-plus-operator", "execution-only"],
+)
+@pytest.mark.parametrize("principal", ["human", "application"])
+def test_tokens_naming_the_execution_audience_get_no_operator_access(
+    audience: object, principal: str
+) -> None:
+    container = build_container(
+        execution_oidc_audience=EXECUTION_AUDIENCE, oidc_admin_groups="finance_admins"
+    )
+    claims: dict[str, object] = {"aud": audience}
+    claims.update(DELEGATED if principal == "human" else {"idtyp": "app"})
+    token = token_for("dual-audience", groups=["finance_admins"], extra_claims=claims)
+
+    assert _get(container, "/operator/transactions", token).status_code == 401
+    approval_id = create_agent_request(container)
+    assert post(container, f"/approvals/{approval_id}/reject", token=token).status_code == 401
+    assert approval_status(container, approval_id) == "pending"
+
+
+def test_operator_only_audience_keeps_operator_access() -> None:
+    container = build_container(
+        execution_oidc_audience=EXECUTION_AUDIENCE, oidc_admin_groups="finance_admins"
+    )
+    token = token_for("alice-admin", groups=["finance_admins"])
+
+    assert _get(container, "/operator/transactions", token).status_code == 200
+    approval_id = create_agent_request(container)
+    rejected = post(container, f"/approvals/{approval_id}/reject", token=token)
+    assert rejected.status_code == 200 and rejected.json()["status"] == "rejected"

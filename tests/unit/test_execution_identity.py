@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import jwt
 import pytest
 from app.approvals.reviewer import ReviewerNotEligibleError, VerifiedReviewer
 from app.auth.execution_identity import (
@@ -420,3 +421,225 @@ def test_human_approver_token_never_gains_execution_authority() -> None:
     result = make_execution_authenticator().authenticate(approver_token)
 
     assert result.authenticated is False and result.identity is None
+
+
+# --- Audience isolation (PR #22 review) ---------------------------------------------------
+# PyJWT checks audience *membership*. A token addressed to both the execution audience
+# and the operator audience used to pass both boundaries. Execution tokens must name
+# exactly the execution audience, and the operator API refuses any token that names it.
+
+
+def _signed(claims: dict[str, object], *, key: dict[str, Any] = KEY) -> str:
+    """Sign an arbitrary claim set (lets tests omit or malform ``aud``)."""
+
+    now = datetime.now(UTC)
+    payload: dict[str, object] = {
+        "iss": ISSUER,
+        "sub": EXECUTOR,
+        "idtyp": "app",
+        "roles": [EXECUTION_ROLE],
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=5)).timestamp()),
+    }
+    payload.update(claims)
+    return jwt.encode(payload, key["private_key"], algorithm="RS256", headers={"kid": key["kid"]})
+
+
+def _without(claims: dict[str, object], name: str) -> dict[str, object]:
+    return {key: value for key, value in claims.items() if key != name}
+
+
+def _operator_provider(**overrides: Any) -> JWKSOIDCIdentityProvider:
+    settings = _settings(oidc_admin_groups="finance_admins", **overrides)
+    return JWKSOIDCIdentityProvider(settings, http_client=JwksEndpoint().client())
+
+
+@pytest.mark.parametrize(
+    "audience",
+    [EXECUTION_AUDIENCE, [EXECUTION_AUDIENCE]],
+    ids=["string", "one-element-list"],
+)
+def test_exact_execution_audience_is_accepted(audience: object) -> None:
+    result = make_execution_authenticator().authenticate(_signed({"aud": audience}))
+
+    assert result.status == "authenticated"
+
+
+@pytest.mark.parametrize(
+    "audience",
+    [
+        [EXECUTION_AUDIENCE, AUDIENCE],
+        [AUDIENCE, EXECUTION_AUDIENCE],
+        [EXECUTION_AUDIENCE, "https://third-party.example.test"],
+        [EXECUTION_AUDIENCE, EXECUTION_AUDIENCE],
+        [],
+        "",
+        AUDIENCE,
+        "some-other-api",
+        [AUDIENCE],
+        7,
+        {"aud": EXECUTION_AUDIENCE},
+        [EXECUTION_AUDIENCE, 7],
+        [[EXECUTION_AUDIENCE]],
+    ],
+    ids=[
+        "execution-plus-operator",
+        "operator-plus-execution",
+        "execution-plus-third-party",
+        "duplicate-execution",
+        "empty-list",
+        "empty-string",
+        "operator-only",
+        "wrong",
+        "operator-only-list",
+        "integer",
+        "object",
+        "list-with-integer",
+        "nested-list",
+    ],
+)
+def test_non_exclusive_or_malformed_execution_audience_fails(audience: object) -> None:
+    result = make_execution_authenticator().authenticate(_signed({"aud": audience}))
+
+    _assert_denied(result, "authentication_failed")
+
+
+def test_missing_audience_fails_execution_authentication() -> None:
+    token = _signed(_without({"aud": EXECUTION_AUDIENCE}, "aud"))
+
+    _assert_denied(make_execution_authenticator().authenticate(token), "authentication_failed")
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"aud": [EXECUTION_AUDIENCE], "exp": int(datetime.now(UTC).timestamp()) - 600},
+        {"aud": [EXECUTION_AUDIENCE], "iss": "https://attacker.example.test"},
+    ],
+    ids=["expired", "wrong-issuer"],
+)
+def test_exclusive_audience_never_relaxes_other_checks(claims: dict[str, object]) -> None:
+    _assert_denied(
+        make_execution_authenticator().authenticate(_signed(claims)), "authentication_failed"
+    )
+
+
+def test_exclusive_audience_with_invalid_signature_fails() -> None:
+    token = _signed({"aud": EXECUTION_AUDIENCE}, key=create_key_pair(kid="execution-key"))
+
+    _assert_denied(make_execution_authenticator().authenticate(token), "authentication_failed")
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"idtyp": None, "scp": "operator.access"},
+        {"scp": "operator.access"},
+    ],
+    ids=["delegated-human", "app-with-delegated-scope"],
+)
+def test_exclusive_audience_never_admits_delegated_tokens(claims: dict[str, object]) -> None:
+    token = _signed({"aud": EXECUTION_AUDIENCE, **claims})
+
+    _assert_denied(make_execution_authenticator().authenticate(token), "execution_not_authorized")
+
+
+# Operator API boundary
+
+
+def test_operator_only_audience_still_authenticates_operators() -> None:
+    provider = _operator_provider()
+    human = create_token(
+        key_pair=KEY,
+        groups=["finance_admins"],
+        extra_claims={"sub": "alice", "scp": "operator.access"},
+    )
+
+    identity = provider.authenticate(human)
+
+    assert identity is not None
+    assert (identity.principal_type, identity.roles) == ("human", ["viewer", "approver", "admin"])
+
+
+@pytest.mark.parametrize(
+    "audience",
+    [
+        [AUDIENCE, EXECUTION_AUDIENCE],
+        [EXECUTION_AUDIENCE, AUDIENCE],
+        EXECUTION_AUDIENCE,
+        [EXECUTION_AUDIENCE],
+        7,
+        [AUDIENCE, 7],
+    ],
+    ids=[
+        "operator-plus-execution",
+        "execution-plus-operator",
+        "execution-only",
+        "execution-only-list",
+        "integer",
+        "list-with-integer",
+    ],
+)
+@pytest.mark.parametrize("principal", ["human", "application"])
+def test_operator_api_refuses_tokens_naming_the_execution_audience(
+    audience: object, principal: str
+) -> None:
+    kind: dict[str, object] = (
+        {"scp": "operator.access", "idtyp": None} if principal == "human" else {"idtyp": "app"}
+    )
+    token = _signed({"aud": audience, "groups": ["finance_admins"], **kind})
+
+    assert _operator_provider().authenticate(token) is None
+
+
+def test_operator_multi_audience_without_execution_audience_is_unchanged() -> None:
+    # Compatibility: only the execution audience is excluded; other multi-audience
+    # operator tokens behave exactly as before.
+    token = _signed(
+        {
+            "aud": [AUDIENCE, "https://graph.example.test"],
+            "groups": ["finance_admins"],
+            "scp": "operator.access",
+            "idtyp": None,
+        }
+    )
+
+    assert _operator_provider().authenticate(token) is not None
+
+
+def test_operator_api_ignores_execution_audience_when_it_is_not_configured() -> None:
+    token = _signed(
+        {
+            "aud": [AUDIENCE, EXECUTION_AUDIENCE],
+            "groups": ["finance_admins"],
+            "scp": "operator.access",
+            "idtyp": None,
+        }
+    )
+
+    assert _operator_provider(execution_oidc_audience=None).authenticate(token) is not None
+
+
+def test_dual_audience_token_authenticates_at_neither_boundary() -> None:
+    """The exploit from the review: one app-only token for both audiences."""
+
+    token = create_token(
+        key_pair=KEY,
+        audience=[EXECUTION_AUDIENCE, AUDIENCE],  # type: ignore[arg-type]
+        groups=["finance_admins"],
+        extra_claims={"sub": EXECUTOR, "idtyp": "app", "roles": [EXECUTION_ROLE]},
+    )
+
+    assert make_execution_authenticator().authenticate(token).authenticated is False
+    assert _operator_provider().authenticate(token) is None
+
+
+def test_genuine_execution_identity_still_seals_and_expires() -> None:
+    now = [datetime.now(UTC).timestamp()]
+    authenticator = make_execution_authenticator(clock=lambda: now[0])
+    identity = authenticator.authenticate(_signed({"aud": [EXECUTION_AUDIENCE]})).identity
+    assert identity is not None and authenticator.verify(identity) is not None
+
+    now[0] = identity.expires_at
+
+    assert authenticator.verify(identity) is None
