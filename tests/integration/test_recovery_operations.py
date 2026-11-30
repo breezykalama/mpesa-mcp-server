@@ -44,8 +44,10 @@ from app.payments.recovery_cases import (
 )
 from app.payments.recovery_operations import (
     InvalidRecoveryOperationError,
+    InvestigationCooldownError,
     PostgresRecoveryOperationRepository,
     RecoveryInvestigationService,
+    RecoveryOperationNotFoundError,
 )
 from app.payments.stk_query_evidence import AttemptNotQueryableError, StkQueryEvidenceService
 from app.services.payment_service import PaymentService
@@ -68,6 +70,7 @@ CHECK_VIOLATION = "23514"
 UNIQUE_VIOLATION = "23505"
 RESTRICT_VIOLATION = "23001"
 OPERATOR = verified_human("investigator-1")
+OTHER_ISSUER = "https://other-organization.example.test/v2.0"
 PAYLOAD: dict[str, Any] = {
     "phone_number": "254700000000",
     "amount": 75_000,
@@ -127,12 +130,17 @@ def _reply(code: str) -> Callable[[str], StkPushQueryResult]:
     return respond
 
 
-def _build(sessions: sessionmaker[Session], client: Any) -> dict[str, Any]:
+def _build(sessions: sessionmaker[Session], client: Any, *, cooldown: float = 0) -> dict[str, Any]:
     evidence = PostgresExecutionEvidenceRepository(sessions)
     cases = PostgresRecoveryCaseRepository(sessions, trusted_operator_issuers=TRUSTED)
-    operations = PostgresRecoveryOperationRepository(sessions, trusted_operator_issuers=TRUSTED)
+    operations = PostgresRecoveryOperationRepository(
+        sessions, trusted_operator_issuers=TRUSTED, investigation_cooldown_seconds=cooldown
+    )
+    approvals = PostgresApprovalRepository(
+        sessions, trusted_reviewer_issuers=TRUSTED | {OTHER_ISSUER}
+    )
     return {
-        "approvals": PostgresApprovalRepository(sessions, trusted_reviewer_issuers=TRUSTED),
+        "approvals": approvals,
         "claims": PostgresExecutionClaimRepository(sessions, worker_id="worker-e23c2"),
         "evidence": evidence,
         "cases": cases,
@@ -178,7 +186,9 @@ def make_stores(
         database_engine.dispose()
 
 
-def _attempt(stores: dict[str, Any], *, initiation: bool = True) -> tuple[ClaimOutcome, str]:
+def _attempt(
+    stores: dict[str, Any], *, initiation: bool = True, approver_issuer: str | None = None
+) -> tuple[ClaimOutcome, str]:
     approvals, claims, evidence = stores["approvals"], stores["claims"], stores["evidence"]
     checkout = f"ws_CO_{uuid4().hex[:16]}"
     with approvals._session_factory() as session:  # noqa: SLF001 - database clock
@@ -195,7 +205,11 @@ def _attempt(stores: dict[str, Any], *, initiation: bool = True) -> tuple[ClaimO
     )
     approval_id = record.approval.approval_id
     approvals.record_decision(
-        approval_id, reviewer=verified_human(f"approver-{uuid4()}"), decision="approve"
+        approval_id,
+        reviewer=verified_human(
+            f"approver-{uuid4()}", issuer=approver_issuer or VERIFIED_TEST_ISSUER
+        ),
+        decision="approve",
     )
     claim = claims.claim_execution(approval_id)
     owner = claim.claim_token
@@ -215,8 +229,10 @@ def _attempt(stores: dict[str, Any], *, initiation: bool = True) -> tuple[ClaimO
     return claim, checkout
 
 
-def _open_case(stores: dict[str, Any], *, initiation: bool = True) -> tuple[ClaimOutcome, str, str]:
-    claim, checkout = _attempt(stores, initiation=initiation)
+def _open_case(
+    stores: dict[str, Any], *, initiation: bool = True, approver_issuer: str | None = None
+) -> tuple[ClaimOutcome, str, str]:
+    claim, checkout = _attempt(stores, initiation=initiation, approver_issuer=approver_issuer)
     result = stores["opener"].evaluate_and_open(claim.claim.claim_id)
     assert result.case is not None
     return claim, checkout, result.case.case_id
@@ -616,6 +632,166 @@ def test_investigation_never_changes_financial_state(
     assert no_payment_initiation == []
 
 
+# --- Organizational scope (E2.3c.3) ---------------------------------------------------------
+
+
+def test_case_approved_by_another_issuer_is_out_of_scope(
+    stores: dict[str, Any], engine: Engine
+) -> None:
+    _, _, foreign_id = _open_case(stores, approver_issuer=OTHER_ISSUER)
+    _, _, own_id = _open_case(stores)
+    service = stores["service"]
+    own_operation = service.request_status_investigation(
+        own_id, operator=OPERATOR, operation_key="own"
+    ).operation
+
+    for call in (
+        lambda: service.inspect_case(foreign_id, operator=OPERATOR),
+        lambda: service.request_status_investigation(
+            foreign_id, operator=OPERATOR, operation_key="k"
+        ),
+        lambda: service.get_investigation(
+            foreign_id, own_operation.operation_id, operator=OPERATOR
+        ),
+    ):
+        with pytest.raises(RecoveryCaseNotFoundError) as refused:
+            call()
+        assert str(refused.value) == "Recovery case not found."  # same as unknown
+    assert _operation_count(engine, foreign_id) == 0
+    assert stores["client"].calls != [] and len(stores["client"].calls) == 1
+
+
+def test_get_investigation_is_scoped_to_its_case(stores: dict[str, Any]) -> None:
+    _, _, case_a = _open_case(stores)
+    _, _, case_b = _open_case(stores)
+    service = stores["service"]
+    operation = service.request_status_investigation(
+        case_a, operator=OPERATOR, operation_key="k"
+    ).operation
+
+    assert service.get_investigation(case_a, operation.operation_id, operator=OPERATOR) == (
+        stores["operations"].get_operation(operation.operation_id)
+    )
+    for case_id, operation_id in ((case_b, operation.operation_id), (case_a, str(uuid4()))):
+        with pytest.raises(RecoveryOperationNotFoundError):
+            service.get_investigation(case_id, operation_id, operator=OPERATOR)
+
+
+# --- Cooldown (E2.3c.3) -----------------------------------------------------------------------
+
+
+def test_cooldown_refuses_new_keys_but_replays_existing(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    stores = _build(session_factory, CountingClient(_reply("0")), cooldown=300)
+    _, _, case_id = _open_case(stores)
+    service = stores["service"]
+
+    first = service.request_status_investigation(case_id, operator=OPERATOR, operation_key="a")
+    replay = service.request_status_investigation(case_id, operator=OPERATOR, operation_key="a")
+    with pytest.raises(InvestigationCooldownError) as cooling:
+        service.request_status_investigation(case_id, operator=OPERATOR, operation_key="b")
+    with pytest.raises(InvestigationCooldownError):
+        service.request_status_investigation(
+            case_id, operator=verified_human("investigator-2"), operation_key="c"
+        )
+
+    assert first.dispatched_now is True and replay.dispatched_now is False
+    assert replay.operation == first.operation
+    assert 1 <= cooling.value.retry_after_seconds <= 300
+    assert len(stores["client"].calls) == 1
+    assert _operation_count(engine, case_id) == 1
+
+
+def _backdated_operation(engine: Engine, case_id: str, seconds_ago: int) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO payment_recovery_operations (operation_id, case_id, attempt_id,"
+                " claim_id, operation_key, operation_type, status, requested_by_issuer,"
+                " requested_by_subject, requested_by_authentication_method, requested_at)"
+                " SELECT :id, case_id, attempt_id, claim_id, :key, 'provider_status_query',"
+                " 'requested', 'iss', 'sub', 'oidc_jwks',"
+                " clock_timestamp() - make_interval(secs => :ago)"
+                " FROM payment_recovery_cases WHERE case_id = :case"
+            ),
+            {"id": str(uuid4()), "key": f"old-{seconds_ago}", "ago": seconds_ago, "case": case_id},
+        )
+
+
+def test_cooldown_expiry_uses_the_database_clock(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    stores = _build(session_factory, CountingClient(_reply("0")), cooldown=300)
+    _, _, recent_case = _open_case(stores)
+    _, _, expired_case = _open_case(stores)
+    _backdated_operation(engine, recent_case, 10)
+    _backdated_operation(engine, expired_case, 301)
+    service = stores["service"]
+
+    with pytest.raises(InvestigationCooldownError) as cooling:
+        service.request_status_investigation(recent_case, operator=OPERATOR, operation_key="new")
+    allowed = service.request_status_investigation(
+        expired_case, operator=OPERATOR, operation_key="new"
+    )
+
+    assert 285 <= cooling.value.retry_after_seconds <= 290
+    assert allowed.dispatched_now is True
+    assert len(stores["client"].calls) == 1
+
+
+def test_cooldown_holds_across_concurrent_workers_with_different_keys(
+    stores: dict[str, Any],
+    postgres_url: str,
+    engine: Engine,
+) -> None:
+    _, _, case_id = _open_case(stores)
+    shared = CountingClient(_reply("0"))
+    engines = [create_engine(postgres_url, pool_size=2) for _ in range(6)]
+    workers = [
+        _build(sessionmaker(bind=e, autoflush=False, expire_on_commit=False), shared, cooldown=300)[
+            "service"
+        ]
+        for e in engines
+    ]
+    results: list[Any] = [None] * len(workers)
+    barrier = threading.Barrier(len(workers))
+
+    def run(index: int) -> None:
+        barrier.wait()
+        try:
+            results[index] = workers[index].request_status_investigation(
+                case_id, operator=OPERATOR, operation_key=f"key-{index}"
+            )
+        except BaseException as exc:  # noqa: BLE001 - collected for assertions
+            results[index] = exc
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(workers))]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+    finally:
+        for e in engines:
+            e.dispose()
+
+    dispatched = [r for r in results if not isinstance(r, BaseException)]
+    assert len(dispatched) == 1, results
+    assert all(isinstance(r, InvestigationCooldownError) for r in results if r not in dispatched)
+    assert len(shared.calls) == 1
+    assert _operation_count(engine, case_id) == 1
+
+
+def test_negative_cooldown_is_rejected(session_factory: sessionmaker[Session]) -> None:
+    for bad in (-1, True):
+        with pytest.raises(ValueError, match="cooldown"):
+            PostgresRecoveryOperationRepository(
+                session_factory,
+                investigation_cooldown_seconds=bad,
+            )
+
+
 # --- Database guards and migration ------------------------------------------------------------
 
 
@@ -735,7 +911,8 @@ def test_sqlite_migration_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 def test_recovery_operations_are_not_wired_anywhere() -> None:
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
-        if path.name == "recovery_operations.py":
+        # E2.3c.3: the authenticated recovery API (container wiring and its routes).
+        if path.name in {"recovery_operations.py", "container.py", "recovery_routes.py"}:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

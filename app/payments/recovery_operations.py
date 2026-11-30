@@ -32,6 +32,7 @@ closes a case or establishes completion or settlement.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -39,7 +40,7 @@ from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select, update
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -65,6 +66,7 @@ from app.payments.recovery_cases import (
     RecoveryCaseNotFoundError,
     RecoveryCaseRecord,
     RecoveryCaseTransitionError,
+    _to_case,
     assessment_snapshot,
 )
 from app.payments.stk_query_evidence import (
@@ -73,7 +75,11 @@ from app.payments.stk_query_evidence import (
     queryable_checkout_request_id,
 )
 from app.storage.database import SessionFactory
-from app.storage.models import PaymentRecoveryCaseModel, PaymentRecoveryOperationModel
+from app.storage.models import (
+    ApprovalDecisionModel,
+    PaymentRecoveryCaseModel,
+    PaymentRecoveryOperationModel,
+)
 
 OperationStatus = Literal["requested", "recorded", "failed", "uncertain"]
 FinishedStatus = Literal["recorded", "failed", "uncertain"]
@@ -88,6 +94,22 @@ class RecoveryOperationError(ValueError):
 
 class InvalidRecoveryOperationError(RecoveryOperationError):
     """Raised for a missing or malformed operation key or finish request."""
+
+
+class InvestigationCooldownError(RecoveryOperationError):
+    """Raised when the case had an investigation within the configured cooldown.
+
+    Enforced under the case row lock at reservation time, so it holds across
+    application workers and cannot be bypassed with a different operation key.
+    """
+
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("A recent investigation of this case is still cooling down.")
+        self.retry_after_seconds = retry_after_seconds
+
+
+class RecoveryOperationNotFoundError(LookupError):
+    """Raised when the operation does not exist for the requested case."""
 
 
 class RecoveryOperationFinishedError(RecoveryOperationError):
@@ -138,11 +160,19 @@ class PostgresRecoveryOperationRepository:
         session_factory: SessionFactory,
         *,
         trusted_operator_issuers: frozenset[str] | set[str] | None = None,
+        investigation_cooldown_seconds: float = 0,
     ) -> None:
-        """``trusted_operator_issuers`` defaults to empty: every reservation is refused."""
+        """``trusted_operator_issuers`` defaults to empty: every reservation is refused.
 
+        ``investigation_cooldown_seconds`` is the minimum database-clock time between
+        reservations for the same case (any operator, any key); ``0`` disables it.
+        """
+
+        if isinstance(investigation_cooldown_seconds, bool) or investigation_cooldown_seconds < 0:
+            raise ValueError("investigation_cooldown_seconds must be zero or positive")
         self._session_factory = session_factory
         self._trusted_issuers = normalize_trusted_issuers(trusted_operator_issuers)
+        self._cooldown_seconds = float(investigation_cooldown_seconds)
 
     def reserve(
         self,
@@ -175,6 +205,21 @@ class PostgresRecoveryOperationRepository:
                 return ReservationOutcome(_to_operation(existing), created=False)
             if case.status not in ACTIVE_STATUSES:
                 raise RecoveryCaseTransitionError("Recovery case is closed.")
+            if self._cooldown_seconds > 0:
+                # Under the case row lock, so concurrent reservations for this case
+                # serialize here; the database clock decides, not a worker's clock.
+                elapsed = session.execute(
+                    select(
+                        func.extract(
+                            "epoch",
+                            func.clock_timestamp()
+                            - func.max(PaymentRecoveryOperationModel.requested_at),
+                        )
+                    ).where(PaymentRecoveryOperationModel.case_id == case_id)
+                ).scalar_one()
+                if elapsed is not None and float(elapsed) < self._cooldown_seconds:
+                    remaining = self._cooldown_seconds - float(elapsed)
+                    raise InvestigationCooldownError(max(1, math.ceil(remaining)))
             operation_id = str(uuid4())
             session.add(
                 PaymentRecoveryOperationModel(
@@ -271,6 +316,36 @@ class PostgresRecoveryOperationRepository:
         except SQLAlchemyError as exc:
             raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
 
+    def get_case_in_scope(self, case_id: str, *, issuer: str) -> RecoveryCaseRecord | None:
+        """Return the case only if a verified-human approval from ``issuer`` authorized it.
+
+        Existence and scope are resolved together in one statement: the case row is
+        returned only when its own approval (bound by ``approval_id`` and
+        ``payload_hash``) has an ``approve`` decision from a human authenticated via
+        ``oidc_jwks`` whose issuer is ``issuer``. Unknown and out-of-scope cases both
+        yield ``None`` through the same query, with no extra lookup for either. This
+        equalizes the database work; it does not make SQL execution constant-time.
+        """
+
+        authorized = exists().where(
+            ApprovalDecisionModel.approval_id == PaymentRecoveryCaseModel.approval_id,
+            ApprovalDecisionModel.payload_hash == PaymentRecoveryCaseModel.payload_hash,
+            ApprovalDecisionModel.decision == "approve",
+            ApprovalDecisionModel.principal_type == "human",
+            ApprovalDecisionModel.authentication_method == "oidc_jwks",
+            ApprovalDecisionModel.reviewer_issuer == issuer,
+        )
+        try:
+            with self._session_factory() as session:
+                model = session.scalars(
+                    select(PaymentRecoveryCaseModel).where(
+                        PaymentRecoveryCaseModel.case_id == case_id, authorized
+                    )
+                ).one_or_none()
+                return None if model is None else _to_case(model)
+        except SQLAlchemyError as exc:
+            raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
+
     def list_operations(self, case_id: str) -> tuple[RecoveryOperationRecord, ...]:
         try:
             with self._session_factory() as session:
@@ -347,8 +422,8 @@ class RecoveryInvestigationService:
     def inspect_case(self, case_id: str, *, operator: OperatorIdentity) -> RecoveryCaseInspection:
         """Read a case and reassess its attempt now; nothing is modified."""
 
-        self._verify(operator)
-        case, attempt = self._case_and_attempt(case_id)
+        actor = self._verify(operator)
+        case, attempt = self._case_and_attempt(case_id, actor)
         current = assess_financial_outcome(attempt, self._evidence.list_evidence(case.claim_id))
         snapshot = assessment_snapshot(current)
         return RecoveryCaseInspection(
@@ -370,8 +445,8 @@ class RecoveryInvestigationService:
     ) -> InvestigationResult:
         """Run (at most once per key) a read-only STK query for the case's attempt."""
 
-        self._verify(operator)
-        case, attempt = self._case_and_attempt(case_id)
+        actor = self._verify(operator)
+        case, attempt = self._case_and_attempt(case_id, actor)
         if case.status not in ACTIVE_STATUSES:
             raise RecoveryCaseTransitionError("Recovery case is closed.")
         records = self._evidence.list_evidence(case.claim_id)
@@ -446,11 +521,31 @@ class RecoveryInvestigationService:
         )
         return InvestigationResult(finished, True, recording.query, assessment)
 
+    def get_investigation(
+        self,
+        case_id: str,
+        operation_id: str,
+        *,
+        operator: OperatorIdentity,
+    ) -> RecoveryOperationRecord:
+        """Return one of the case's operations; out of scope reads as not found."""
+
+        actor = self._verify(operator)
+        self._case_and_attempt(case_id, actor)
+        operation = self._operations.get_operation(operation_id)
+        if operation is None or operation.case_id != case_id:
+            raise RecoveryOperationNotFoundError("Recovery operation not found.")
+        return operation
+
     def _verify(self, operator: OperatorIdentity) -> VerifiedReviewer:
         return VerifiedReviewer.from_identity(operator, trusted_issuers=self._trusted_issuers)
 
-    def _case_and_attempt(self, case_id: str) -> tuple[RecoveryCaseRecord, ExecutionAttemptRecord]:
-        case = self._cases.get_case(case_id)
+    def _case_and_attempt(
+        self, case_id: str, actor: VerifiedReviewer
+    ) -> tuple[RecoveryCaseRecord, ExecutionAttemptRecord]:
+        # Existence and organizational scope are resolved by one scoped query, so unknown
+        # and out-of-scope cases take the same path and get the same answer.
+        case = self._operations.get_case_in_scope(case_id, issuer=actor.issuer)
         if case is None:
             raise RecoveryCaseNotFoundError("Recovery case not found.")
         attempt = self._evidence.get_attempt(case.claim_id)

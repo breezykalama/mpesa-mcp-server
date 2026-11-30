@@ -858,7 +858,13 @@ def test_recovery_cases_are_not_wired_anywhere(no_payment_or_query: list[str]) -
     module = "app.payments.recovery_cases"
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
         # E2.3c.2: the internal, unwired investigation service reuses the repository.
-        if path.name in {"recovery_cases.py", "recovery_operations.py"}:
+        # E2.3c.3: the authenticated recovery API (container wiring and its routes).
+        if path.name in {
+            "recovery_cases.py",
+            "recovery_operations.py",
+            "container.py",
+            "recovery_routes.py",
+        }:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

@@ -103,6 +103,7 @@ class Settings(BaseSettings):
     oidc_approver_groups: str = ""
     oidc_admin_groups: str = ""
     approval_expiry_minutes: int = 30
+    recovery_investigation_cooldown_seconds: float = 300.0
     approval_required_reviewers: int = 1
     high_risk_approval_required_reviewers: int = 2
     high_risk_amount_threshold: int = 50_000
