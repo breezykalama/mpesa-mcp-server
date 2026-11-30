@@ -58,7 +58,12 @@ from app.approvals.postgres_repository import (
 )
 from app.approvals.reviewer import normalize_trusted_issuers
 from app.auth.oidc import OperatorIdentity
-from app.daraja.client import CircuitBreakerOpenError, DarajaProviderError
+from app.daraja.client import (
+    CircuitBreakerOpenError,
+    DarajaProviderError,
+    provider_identifier,
+    stk_push_response_code,
+)
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments.execution_claims import (
     EXECUTABLE_PAYMENT_ACTIONS,
@@ -88,6 +93,9 @@ EXECUTION_AUTHENTICATION_METHOD = "oidc_jwks"
 ACCEPTED_RESPONSE_CODE = "0"
 INITIATION_SOURCE: ProviderObservationSource = "provider_initiation_response"
 SUBMISSION_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
+RESPONSE_CODE_PATTERN = re.compile(r"^[0-9]{1,32}$")
+PROVIDER_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
+"""Shape of a Daraja CheckoutRequestID / MerchantRequestID (e.g. ``ws_CO_...``)."""
 SUBMISSION_KEY_CONSTRAINT = "uq_payment_dispatch_operations_submission_key"
 MAX_RESULT_CODE_LENGTH = 32
 MAX_IDENTIFIER_LENGTH = 128
@@ -678,21 +686,34 @@ def _has_evidence(session: Session, attempt_id: str) -> bool:
 
 
 def _classify_response(response: PaymentInitiationResponse) -> _ProviderOutcome:
-    """Classify an initiation response exactly as reported; nothing is inferred."""
+    """Classify an initiation response exactly as reported; nothing is inferred.
+
+    Defensive even against the adapter: the response code must be digits and each
+    correlation identifier must have the provider's identifier shape, otherwise the
+    outcome is ``malformed_provider_response``. When the adapter kept the provider's
+    raw response, its original values (with their JSON types) must agree with the
+    adapter's fields, otherwise the outcome is ``provider_response_inconsistent``; this
+    catches an adapter that turned JSON null into text such as ``"None"``. Either way
+    the outcome is uncertain, nothing from the response is stored as correlation, and it
+    is never a rejection. Descriptive text never affects the classification.
+    """
 
     code = _clean(response.response_code)
     checkout = _clean(response.checkout_request_id)
     merchant = _clean(response.merchant_request_id)
-    description = _clean(response.response_description)
-    if (
-        code is None
-        or len(code) > MAX_RESULT_CODE_LENGTH
-        or any(
-            value is not None and len(value) > MAX_IDENTIFIER_LENGTH
-            for value in (checkout, merchant)
-        )
+    if code is None or not RESPONSE_CODE_PATTERN.fullmatch(code):
+        return _uncertain("malformed_provider_response", "unexpected_error")
+    if any(
+        value is not None and not PROVIDER_IDENTIFIER_PATTERN.fullmatch(value)
+        for value in (checkout, merchant)
     ):
         return _uncertain("malformed_provider_response", "unexpected_error")
+    if response.raw_response is not None and not _agrees_with_raw(
+        response.raw_response, code=code, checkout=checkout, merchant=merchant
+    ):
+        return _uncertain("provider_response_inconsistent", "unexpected_error")
+
+    description = _clean(response.response_description)
     if description is not None and len(description) > MAX_DESCRIPTION_LENGTH:
         description = description[:MAX_DESCRIPTION_LENGTH]
     if code != ACCEPTED_RESPONSE_CODE:
@@ -717,6 +738,18 @@ def _classify_response(response: PaymentInitiationResponse) -> _ProviderOutcome:
         response_description=description,
         checkout_request_id=checkout,
         merchant_request_id=merchant,
+    )
+
+
+def _agrees_with_raw(
+    raw: dict[str, object], *, code: str, checkout: str | None, merchant: str | None
+) -> bool:
+    """Whether the provider's original JSON values match the adapter's fields."""
+
+    return (
+        stk_push_response_code(raw.get("ResponseCode")) == code
+        and (provider_identifier(raw.get("CheckoutRequestID")) or None) == checkout
+        and (provider_identifier(raw.get("MerchantRequestID")) or None) == merchant
     )
 
 

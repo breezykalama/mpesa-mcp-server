@@ -40,6 +40,36 @@ STK_PUSH_PATH = "/mpesa/stkpush/v1/processrequest"
 TRANSACTION_STATUS_PATH = "/mpesa/transactionstatus/v1/query"
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 """RFC 6750 ``b64token`` syntax for an OAuth access token used as a Bearer credential."""
+STK_PUSH_ACCEPTED_CODE = "0"
+_NUMERIC_RESPONSE_CODE = re.compile(r"[0-9]+")
+
+
+def stk_push_response_code(value: object) -> str:
+    """Return an STK Push ``ResponseCode`` as digits, or ``""`` when absent or malformed.
+
+    Daraja documents ``ResponseCode`` as a numeric string; a non-negative integer is
+    accepted as the same code. ``bool`` is never a code (``True`` is an ``int`` in
+    Python), and null, empty, padded, fractional or other values are not guessed at.
+    """
+
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value) if value >= 0 else ""
+    if isinstance(value, str) and _NUMERIC_RESPONSE_CODE.fullmatch(value):
+        return value
+    return ""
+
+
+def provider_identifier(value: object) -> str:
+    """Return a provider correlation identifier, or ``""`` unless it is a non-empty string.
+
+    Null, missing, blank and non-string values are absent; nothing is ever synthesized.
+    """
+
+    if isinstance(value, str) and value.strip():
+        return value
+    return ""
 
 
 class StkPushResponse(BaseModel):
@@ -312,24 +342,44 @@ class RealDarajaClient:
                 error_category="unknown_error",
             ) from exc
 
+        if not isinstance(payload, dict):
+            self._circuit_breaker.record_failure()
+            raise DarajaProviderError(
+                "Daraja STK push response was not a JSON object.",
+                error_category="unknown_error",
+            )
+
         self._circuit_breaker.record_success()
+        # Fields are never coerced with str(): JSON null, missing, empty or mistyped values
+        # become "" (absent) instead of text such as "None". Correlation identifiers are
+        # accepted only as provider-supplied non-empty strings.
+        response_code = stk_push_response_code(payload.get("ResponseCode"))
+        checkout_request_id = provider_identifier(payload.get("CheckoutRequestID"))
+        merchant_request_id = provider_identifier(payload.get("MerchantRequestID"))
+        response_description = payload.get("ResponseDescription")
         logger.info(
             "Daraja STK push request completed.",
-            extra={
-                "event_type": "daraja_request_completed",
-                "status": str(payload.get("ResponseCode", "")),
-            },
+            extra={"event_type": "daraja_request_completed", "status": response_code},
         )
 
+        status: str
+        if response_code == STK_PUSH_ACCEPTED_CODE and checkout_request_id:
+            status = "pending"  # accepted for processing; not proof of payment
+        elif response_code and response_code != STK_PUSH_ACCEPTED_CODE:
+            status = "failed"  # explicit provider rejection
+        else:
+            status = "unknown"  # missing or malformed code, or no usable identifier
         return StkPushResponse(
-            checkout_request_id=str(payload.get("CheckoutRequestID", "")),
-            merchant_request_id=str(payload.get("MerchantRequestID", "")),
-            provider_transaction_id=str(payload.get("CheckoutRequestID", "")),
-            provider_reference=str(payload.get("MerchantRequestID", "")),
-            response_code=str(payload.get("ResponseCode", "")),
-            response_description=str(payload.get("ResponseDescription", "")),
-            status="pending" if str(payload.get("ResponseCode", "")) == "0" else "failed",
-            error_category=None if str(payload.get("ResponseCode", "")) == "0" else "unknown_error",
+            checkout_request_id=checkout_request_id,
+            merchant_request_id=merchant_request_id,
+            provider_transaction_id=checkout_request_id,
+            provider_reference=merchant_request_id,
+            response_code=response_code,
+            response_description=(
+                response_description if isinstance(response_description, str) else ""
+            ),
+            status=status,
+            error_category=None if status == "pending" else "unknown_error",
             raw_response=self._safe_raw_response(payload),
         )
 

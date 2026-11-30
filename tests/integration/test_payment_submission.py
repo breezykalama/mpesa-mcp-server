@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 from app.approvals.postgres_repository import PostgresApprovalRepository
 from app.auth.oidc import OperatorIdentity
@@ -32,6 +33,7 @@ from app.config_validation import APPROVAL_PERSISTENCE_ISSUE, collect_config_iss
 from app.daraja.client import (
     CircuitBreakerOpenError,
     DarajaProviderError,
+    RealDarajaClient,
     StkPushResponse,
 )
 from app.payments import payment_submission
@@ -43,7 +45,7 @@ from app.payments.execution_preparation import (
 )
 from app.payments.payment_submission import PaymentSubmissionService, SubmissionResult
 from app.payments.provider_verification import AttemptCorrelationContext
-from app.payments.providers import DarajaPaymentProvider
+from app.payments.providers import DarajaPaymentProvider, PaymentInitiationResponse
 from app.payments.recovery_cases import PostgresRecoveryCaseRepository, RecoveryCaseService
 from app.payments.stk_query_evidence import (
     AttemptNotQueryableError,
@@ -101,7 +103,11 @@ def _accepted(checkout: str | None = CHECKOUT_ID) -> StkPushResponse:
         merchant_request_id=MERCHANT_ID,
         response_code="0",
         response_description="Success. Request accepted for processing",
-        raw_response={"CheckoutRequestID": checkout or "", "ResponseCode": "0"},
+        raw_response={
+            "CheckoutRequestID": checkout or "",
+            "MerchantRequestID": MERCHANT_ID,
+            "ResponseCode": "0",
+        },
     )
 
 
@@ -1006,6 +1012,276 @@ def test_uncertain_and_acknowledged_dispatches_feed_existing_recovery(
     assert len(daraja.calls) == 2
 
 
+# --- Provider response integrity (PR #19) ----------------------------------------------
+
+_ABSENT = object()
+UNCORRELATED = "acknowledgement_without_correlation"
+
+
+def _real_daraja_service(
+    session_factory: sessionmaker[Session], body: dict[str, object], calls: list[str]
+) -> PaymentSubmissionService:
+    """The real ``RealDarajaClient`` behind the real adapter, over a mocked transport."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth/v1/generate":
+            return httpx.Response(200, json={"access_token": "sandbox-token"})
+        if request.url.path == "/mpesa/stkpush/v1/processrequest":
+            calls.append("stk_push")
+            return httpx.Response(200, json=body)
+        return httpx.Response(404)
+
+    settings = Settings(
+        app_env="development",
+        daraja_mode="sandbox",
+        daraja_consumer_key="consumer-key",
+        daraja_consumer_secret="consumer-secret",
+        daraja_passkey="passkey",
+        daraja_shortcode="174379",
+        daraja_callback_url="https://example.test/callback",
+        daraja_retry_backoff_seconds=0,
+    )
+    client = RealDarajaClient(
+        settings=settings, http_client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    return PaymentSubmissionService(
+        session_factory,
+        worker_id=WORKER,
+        provider=DarajaPaymentProvider(client),
+        trusted_execution_issuers=TRUSTED,
+        allowed_execution_subjects=ALLOWED_EXECUTORS,
+    )
+
+
+def _body(**fields: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "MerchantRequestID": MERCHANT_ID,
+        "CheckoutRequestID": CHECKOUT_ID,
+        "ResponseCode": "0",
+        "ResponseDescription": "Success. Request accepted for processing",
+    }
+    for name, value in fields.items():
+        if value is _ABSENT:
+            body.pop(name)
+        else:
+            body[name] = value
+    return body
+
+
+def _no_fabricated_text(engine: Engine, result: SubmissionResult, attempt_id: str) -> None:
+    operation = result.operation
+    assert operation is not None
+    stored = [
+        operation.checkout_request_id,
+        operation.merchant_request_id,
+        operation.response_code,
+        *(
+            row[name]
+            for row in _evidence(engine, attempt_id)
+            for name in ("checkout_request_id", "merchant_request_id", "result_code")
+        ),
+    ]
+    assert not {"None", "null", "True", "False"} & {value for value in stored if value}
+
+
+@pytest.mark.parametrize(
+    ("fields", "status", "checkout", "code", "classification"),
+    [
+        ({}, "acknowledged", CHECKOUT_ID, "0", None),
+        ({"ResponseCode": 0}, "acknowledged", CHECKOUT_ID, "0", None),
+        ({"MerchantRequestID": None}, "acknowledged", CHECKOUT_ID, "0", None),
+        ({"CheckoutRequestID": None}, "uncertain", None, "0", UNCORRELATED),
+        ({"CheckoutRequestID": _ABSENT}, "uncertain", None, "0", UNCORRELATED),
+        ({"CheckoutRequestID": ""}, "uncertain", None, "0", UNCORRELATED),
+        ({"CheckoutRequestID": 12345}, "uncertain", None, "0", UNCORRELATED),
+        ({"ResponseCode": None}, "uncertain", None, None, "malformed_provider_response"),
+        ({"ResponseCode": _ABSENT}, "uncertain", None, None, "malformed_provider_response"),
+        ({"ResponseCode": "abc"}, "uncertain", None, None, "malformed_provider_response"),
+        ({"ResponseCode": True}, "uncertain", None, None, "malformed_provider_response"),
+        ({"ResponseCode": "1", "CheckoutRequestID": None}, "provider_rejected", None, "1", None),
+        ({"ResponseCode": 1}, "provider_rejected", CHECKOUT_ID, "1", None),
+    ],
+    ids=[
+        "acknowledged",
+        "integer-code",
+        "null-merchant",
+        "null-checkout",
+        "missing-checkout",
+        "empty-checkout",
+        "integer-checkout",
+        "null-code",
+        "missing-code",
+        "text-code",
+        "boolean-code",
+        "explicit-rejection",
+        "integer-rejection",
+    ],
+)
+def test_real_client_responses_are_classified_without_coercion(
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+    fields: dict[str, object],
+    status: str,
+    checkout: str | None,
+    code: str | None,
+    classification: str | None,
+) -> None:
+    prep = prepared()
+    calls: list[str] = []
+    service = _real_daraja_service(session_factory, _body(**fields), calls)
+
+    result = _submit(service, prep)
+
+    assert (result.status, result.dispatched) == (status, True), result
+    _never_complete(result)
+    operation = result.operation
+    assert operation is not None
+    assert (operation.checkout_request_id, operation.response_code) == (checkout, code)
+    assert operation.failure_classification == classification
+    if fields.get("MerchantRequestID", MERCHANT_ID) is None:
+        assert operation.merchant_request_id is None
+    _no_fabricated_text(engine, result, prep.attempt_id)
+    # Nothing is ever resent, whatever the classification.
+    assert _submit(service, prep).dispatched is False
+    assert calls == ["stk_push"]
+
+
+def _adapter_returning(response: PaymentInitiationResponse) -> Any:
+    class Adapter:
+        calls = 0
+
+        def initiate_payment(self, **_kwargs: object) -> PaymentInitiationResponse:
+            Adapter.calls += 1
+            return response
+
+        def check_transaction_status(self, transaction_reference: str) -> Any:
+            raise AssertionError("not used")
+
+    return Adapter()
+
+
+@pytest.mark.parametrize(
+    ("response", "classification"),
+    [
+        # An adapter that coerced JSON null into text, contradicted by the raw response.
+        (
+            PaymentInitiationResponse(
+                checkout_request_id="None",
+                merchant_request_id="None",
+                provider_transaction_id="None",
+                response_code="0",
+                response_description="Success",
+                raw_response={
+                    "CheckoutRequestID": None,
+                    "MerchantRequestID": None,
+                    "ResponseCode": "0",
+                },
+            ),
+            "provider_response_inconsistent",
+        ),
+        (
+            PaymentInitiationResponse(
+                checkout_request_id=CHECKOUT_ID,
+                merchant_request_id=MERCHANT_ID,
+                response_code="None",
+                response_description="",
+                raw_response={
+                    "CheckoutRequestID": CHECKOUT_ID,
+                    "MerchantRequestID": MERCHANT_ID,
+                    "ResponseCode": None,
+                },
+            ),
+            "malformed_provider_response",
+        ),
+        # No raw response: the code's format alone decides, and "None" is not a code.
+        (
+            PaymentInitiationResponse(
+                checkout_request_id=CHECKOUT_ID,
+                merchant_request_id=MERCHANT_ID,
+                response_code="None",
+                response_description="",
+            ),
+            "malformed_provider_response",
+        ),
+        (
+            PaymentInitiationResponse(
+                checkout_request_id="ws CO with spaces",
+                merchant_request_id=MERCHANT_ID,
+                response_code="0",
+                response_description="",
+            ),
+            "malformed_provider_response",
+        ),
+        (
+            PaymentInitiationResponse(
+                checkout_request_id=CHECKOUT_ID,
+                merchant_request_id=MERCHANT_ID,
+                response_code="0",
+                response_description="",
+                raw_response={
+                    "CheckoutRequestID": "ws_CO_a_different_one",
+                    "MerchantRequestID": MERCHANT_ID,
+                    "ResponseCode": "0",
+                },
+            ),
+            "provider_response_inconsistent",
+        ),
+        (
+            PaymentInitiationResponse(
+                checkout_request_id=CHECKOUT_ID,
+                merchant_request_id=MERCHANT_ID,
+                response_code="0",
+                response_description="",
+                raw_response={
+                    "CheckoutRequestID": CHECKOUT_ID,
+                    "MerchantRequestID": MERCHANT_ID,
+                    "ResponseCode": True,
+                },
+            ),
+            "provider_response_inconsistent",
+        ),
+    ],
+    ids=[
+        "coerced-null-ids",
+        "coerced-null-code",
+        "text-code-without-raw",
+        "malformed-checkout",
+        "raw-checkout-differs",
+        "raw-boolean-code",
+    ],
+)
+def test_submission_service_rejects_unsafe_adapter_values(
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+    response: PaymentInitiationResponse,
+    classification: str,
+) -> None:
+    prep = prepared()
+    adapter = _adapter_returning(response)
+    service = PaymentSubmissionService(
+        session_factory,
+        worker_id=WORKER,
+        provider=adapter,
+        trusted_execution_issuers=TRUSTED,
+        allowed_execution_subjects=ALLOWED_EXECUTORS,
+    )
+
+    result = _submit(service, prep)
+
+    assert (result.status, result.dispatched) == ("uncertain", True), result
+    operation = result.operation
+    assert operation is not None
+    assert operation.failure_classification == classification
+    assert operation.checkout_request_id is None and operation.merchant_request_id is None
+    assert operation.response_code is None
+    rows = _evidence(engine, prep.attempt_id)
+    assert [row["evidence_type"] for row in rows] == ["submission_started", "outcome_unknown"]
+    _no_fabricated_text(engine, result, prep.attempt_id)
+    assert adapter.calls == 1
+
+
 # --- External-call boundary -------------------------------------------------------------
 
 
@@ -1149,6 +1425,193 @@ def test_dispatch_operations_enforce_their_state_machine_under_direct_sql(
         " WHERE operation_id = :id",
         **reserved,
     )
+
+
+CHECK_VIOLATION = "23514"
+
+
+def _in_doubt_operation(
+    service: PaymentSubmissionService,
+    prepared: Callable[..., Prepared],
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    """A committed ``dispatch_started`` operation with its own submission evidence."""
+
+    prep = prepared()
+
+    def crash(*_args: object, **_kwargs: object) -> Any:
+        raise _Crash("stop after the boundary")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PaymentSubmissionService, "_call_provider", crash)
+        with pytest.raises(_Crash):
+            _submit(service, prep)
+    operation = service.get_operation(prep.preparation_id)
+    assert operation is not None and operation.status == "dispatch_started"
+    return {"id": operation.operation_id, "evidence": operation.submission_evidence_id}
+
+
+def _expect_both_layers(engine: Engine, statement: str, params: dict[str, Any]) -> None:
+    """The trigger refuses the write, and so does the CHECK constraint on its own."""
+
+    _expect_sqlstate(engine, RESTRICT_VIOLATION, statement, **params)
+    with pytest.raises(DBAPIError) as raised, engine.begin() as connection:
+        connection.execute(
+            text(
+                "ALTER TABLE payment_dispatch_operations"
+                " DISABLE TRIGGER trg_payment_dispatch_operations_guard"
+            )
+        )
+        connection.execute(text(statement), params)
+    assert getattr(raised.value.orig, "sqlstate", None) == CHECK_VIOLATION, raised.value
+    with engine.connect() as connection:  # the failed transaction rolled the DISABLE back
+        enabled = connection.execute(
+            text(
+                "SELECT tgenabled FROM pg_trigger"
+                " WHERE tgname = 'trg_payment_dispatch_operations_guard'"
+            )
+        ).scalar_one()
+    assert enabled == "O"
+
+
+FINISH = (
+    "UPDATE payment_dispatch_operations SET status = :status, finished_at = {finished},"
+    " outcome_evidence_id = {evidence}, checkout_request_id = {checkout},"
+    " response_code = {code}, failure_classification = {classification}"
+    " WHERE operation_id = :id"
+)
+
+
+@pytest.mark.parametrize(
+    ("status", "columns"),
+    [
+        ("acknowledged", {"code": "NULL"}),
+        ("acknowledged", {"checkout": "NULL"}),
+        ("acknowledged", {"finished": "NULL"}),
+        ("acknowledged", {"evidence": "NULL"}),
+        ("acknowledged", {"code": "'1'"}),
+        ("provider_rejected", {"code": "NULL"}),
+        ("provider_rejected", {"code": "'0'"}),
+        ("provider_rejected", {"evidence": "NULL"}),
+        ("uncertain", {"classification": "NULL"}),
+        ("uncertain", {"finished": "NULL"}),
+    ],
+    ids=[
+        "acknowledged-null-code",
+        "acknowledged-null-checkout",
+        "acknowledged-null-finished",
+        "acknowledged-null-evidence",
+        "acknowledged-non-zero-code",
+        "rejected-null-code",
+        "rejected-zero-code",
+        "rejected-null-evidence",
+        "uncertain-null-classification",
+        "uncertain-null-finished",
+    ],
+)
+def test_terminal_states_cannot_be_reached_with_null_or_inconsistent_values(
+    service: PaymentSubmissionService,
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    columns: dict[str, str],
+) -> None:
+    op = _in_doubt_operation(service, prepared, monkeypatch)
+    values = {
+        "finished": "clock_timestamp()",
+        "evidence": ":evidence",
+        "checkout": "'ws_CO_direct'",
+        "code": "'0'" if status == "acknowledged" else "'1'",
+        "classification": "'timeout'" if status == "uncertain" else "NULL",
+        **columns,
+    }
+    statement = FINISH.format(**values)
+
+    _expect_both_layers(engine, statement, {"status": status, **op})
+    assert _operations_by_id(engine, op["id"])["status"] == "dispatch_started"
+
+
+def _operations_by_id(engine: Engine, operation_id: str) -> dict[str, Any]:
+    with engine.connect() as connection:
+        return dict(
+            connection.execute(
+                text("SELECT * FROM payment_dispatch_operations WHERE operation_id = :id"),
+                {"id": operation_id},
+            )
+            .mappings()
+            .one()
+        )
+
+
+def test_boundary_and_refusal_states_cannot_be_reached_with_null_values(
+    service: PaymentSubmissionService,
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prep = prepared()
+
+    def crash(*_args: object, **_kwargs: object) -> Any:
+        raise _Crash("stop after reserving")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(payment_submission, "_mark_dispatch_started", crash)
+        with pytest.raises(_Crash):
+            _submit(service, prep)
+    reserved = service.get_operation(prep.preparation_id)
+    assert reserved is not None and reserved.status == "reserved"
+    params = {"id": reserved.operation_id}
+
+    _expect_both_layers(
+        engine,
+        "UPDATE payment_dispatch_operations SET status = 'refused',"
+        " finished_at = clock_timestamp(), failure_classification = NULL"
+        " WHERE operation_id = :id",
+        params,
+    )
+    _expect_both_layers(
+        engine,
+        "UPDATE payment_dispatch_operations SET status = 'refused', finished_at = NULL,"
+        " failure_classification = 'payload_integrity_failure' WHERE operation_id = :id",
+        params,
+    )
+    # Valid direct transitions remain valid.
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE payment_dispatch_operations SET status = 'refused',"
+                " finished_at = clock_timestamp(),"
+                " failure_classification = 'payload_integrity_failure'"
+                " WHERE operation_id = :id"
+            ),
+            params,
+        )
+    assert _operations_by_id(engine, reserved.operation_id)["status"] == "refused"
+
+
+def test_valid_terminal_transition_is_still_accepted_under_direct_sql(
+    service: PaymentSubmissionService,
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for status, code, classification in (
+        ("acknowledged", "'0'", "NULL"),
+        ("provider_rejected", "'1'", "NULL"),
+        ("uncertain", "NULL", "'timeout'"),
+    ):
+        op = _in_doubt_operation(service, prepared, monkeypatch)
+        statement = FINISH.format(
+            finished="clock_timestamp()",
+            evidence=":evidence",
+            checkout="'ws_CO_direct'" if status == "acknowledged" else "NULL",
+            code=code,
+            classification=classification,
+        )
+        with engine.begin() as connection:
+            connection.execute(text(statement), {"status": status, **op})
+        assert _operations_by_id(engine, op["id"])["status"] == status
 
 
 # --- Boundaries -------------------------------------------------------------------------

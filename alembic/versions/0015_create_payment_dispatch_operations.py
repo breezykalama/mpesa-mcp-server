@@ -114,6 +114,12 @@ POSTGRES_GUARD_FUNCTIONS = (
                     OLD.operation_id
                     USING ERRCODE = 'restrict_violation';
             END IF;
+            IF NOT COALESCE(NEW.dispatch_started_at IS NOT NULL AND NEW.finished_at IS NULL, FALSE)
+            THEN
+                RAISE EXCEPTION 'dispatch operation % boundary time is required',
+                    OLD.operation_id
+                    USING ERRCODE = 'restrict_violation';
+            END IF;
             IF NEW.outcome_evidence_id IS NOT NULL
                 OR NEW.checkout_request_id IS NOT NULL
                 OR NEW.merchant_request_id IS NOT NULL
@@ -128,6 +134,17 @@ POSTGRES_GUARD_FUNCTIONS = (
         END IF;
 
         IF OLD.status = 'reserved' AND NEW.status = 'refused' THEN
+            IF NOT COALESCE(
+                NEW.finished_at IS NOT NULL
+                AND NEW.failure_classification IS NOT NULL
+                AND NEW.dispatch_started_at IS NULL
+                AND NEW.submission_evidence_id IS NULL
+                AND NEW.outcome_evidence_id IS NULL,
+                FALSE
+            ) THEN
+                RAISE EXCEPTION 'dispatch operation % refusal is incomplete', OLD.operation_id
+                    USING ERRCODE = 'restrict_violation';
+            END IF;
             RETURN NEW;
         END IF;
 
@@ -148,6 +165,31 @@ POSTGRES_GUARD_FUNCTIONS = (
             ) THEN
                 RAISE EXCEPTION 'dispatch operation % outcome evidence is not its own',
                     OLD.operation_id
+                    USING ERRCODE = 'restrict_violation';
+            END IF;
+            -- Null-safe: a NULL anywhere makes the requirement fail, never pass.
+            IF NOT COALESCE(
+                NEW.finished_at IS NOT NULL
+                AND CASE NEW.status
+                    WHEN 'acknowledged' THEN
+                        NEW.response_code IS NOT NULL
+                        AND NEW.response_code = '0'
+                        AND NEW.checkout_request_id IS NOT NULL
+                        AND length(NEW.checkout_request_id) > 0
+                        AND NEW.outcome_evidence_id IS NOT NULL
+                    WHEN 'provider_rejected' THEN
+                        NEW.response_code IS NOT NULL
+                        AND NEW.response_code ~ '^[0-9]{1,32}$'
+                        AND NEW.response_code <> '0'
+                        AND NEW.outcome_evidence_id IS NOT NULL
+                    WHEN 'uncertain' THEN
+                        NEW.failure_classification IS NOT NULL
+                    ELSE FALSE
+                END,
+                FALSE
+            ) THEN
+                RAISE EXCEPTION 'dispatch operation % is missing values required for %',
+                    OLD.operation_id, NEW.status
                     USING ERRCODE = 'restrict_violation';
             END IF;
             RETURN NEW;
@@ -175,6 +217,10 @@ POSTGRES_GUARD_TRIGGERS = (
 )
 
 STATUS_CONSISTENCY = (
+    # COALESCE(..., FALSE): SQL NULL must never let a CHECK pass. Every compared column
+    # is also tested explicitly for presence. Portable SQL only (migrations also run on
+    # SQLite); the PostgreSQL trigger additionally requires rejection codes to be digits.
+    "COALESCE("
     "(status = 'reserved' AND dispatch_started_at IS NULL AND finished_at IS NULL"
     " AND submission_evidence_id IS NULL AND outcome_evidence_id IS NULL)"
     " OR (status = 'dispatch_started' AND dispatch_started_at IS NOT NULL"
@@ -182,16 +228,19 @@ STATUS_CONSISTENCY = (
     " OR (status = 'acknowledged' AND dispatch_started_at IS NOT NULL"
     " AND finished_at IS NOT NULL AND submission_evidence_id IS NOT NULL"
     " AND outcome_evidence_id IS NOT NULL AND checkout_request_id IS NOT NULL"
-    " AND response_code = '0')"
+    " AND length(checkout_request_id) > 0"
+    " AND response_code IS NOT NULL AND response_code = '0')"
     " OR (status = 'provider_rejected' AND dispatch_started_at IS NOT NULL"
     " AND finished_at IS NOT NULL AND submission_evidence_id IS NOT NULL"
     " AND outcome_evidence_id IS NOT NULL AND response_code IS NOT NULL"
-    " AND response_code <> '0')"
+    " AND length(response_code) BETWEEN 1 AND 32 AND response_code <> '0')"
     " OR (status = 'uncertain' AND dispatch_started_at IS NOT NULL"
     " AND finished_at IS NOT NULL AND submission_evidence_id IS NOT NULL"
     " AND failure_classification IS NOT NULL)"
     " OR (status = 'refused' AND dispatch_started_at IS NULL AND finished_at IS NOT NULL"
-    " AND submission_evidence_id IS NULL AND failure_classification IS NOT NULL)"
+    " AND submission_evidence_id IS NULL AND outcome_evidence_id IS NULL"
+    " AND failure_classification IS NOT NULL)"
+    ", FALSE)"
 )
 
 
