@@ -23,10 +23,14 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from app.approvals import postgres_repository
 from app.approvals.durable_decisions import DurableApprovalDecisionService
 from app.approvals.durable_store import DurableApprovalStore
 from app.approvals.integrity import NonCanonicalPayloadError, canonical_payload_hash
-from app.approvals.postgres_repository import PostgresApprovalRepository
+from app.approvals.postgres_repository import (
+    PostgresApprovalRepository,
+    RequesterSelfApprovalError,
+)
 from app.approvals.reviewer import ReviewerNotEligibleError
 from app.auth.oidc import OperatorIdentity
 from app.bootstrap.container import AppContainer
@@ -1194,7 +1198,9 @@ def test_admitted_intent_is_not_executable_until_a_verified_human_approves(
     service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
 ) -> None:
     request = _request()
-    result = service.admit(request, requester=MCP_AGENT)
+    # A verified requester: MCP admissions are never preparable (see separation tests).
+    requester = application_principal()
+    result = service.admit(request, requester=requester)
     assert result.approval_id is not None
     intent = service.intent_for(result.intent_key)
     assert intent is not None and intent.payload_hash() == result.payload_hash
@@ -1210,7 +1216,7 @@ def test_admitted_intent_is_not_executable_until_a_verified_human_approves(
         result.approval_id, reviewer=verified_human("approver-e33"), decision="approve"
     )
     assert preparations.prepare(result.approval_id, intent=intent).status == "ready"
-    again = service.admit(request, requester=MCP_AGENT)
+    again = service.admit(request, requester=requester)
     assert (again.status, again.approval_status) == ("existing_approval", "approved")
     _never_executable(again)
 
@@ -1712,3 +1718,190 @@ def test_approved_approval_replay_is_existing_and_still_not_executable(
     _never_executable(replay)
     # One decision exists; no claim, attempt, preparation or dispatch row does.
     assert _execution_rows(engine, first.approval_id)[:-1] == [0] * len(EXECUTION_TABLES)
+
+
+# --- Requester-approver separation (E3.3b) ------------------------------------------------
+# A verified requester can never count as a human approver of their own payment: the
+# durable decision path refuses the approval, and E3.1 preparation re-checks the persisted
+# decisions against the persisted requester, so the rule holds across processes and
+# restarts. A payment whose requester is not verified (MCP_AGENT, or an approval with no
+# admission record) never becomes preparable: separation cannot be established for it.
+
+
+def _preparations(session_factory: sessionmaker[Session]) -> PaymentExecutionPreparationService:
+    return PaymentExecutionPreparationService(
+        session_factory, worker_id="separation-worker", trusted_reviewer_issuers=TRUSTED
+    )
+
+
+def _status_of(engine: Engine, approval_id: str) -> str:
+    with engine.connect() as connection:
+        return str(
+            connection.execute(
+                text("SELECT status FROM approval_requests WHERE approval_id = :id"),
+                {"id": approval_id},
+            ).scalar_one()
+        )
+
+
+@pytest.mark.parametrize(
+    ("requester", "self_reviewer"),
+    [
+        (verified_human("alice"), verified_human("alice")),
+        # Same verified (issuer, subject): the same principal, whatever its token type.
+        (application_principal("svc-1"), verified_human("svc-1")),
+    ],
+    ids=["human-requester", "application-requester"],
+)
+def test_requester_cannot_approve_their_own_payment(
+    service: PaymentAdmissionService,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    requester: OperatorIdentity,
+    self_reviewer: OperatorIdentity,
+) -> None:
+    result = service.admit(_request(), requester=requester)
+    assert result.approval_id is not None
+
+    with pytest.raises(RequesterSelfApprovalError):
+        _decisions(session_factory).approve(result.approval_id, reviewer=self_reviewer)
+
+    assert _execution_rows(engine, result.approval_id) == [0] * (len(EXECUTION_TABLES) + 1)
+    assert _status_of(engine, result.approval_id) == "pending"
+
+
+def test_self_approval_is_refused_by_a_fresh_process(
+    service: PaymentAdmissionService, postgres_url: str, engine: Engine
+) -> None:
+    result = service.admit(_request(), requester=verified_human("alice"))
+    assert result.approval_id is not None
+
+    fresh_engine = create_engine(postgres_url)
+    try:
+        fresh = DurableApprovalDecisionService(
+            PostgresApprovalRepository(
+                sessionmaker(bind=fresh_engine, expire_on_commit=False),
+                trusted_reviewer_issuers=TRUSTED,
+            )
+        )
+        with pytest.raises(RequesterSelfApprovalError):
+            fresh.approve(result.approval_id, reviewer=verified_human("alice"))
+    finally:
+        fresh_engine.dispose()
+    assert _status_of(engine, result.approval_id) == "pending"
+
+
+def test_requester_may_still_withdraw_their_own_request_by_rejecting(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    # A rejection authorizes nothing, so it is not a separation-of-duties concern.
+    result = service.admit(_request(), requester=verified_human("alice"))
+    assert result.approval_id is not None
+
+    _decisions(session_factory).reject(result.approval_id, reviewer=verified_human("alice"))
+    assert _status_of(engine, result.approval_id) == "rejected"
+
+
+def test_self_approval_never_counts_towards_a_two_reviewer_quorum(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    request = _request(amount=HIGH_RISK_THRESHOLD + 1)
+    result = service.admit(request, requester=verified_human("alice"))
+    assert result.approval_id is not None
+    decisions = _decisions(session_factory)
+
+    decisions.approve(result.approval_id, reviewer=verified_human("bob"))
+    with pytest.raises(RequesterSelfApprovalError):
+        decisions.approve(result.approval_id, reviewer=verified_human("alice"))
+    assert _status_of(engine, result.approval_id) == "pending"
+
+    decisions.approve(result.approval_id, reviewer=verified_human("carol"))
+    assert _status_of(engine, result.approval_id) == "approved"
+    intent = service.intent_for(result.intent_key)
+    assert intent is not None
+    assert _preparations(session_factory).prepare(result.approval_id, intent=intent).ready
+
+
+def test_independent_human_approval_of_a_verified_request_is_preparable(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], no_provider: list[str]
+) -> None:
+    result = service.admit(_request(), requester=application_principal())
+    assert result.approval_id is not None
+    _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("bob"))
+    intent = service.intent_for(result.intent_key)
+    assert intent is not None
+
+    prepared = _preparations(session_factory).prepare(result.approval_id, intent=intent)
+
+    assert prepared.status == "ready"
+    # Preparation reserves the execution right only; nothing is submitted.
+    assert no_provider == []
+
+
+def test_preparation_refuses_a_self_approval_recorded_before_the_rule(
+    service: PaymentAdmissionService,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = service.admit(_request(), requester=verified_human("alice"))
+    assert result.approval_id is not None
+    # Simulates a self-approval persisted without the decision-time check (for example
+    # by an older release): preparation must still refuse it from persisted data.
+    with monkeypatch.context() as patched:
+        patched.setattr(postgres_repository, "_is_payment_requester", lambda *_a: False)
+        _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("alice"))
+    assert _status_of(engine, result.approval_id) == "approved"
+    intent = service.intent_for(result.intent_key)
+    assert intent is not None
+
+    prepared = _preparations(session_factory).prepare(result.approval_id, intent=intent)
+
+    assert (prepared.status, prepared.ready) == ("requester_self_approval", False)
+    assert _execution_rows(engine, result.approval_id)[:-1] == [0] * len(EXECUTION_TABLES)
+
+
+def test_mcp_admitted_payment_is_never_preparable(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    result = service.admit(_request(), requester=MCP_AGENT)
+    assert result.approval_id is not None
+    _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("bob"))
+    intent = service.intent_for(result.intent_key)
+    assert intent is not None
+
+    prepared = _preparations(session_factory).prepare(result.approval_id, intent=intent)
+
+    assert (prepared.status, prepared.ready) == ("requester_unverified", False)
+    assert _execution_rows(engine, result.approval_id)[:-1] == [0] * len(EXECUTION_TABLES)
+
+
+def test_approval_without_an_admission_record_is_never_preparable(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    store = DurableApprovalStore.from_settings(_settings(), session_factory)
+    intent = PaymentIntent(
+        intent_key=f"direct-{uuid4()}",
+        phone_number="254700000033",
+        amount=4_500,
+        account_reference="INV-E33",
+        description="Supplier settlement",
+    )
+    approval_id = store.create_approval_request(
+        action="initiate_stk_push",
+        payload=intent.canonical_payload(),
+        reason="Direct durable approval without admission",
+        request_origin="operator:human",
+    ).approval.approval_id
+    _decisions(session_factory).approve(approval_id, reviewer=verified_human("bob"))
+
+    prepared = _preparations(session_factory).prepare(approval_id, intent=intent)
+
+    assert (prepared.status, prepared.ready) == ("requester_unverified", False)
+    assert _execution_rows(engine, approval_id)[:-1] == [0] * len(EXECUTION_TABLES)
+
+
+def test_durable_decision_route_reports_self_approval_distinctly() -> None:
+    from app.approvals.durable_routes import _rejection_code
+
+    assert _rejection_code(RequesterSelfApprovalError("x")) == "requester_self_approval"

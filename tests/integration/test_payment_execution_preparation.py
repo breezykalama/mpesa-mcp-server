@@ -46,6 +46,7 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, verified_human
+from tests.integration.postgres_support import link_verified_admission
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 TRUSTED = frozenset({VERIFIED_TEST_ISSUER})
@@ -68,6 +69,8 @@ PREPARATION_STATUSES_WITHOUT_RIGHT = {
     "approval_rejected",
     "approval_expired",
     "quorum_not_met",
+    "requester_unverified",
+    "requester_self_approval",
     "claimed_outside_preparation",
     "intent_already_prepared",
     "storage_unavailable",
@@ -178,6 +181,8 @@ def _create(
         requested_by="mcp_agent",
         correlation_id="corr-e31",
     )
+    if action == "initiate_stk_push" and payload is None:
+        link_verified_admission(approvals._session_factory, record.approval.approval_id)  # noqa: SLF001
     return record.approval.approval_id
 
 
@@ -652,8 +657,13 @@ def test_concurrent_preparers_of_one_intent_on_different_approvals_get_one_right
     results = _race(services, [(approval_id, intent) for approval_id in approval_ids])
 
     assert sum(result.ready for result in results) == 1
+    # Since E3.3b an intent key is admitted for exactly one approval (the first), so only
+    # it can win. A loser is refused for the already prepared intent, or, if it ran
+    # before the winner committed, for having no verified requester admission.
+    assert results[0].ready
     for loser in (result for result in results if not result.ready):
-        _assert_no_right(loser, "intent_already_prepared")
+        assert loser.status in ("intent_already_prepared", "requester_unverified"), loser
+        _assert_no_right(loser, loser.status)
     assert sum(_counts(engine, approval_id)[2] for approval_id in approval_ids) == 1
     # Losers' claims and attempts were rolled back with their transaction.
     assert sum(_counts(engine, approval_id)[0] for approval_id in approval_ids) == 1

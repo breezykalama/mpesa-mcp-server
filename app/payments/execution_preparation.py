@@ -9,7 +9,9 @@ submission. For one resolved payment intent it:
 2. requires the durable approval to be ``approved`` for ``initiate_stk_push``, within
    its database-clock deadline, with no rejection and a quorum of distinct verified
    human approvals (OIDC JWKS, trusted issuer, approver role) bound to the same payload
-   hash;
+   hash, and (E3.3b) the persisted admission of a verified requester who is not among
+   those approvers. An approval without a verified requester (``mcp_agent``, or no
+   admission record) is never prepared: separation of duties cannot be established;
 3. reserves the single E1 execution claim, records the single E2.1 execution attempt,
    and writes the ``payment_execution_preparations`` linkage, all in **one** locked READ
    COMMITTED transaction, so either all three exist or none do.
@@ -77,6 +79,7 @@ from app.storage.models import (
     ApprovalRequestModel,
     PaymentExecutionClaimModel,
     PaymentExecutionPreparationModel,
+    PaymentIntentAdmissionModel,
 )
 
 SUPPORTED_CURRENCY = "KES"
@@ -105,6 +108,8 @@ PreparationStatus = Literal[
     "approval_rejected",
     "approval_expired",
     "quorum_not_met",
+    "requester_unverified",
+    "requester_self_approval",
     "claimed_outside_preparation",
     "intent_already_prepared",
     "preparation_conflict",
@@ -123,6 +128,10 @@ REASONS: dict[str, str] = {
     "approval_rejected": "Approval request was rejected.",
     "approval_expired": "Approval request has expired.",
     "quorum_not_met": "Persisted verified human approvals do not satisfy the quorum.",
+    "requester_unverified": "Payment has no verified requester, so separation of duties "
+    "cannot be established; it is never prepared.",
+    "requester_self_approval": "The payment requester is among its approvers; self-approval "
+    "never authorizes execution.",
     "claimed_outside_preparation": "Approval already has an execution claim that was not "
     "prepared; it is never taken over.",
     "intent_already_prepared": "Payment intent is already prepared under another approval.",
@@ -368,7 +377,7 @@ class PaymentExecutionPreparationService:
         database_now = session.execute(select(func.clock_timestamp())).scalar_one()
         if database_now >= approval.expires_at:
             raise _Refused("approval_expired")
-        _require_quorum(session, approval, self._trusted_issuers)
+        approvers = _require_quorum(session, approval, self._trusted_issuers)
 
         if session.scalar(
             select(PaymentExecutionClaimModel.claim_id).where(
@@ -378,6 +387,8 @@ class PaymentExecutionPreparationService:
             raise _Refused("claimed_outside_preparation")
         if _load_preparation(session, intent_key=intent.intent_key) is not None:
             raise _Refused("intent_already_prepared")
+        # Last check before the execution right is reserved (E3.3b).
+        _require_separation(session, approval, intent, approvers)
 
         outcome = self._claims.claim_within(session, approval_id, correlation_id=correlation_id)
         attempt = self._attempts.record_attempt_within(
@@ -415,8 +426,11 @@ def _resolve_intent(payload: object) -> PaymentIntent | None:
 
 def _require_quorum(
     session: Session, approval: ApprovalRequestModel, trusted_issuers: frozenset[str]
-) -> None:
-    """Re-derive quorum from persisted decisions, stricter than the E1 claim check."""
+) -> set[tuple[str, str]]:
+    """Re-derive quorum from persisted decisions, stricter than the E1 claim check.
+
+    Returns the counted approvers' ``(issuer, subject)`` identities.
+    """
 
     decisions = session.scalars(
         select(ApprovalDecisionModel).where(
@@ -438,6 +452,37 @@ def _require_quorum(
     }
     if len(approvers) < approval.required_reviewers:
         raise _Refused("quorum_not_met")
+    return approvers
+
+
+def _require_separation(
+    session: Session,
+    approval: ApprovalRequestModel,
+    intent: PaymentIntent,
+    approvers: set[tuple[str, str]],
+) -> None:
+    """Require a verified requester who is not among the counted approvers.
+
+    The requester comes only from the persisted admission bound to this approval and
+    intent. Without one (an approval not created by admission) or with an
+    unauthenticated ``mcp_agent`` requester, separation of duties cannot be
+    established, so the payment is never prepared.
+    """
+
+    admission = session.scalars(
+        select(PaymentIntentAdmissionModel).where(
+            PaymentIntentAdmissionModel.approval_id == approval.approval_id
+        )
+    ).one_or_none()
+    if admission is None or admission.requester_type != "operator":
+        raise _Refused("requester_unverified")
+    if (admission.intent_key, admission.payload_hash) != (
+        intent.intent_key,
+        approval.payload_hash,
+    ):
+        raise ApprovalIntegrityError("Admission is not bound to its approval and intent.")
+    if (admission.requester_issuer, admission.requester_subject) in approvers:
+        raise _Refused("requester_self_approval")
 
 
 def _insert_preparation(
