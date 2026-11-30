@@ -46,6 +46,8 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, application_principal, verified_human
+from tests.integration import postgres_target, preparation_harness
+from tests.integration.postgres_support import POSTGRES_URL_ENV
 from tests.integration.preparation_harness import (
     DisposablePreparationHarness,
     HarnessOutcome,
@@ -114,14 +116,10 @@ def _worker(
 
 
 def _harness(
-    session_factory: sessionmaker[Session],
-    *,
-    authenticator: ExecutionAuthenticator | None = AUTHENTICATOR,
+    *, authenticator: ExecutionAuthenticator | None = AUTHENTICATOR
 ) -> DisposablePreparationHarness:
     return DisposablePreparationHarness(
-        session_factory,
-        execution_authenticator=authenticator,
-        trusted_reviewer_issuers=TRUSTED,
+        execution_authenticator=authenticator, trusted_reviewer_issuers=TRUSTED
     )
 
 
@@ -131,8 +129,10 @@ def worker(session_factory: sessionmaker[Session]) -> ExecutionWorker:
 
 
 @pytest.fixture
-def harness(session_factory: sessionmaker[Session]) -> DisposablePreparationHarness:
-    return _harness(session_factory)
+def harness(postgres_url: str) -> Iterator[DisposablePreparationHarness]:
+    built = _harness()
+    yield built
+    built.close()
 
 
 @pytest.fixture
@@ -291,32 +291,146 @@ def test_worker_source_never_prepares_claims_or_dispatches() -> None:
     assert not any(name.startswith(forbidden_modules) for name in imported), imported
 
 
-def test_development_configuration_on_a_non_disposable_database_cannot_prepare() -> None:
+REDIRECTED_URL = (
+    "postgresql+psycopg://user:password@127.0.0.1:15432/payments_test?host=remote.example.test"
+)
+
+
+def test_development_configuration_on_a_non_disposable_database_cannot_prepare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # The worker has no mutating operation at all, whatever the configuration says.
     assert not hasattr(ExecutionWorker, "simulate_preparation")
-    # The test-only harness positively verifies the database before doing anything.
-    production_like = sessionmaker(
-        bind=create_engine("postgresql+psycopg://app:secret@db.example.test:5432/payments")
-    )
-    with pytest.raises(NotDisposableDatabaseError):
-        _harness(production_like)
-    other_local = sessionmaker(
-        bind=create_engine("postgresql+psycopg://ci_test:ci_test@127.0.0.1:15432/payments")
-    )
-    with pytest.raises(NotDisposableDatabaseError):
-        _harness(other_local)
-    # The reported bypass: a local-looking URL whose query string redirects psycopg.
-    # Refused statically, before any connection is attempted.
-    redirected = create_engine(
-        "postgresql+psycopg://user:password@127.0.0.1:15432/payments_test?host=remote.example.test"
-    )
 
-    def no_connection(*_args: object, **_kwargs: object) -> Any:
-        raise AssertionError("a rejected target must not be connected to")
+    # The harness takes its target only from MPESA_TEST_POSTGRES_URL, validated before
+    # any engine exists; a redirected URL is refused before anything is created.
+    def no_engine(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("a rejected target must not get an engine")
 
-    redirected.connect = no_connection  # type: ignore[method-assign]
+    monkeypatch.setattr(preparation_harness, "create_engine", no_engine)
+    for url in (
+        REDIRECTED_URL,
+        "postgresql+psycopg://app:secret@db.example.test:5432/payments_test",
+        "postgresql+psycopg://ci_test:ci_test@127.0.0.1:15432/payments",
+    ):
+        monkeypatch.setenv(POSTGRES_URL_ENV, url)
+        with pytest.raises(pytest.fail.Exception):
+            _harness()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        lambda: ((create_engine(REDIRECTED_URL),), {}),
+        lambda: ((sessionmaker(),), {}),
+        lambda: ((), {"engine": create_engine(REDIRECTED_URL)}),
+        lambda: ((), {"session_factory": sessionmaker()}),
+        lambda: ((), {"connect_args": {"port": 25432}}),
+        lambda: ((), {"creator": lambda: None}),
+        lambda: ((), {"execution_options": {"isolation_level": "AUTOCOMMIT"}}),
+    ],
+    ids=[
+        "engine",
+        "session-factory",
+        "engine-keyword",
+        "session-factory-keyword",
+        "connect-args",
+        "creator",
+        "execution-options",
+    ],
+)
+def test_harness_accepts_no_caller_controlled_connection(
+    arguments: Callable[[], tuple[tuple[Any, ...], dict[str, Any]]],
+) -> None:
+    args, kwargs = arguments()
+    with pytest.raises(TypeError):
+        DisposablePreparationHarness(
+            *args,
+            execution_authenticator=AUTHENTICATOR,
+            trusted_reviewer_issuers=TRUSTED,
+            **kwargs,
+        )
+    assert set(inspect.signature(DisposablePreparationHarness).parameters) == {
+        "execution_authenticator",
+        "trusted_reviewer_issuers",
+    }
+
+
+def _dbapi(connection: Any) -> Any:
+    return connection.connection.dbapi_connection
+
+
+def test_preparation_runs_on_the_exact_connection_that_was_verified(
+    harness: DisposablePreparationHarness,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval_id = _approved(session_factory)
+    verified: list[Any] = []
+    mutated: list[Any] = []
+    real_verify = postgres_target.verify_live_target
+    real_check = PaymentExecutionPreparationService._check_eligibility  # noqa: SLF001
+
+    def record_verify(connection: Any, *args: Any, **kwargs: Any) -> None:
+        verified.append(_dbapi(connection))
+        real_verify(connection, *args, **kwargs)
+
+    def record_check(self: Any, session: Session, *args: Any, **kwargs: Any) -> Any:
+        mutated.append(_dbapi(session.connection()))
+        return real_check(self, session, *args, **kwargs)
+
+    monkeypatch.setattr(postgres_target, "verify_live_target", record_verify)
+    monkeypatch.setattr(PaymentExecutionPreparationService, "_check_eligibility", record_check)
+
+    assert harness.prepare(approval_id, executor=_executor()).status == "ready"
+
+    assert len(verified) == 1 and len(mutated) == 1
+    assert mutated[0] is verified[0]
+
+
+def test_construction_never_stands_in_for_verification_at_preparation(
+    harness: DisposablePreparationHarness,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval_id = _approved(session_factory)
+
+    def substituted(*_args: Any, **_kwargs: Any) -> None:
+        # The connection opened for this preparation is not the approved database.
+        raise postgres_target.UnsafeDatabaseTargetError("connected to a different database")
+
+    def no_preparation(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("preparation ran on an unverified connection")
+
+    monkeypatch.setattr(postgres_target, "verify_live_target", substituted)
+    monkeypatch.setattr(PaymentExecutionPreparationService, "prepare", no_preparation)
+
     with pytest.raises(NotDisposableDatabaseError):
-        _harness(sessionmaker(bind=redirected))
+        harness.prepare(approval_id, executor=_executor())
+    assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
+
+
+def test_a_connection_failure_prepares_nothing_and_never_retries(
+    harness: DisposablePreparationHarness,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval_id = _approved(session_factory)
+    attempts: list[int] = []
+
+    def refused(*_args: Any, **_kwargs: Any) -> Any:
+        attempts.append(1)
+        raise OperationalError("connect", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(harness._engine, "connect", refused)  # noqa: SLF001
+
+    outcome = harness.prepare(approval_id, executor=_executor())
+
+    assert (outcome.status, outcome.token_issued) == ("storage_unavailable", False)
+    assert attempts == [1]  # no retry, no fallback connection
+    assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
 
 
 # --- Read-only inspection -------------------------------------------------------------------
@@ -512,9 +626,7 @@ def test_identity_expired_before_the_operation_is_refused(
     inspected = _worker(session_factory, authenticator=authenticator).inspect(
         approval_id, executor=identity
     )
-    prepared = _harness(session_factory, authenticator=authenticator).prepare(
-        approval_id, executor=identity
-    )
+    prepared = _harness(authenticator=authenticator).prepare(approval_id, executor=identity)
 
     assert inspected.category == "not_authorized"
     assert (prepared.status, prepared.token_issued) == ("execution_not_authorized", False)
@@ -617,15 +729,26 @@ def _race(
     ids=["shared-identity", "two-identities"],
 )
 def test_concurrent_preparation_produces_one_preparation_and_one_token(
-    make_session_factory: Callable[[], sessionmaker[Session]],
     session_factory: sessionmaker[Session],
     engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
     subjects: tuple[str, ...],
 ) -> None:
     approval_id = _approved(session_factory)
-    harnesses = [_harness(make_session_factory()) for _ in subjects]
+    harnesses = [_harness() for _ in subjects]
+    verified: list[int] = []
+    real_verify = postgres_target.verify_live_target
+
+    def record_verify(connection: Any, *args: Any, **kwargs: Any) -> None:
+        verified.append(id(_dbapi(connection)))
+        real_verify(connection, *args, **kwargs)
+
+    monkeypatch.setattr(postgres_target, "verify_live_target", record_verify)
 
     results = _race(harnesses, approval_id, [_executor(subject=s) for s in subjects])
+
+    # Every worker verified its own, distinct connection.
+    assert len(verified) == len(subjects) == len(set(verified))
 
     assert [r.status for r in results].count("ready") == 1
     assert {r.status for r in results} <= {"ready", "already_prepared"}
@@ -653,11 +776,11 @@ def test_dying_after_commit_loses_the_token_and_never_gets_a_second_one(
             harness.prepare(approval_id, executor=_executor())
     assert _rows(engine, approval_id) == [1, 1, 1, 0, 0]
 
-    restarted = make_session_factory()
+    restarted = _harness()  # a new process: its own engine and connections
     for identity in (_executor(), _executor(subject=SECOND_EXECUTOR)):
-        again = _harness(restarted).prepare(approval_id, executor=identity)
+        again = restarted.prepare(approval_id, executor=identity)
         assert (again.status, again.token_issued) == ("already_prepared", False)
-    inspected = _worker(restarted).inspect(approval_id, executor=_executor())
+    inspected = _worker(make_session_factory()).inspect(approval_id, executor=_executor())
     assert (inspected.category, inspected.preparation_exists) == ("already_prepared", True)
     assert inspected.operator_intervention_required is True
     assert _rows(engine, approval_id) == [1, 1, 1, 0, 0]
