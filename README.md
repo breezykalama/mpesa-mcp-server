@@ -380,6 +380,7 @@ CI uses no repository secrets beyond the default `GITHUB_TOKEN` and never contac
 - Durable payment preparation (E3.1).
 - Controlled provider submission (E3.2). Since E3.4a it also requires its worker ID to be the claim owner derived from the authenticated executor (`execution_owner_id`).
 - Authenticated execution orchestration (E3.4a): `PaymentExecutionOrchestrator` lets an authenticated execution identity prepare an admitted, human-approved payment by calling E3.1 preparation with the owner derived from that identity. It never dispatches, returns the claim token once in a redacting wrapper, and never reissues it.
+- Execution worker dry run (E3.4b.1): `ExecutionWorker` authenticates as the execution service and coordinates one named approval at a time. *Inspection* is read-only (a `READ ONLY` transaction, no row locks, nothing reserved) and safe against real approvals. *Simulation* performs a real preparation and then stops, discarding the claim token so the preparation stays blocked for an operator; it is refused unless the configuration is a development deployment that cannot move real money. It never calls controlled submission or a provider, has no polling loop, and nothing starts it.
 
 ### Known gaps in the current increment
 
