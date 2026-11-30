@@ -273,6 +273,25 @@ class PostgresExecutionEvidenceRepository:
             )
         )
 
+    def record_attempt_within(
+        self,
+        session: Session,
+        claim_id: str,
+        *,
+        claim_token: str,
+        correlation_id: str | None = None,
+    ) -> ExecutionAttemptRecord:
+        """Run ``record_attempt``'s checks and insert inside the caller's transaction.
+
+        For trusted internal composition only (E3.1 preparation). The caller must own a
+        READ COMMITTED transaction begun with ``_begin_locked_transaction``; nothing is
+        committed here. Errors are raised unmapped for the caller to handle.
+        """
+
+        return self._record_attempt(
+            session, claim_id, claim_token=claim_token, correlation_id=correlation_id
+        )
+
     def record_submission_started(self, attempt_id: str, *, claim_token: str) -> EvidenceOutcome:
         """Record, before calling the provider, that the payment may now be sent."""
 

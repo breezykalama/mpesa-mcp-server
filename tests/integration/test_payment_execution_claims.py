@@ -960,7 +960,13 @@ def test_claim_creation_is_not_exposed_to_agents_or_public_interfaces() -> None:
     for source in (REPOSITORY_ROOT / "app").rglob("*.py"):
         # The E2.1 evidence module is internal execution infrastructure and reuses the
         # claim-token hash; it is itself scanned for exposure by its own tests.
-        if source.name in {"execution_claims.py", "execution_evidence.py"}:
+        # E3.1: preparation composes the claim and attempt in one transaction; it is
+        # unwired, and its own test proves nothing in app/ uses it.
+        if source.name in {
+            "execution_claims.py",
+            "execution_evidence.py",
+            "execution_preparation.py",
+        }:
             continue
         tree = ast.parse(source.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

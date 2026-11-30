@@ -10,7 +10,9 @@ Authority boundary:
 * The worker identity (``claimed_by``) is fixed when the repository is constructed by
   trusted internal wiring. ``claim_execution`` takes no caller-supplied identity, role
   or authority flag, so request data can never grant a claim.
-* Nothing in the application container builds this repository yet.
+* Nothing in the application container builds this repository yet. The E3.1
+  preparation service composes ``claim_within`` with the attempt insert in one
+  transaction; it is not wired into any live path either.
 
 There is deliberately no claim expiry, lease takeover or reassignment: once a worker
 holds a claim, no other worker may assume the payment was not sent. Recovery of claims
@@ -181,6 +183,23 @@ class PostgresExecutionClaimRepository:
             raise ApprovalPersistenceError("Execution claim data is invalid.") from exc
         except SQLAlchemyError as exc:
             raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
+
+    def claim_within(
+        self,
+        session: Session,
+        approval_id: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> ClaimOutcome:
+        """Run ``claim_execution``'s checks and insert inside the caller's transaction.
+
+        For trusted internal composition only (E3.1 preparation). The caller must own a
+        READ COMMITTED transaction begun with ``_begin_locked_transaction``; nothing is
+        committed here, so a later failure in that transaction rolls the claim back.
+        Errors are raised unmapped (SQLAlchemy errors included) for the caller to handle.
+        """
+
+        return self._claim_locked(session, approval_id, correlation_id=correlation_id)
 
     def get_claim(self, approval_id: str) -> ExecutionClaimRecord | None:
         """Return the persisted claim for ``approval_id``, or ``None`` if unclaimed."""
