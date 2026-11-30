@@ -102,6 +102,13 @@ class Settings(BaseSettings):
     oidc_viewer_groups: str = ""
     oidc_approver_groups: str = ""
     oidc_admin_groups: str = ""
+    # Execution-service identity (E3.3c). Deny-by-default: execution stays unavailable
+    # unless all of these are set and OIDC JWKS authentication is configured. The
+    # execution audience must differ from OIDC_AUDIENCE, so operator-API tokens are never
+    # execution tokens. Subjects are comma-separated OIDC application subjects.
+    execution_oidc_audience: str | None = None
+    execution_allowed_subjects: str = ""
+    execution_required_app_role: str = "Payments.Execute"
     approval_expiry_minutes: int = 30
     recovery_investigation_cooldown_seconds: float = 300.0
     approval_required_reviewers: int = 1

@@ -194,3 +194,29 @@ def test_dashboard_never_calls_the_retired_legacy_approve_route() -> None:
     for path in (REPOSITORY_ROOT / "frontend" / "src").rglob("*.ts*"):
         source = path.read_text(encoding="utf-8")
         assert not legacy_approve.search(source), path.relative_to(REPOSITORY_ROOT)
+
+
+def test_execution_identity_boundary_is_not_wired_to_any_entry_point() -> None:
+    """E3.3c: the authenticated execution boundary exists, but nothing activates it."""
+
+    allowed = {"app/auth/execution_identity.py", "app/payments/payment_submission.py"}
+    for directory in SCANNED:
+        for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            if relative in allowed:
+                continue
+            source = path.read_text(encoding="utf-8")
+            assert "ExecutionAuthenticator" not in source, relative
+            assert "execution_identity" not in source, relative
+            assert "VerifiedExecutionIdentity" not in source, relative
+
+    from app.auth.execution_identity import ExecutionAuthenticator
+    from app.bootstrap.container import AppContainer
+
+    container = AppContainer.mock()
+    assert not any(isinstance(value, ExecutionAuthenticator) for value in vars(container).values())
+    for route in app.routes:
+        for call in _dependency_calls(getattr(route, "dependant", None)) | {
+            getattr(route, "endpoint", None)
+        }:
+            assert getattr(call, "__module__", "") != "app.auth.execution_identity", route

@@ -158,6 +158,10 @@ class JWKSOIDCIdentityProvider:
 
         try:
             claims = self._verify_token(credential)
+            if self._names_execution_audience(claims):
+                # A token addressed to the execution service is never an operator token,
+                # even when it also names OIDC_AUDIENCE (E3.3c audience isolation).
+                raise ValueError("OIDC token is addressed to the execution audience.")
             groups = self._extract_groups(claims)
             from app.auth.role_mapping import OIDCRoleMapper
 
@@ -197,7 +201,42 @@ class JWKSOIDCIdentityProvider:
             )
             return None
 
-    def _verify_token(self, token: str) -> dict[str, object]:
+    def _names_execution_audience(self, claims: dict[str, object]) -> bool:
+        """Whether verified claims name the configured execution audience."""
+
+        execution_audience = (self._settings.execution_oidc_audience or "").strip()
+        if not execution_audience:
+            return False
+        audience = claims.get("aud")
+        if isinstance(audience, str):
+            return audience == execution_audience
+        # jwt.decode accepts only a string or a list of strings; refuse anything else.
+        return not isinstance(audience, list) or execution_audience in audience
+
+    def verify_claims(self, credential: str | None, *, audience: str) -> dict[str, object] | None:
+        """Verify a bearer JWT for ``audience`` and return its claims, or ``None``.
+
+        The same discovery, JWKS, signature, issuer (``OIDC_ISSUER``) and lifetime checks
+        as ``authenticate`` apply, but against an explicit audience and without operator
+        role mapping. Used by the execution-service boundary (E3.3c), whose tokens are
+        issued for a dedicated audience and carry no operator roles.
+        """
+
+        if not isinstance(credential, str) or not credential.strip():
+            return None
+        if not isinstance(audience, str) or not audience.strip():
+            return None
+        try:
+            return self._verify_token(credential, audience=audience)
+        except Exception:
+            logger.warning(
+                "OIDC token verification failed.",
+                extra={"event_type": "oidc_token_verification_failed"},
+                exc_info=True,
+            )
+            return None
+
+    def _verify_token(self, token: str, *, audience: str | None = None) -> dict[str, object]:
         header = jwt.get_unverified_header(token)
         key_id = header.get("kid")
         if not isinstance(key_id, str) or key_id == "":
@@ -212,7 +251,8 @@ class JWKSOIDCIdentityProvider:
 
         signing_key = jwt.PyJWK.from_dict(jwk, algorithm=algorithm).key
         issuer = _required_setting(self._settings.oidc_issuer, "OIDC_ISSUER")
-        audience = _required_setting(self._settings.oidc_audience, "OIDC_AUDIENCE")
+        if audience is None:
+            audience = _required_setting(self._settings.oidc_audience, "OIDC_AUDIENCE")
         claims = jwt.decode(
             token,
             key=signing_key,

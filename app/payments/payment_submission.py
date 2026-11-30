@@ -4,10 +4,12 @@
 most once, through the existing ``PaymentProviderProtocol`` adapter
 (``DarajaPaymentProvider`` in practice):
 
-1. The caller must be the trusted internal execution service: an OIDC JWKS-verified
-   *application* principal from a trusted issuer whose subject is explicitly allowed.
-   Humans approve payments; they cannot dispatch them. A claim token alone is never
-   permission to dispatch.
+1. The caller must be the trusted internal execution service. Since E3.3c the only
+   accepted proof is a ``VerifiedExecutionIdentity`` that the service's own
+   ``ExecutionAuthenticator`` minted from a verified OIDC JWKS token (app-only, execution
+   audience and role, allowlisted subject) and still verifies. Caller-built identity
+   objects are refused. Humans approve payments; they cannot dispatch them. A claim
+   token alone is never permission to dispatch.
 2. In one locked transaction: load the persisted preparation, lock its claim, require
    this worker to own the claim and the presented token to match it, re-verify the
    attempt, the approval and the canonical payload against the preparation, then
@@ -56,8 +58,11 @@ from app.approvals.postgres_repository import (
     _begin_locked_transaction,
     _verify_payload_integrity,
 )
-from app.approvals.reviewer import normalize_trusted_issuers
-from app.auth.oidc import OperatorIdentity
+from app.auth.execution_identity import (
+    ExecutionAuthenticator,
+    ExecutionPrincipal,
+    VerifiedExecutionIdentity,
+)
 from app.daraja.client import (
     CircuitBreakerOpenError,
     DarajaProviderError,
@@ -203,12 +208,6 @@ class SubmissionResult:
 
 
 @dataclass(frozen=True)
-class _ExecutionPrincipal:
-    issuer: str
-    subject: str
-
-
-@dataclass(frozen=True)
 class _Context:
     preparation: PaymentExecutionPreparationModel
     intent: PaymentIntent
@@ -250,16 +249,14 @@ class PaymentSubmissionService:
         *,
         worker_id: str,
         provider: PaymentProviderProtocol,
-        trusted_execution_issuers: frozenset[str] | set[str] | None,
-        allowed_execution_subjects: frozenset[str] | set[str] | None,
+        execution_authenticator: ExecutionAuthenticator | None,
     ) -> None:
         """Create the service for ``worker_id``, set by trusted internal wiring.
 
         ``worker_id`` must own the claims it dispatches. Execution authority is granted
-        only to OIDC JWKS application principals whose issuer is in
-        ``trusted_execution_issuers`` and whose subject is in
-        ``allowed_execution_subjects``. Both default to nothing, so every dispatch is
-        refused until they are configured explicitly (fail closed).
+        only to identities that ``execution_authenticator`` minted and still verifies.
+        Without an authenticator, or with one that is not fully configured, every
+        dispatch is refused (fail closed).
         """
 
         if not isinstance(worker_id, str) or not worker_id.strip():
@@ -270,10 +267,7 @@ class PaymentSubmissionService:
         self._worker_id = worker_id
         self._provider = provider
         self._attempts = PostgresExecutionEvidenceRepository(session_factory)
-        self._trusted_issuers = normalize_trusted_issuers(trusted_execution_issuers)
-        self._allowed_subjects = frozenset(
-            subject for subject in allowed_execution_subjects or () if subject.strip()
-        )
+        self._authenticator = execution_authenticator
 
     def submit(
         self,
@@ -281,7 +275,7 @@ class PaymentSubmissionService:
         *,
         claim_token: str,
         submission_key: str,
-        executor: OperatorIdentity,
+        executor: VerifiedExecutionIdentity,
     ) -> SubmissionResult:
         """Dispatch the prepared payment at most once, or refuse or report its state."""
 
@@ -336,7 +330,7 @@ class PaymentSubmissionService:
         preparation_id: str,
         claim_token: str,
         submission_key: str,
-        principal: _ExecutionPrincipal,
+        principal: ExecutionPrincipal,
     ) -> DispatchOperationRecord:
         try:
             context = self._validate(session, preparation_id, claim_token)
@@ -466,21 +460,13 @@ class PaymentSubmissionService:
 
     # --- Validation and authority -------------------------------------------------------
 
-    def _authorize(self, executor: object) -> _ExecutionPrincipal | None:
-        if not isinstance(executor, OperatorIdentity):
+    def _authorize(self, executor: object) -> ExecutionPrincipal | None:
+        # Only an identity minted (and still verified) by this service's authenticator
+        # counts. Caller-built OperatorIdentity objects, MCP_AGENT, bare subjects and
+        # claim tokens never do.
+        if self._authenticator is None:
             return None
-        issuer = executor.issuer
-        if (
-            executor.principal_type != EXECUTION_PRINCIPAL_TYPE
-            or executor.authentication_method != EXECUTION_AUTHENTICATION_METHOD
-            or not isinstance(issuer, str)
-            or not issuer.strip()
-            or issuer not in self._trusted_issuers
-            or not executor.subject.strip()
-            or executor.subject not in self._allowed_subjects
-        ):
-            return None
-        return _ExecutionPrincipal(issuer=issuer, subject=executor.subject)
+        return self._authenticator.verify(executor)
 
     def _validate(self, session: Session, preparation_id: str, claim_token: str) -> _Context:
         preparation = session.get(PaymentExecutionPreparationModel, preparation_id)
@@ -552,7 +538,7 @@ def _insert_operation(
     preparation: PaymentExecutionPreparationModel,
     submission_key: str,
     executor_worker: str,
-    principal: _ExecutionPrincipal,
+    principal: ExecutionPrincipal,
 ) -> DispatchOperationRecord:
     operation_id = str(uuid4())
     session.add(
