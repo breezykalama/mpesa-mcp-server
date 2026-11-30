@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
-from alembic import command
 from app.config import get_settings
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
-from tests.integration.postgres_support import alembic_config, disposable_postgres_url
+from tests.integration.postgres_support import (
+    disposable_postgres_url,
+    reset_disposable_schema,
+)
 
 
 @pytest.fixture(scope="module")
@@ -18,10 +20,9 @@ def postgres_url() -> Iterator[str]:
 
     database_url = disposable_postgres_url()
     monkeypatch = pytest.MonkeyPatch()
-    config = alembic_config(database_url, monkeypatch)
     try:
-        command.downgrade(config, "base")
-        command.upgrade(config, "head")
+        # Validated statically and live; the reset runs on the verified connection.
+        reset_disposable_schema(database_url, monkeypatch)
         yield database_url
     finally:
         monkeypatch.undo()

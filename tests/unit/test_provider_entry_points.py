@@ -203,6 +203,7 @@ def test_execution_identity_boundary_is_not_wired_to_any_entry_point() -> None:
         "app/auth/execution_identity.py",
         "app/payments/payment_submission.py",
         "app/payments/execution_orchestration.py",
+        "app/payments/execution_worker.py",
     }
     for directory in SCANNED:
         for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
@@ -232,7 +233,10 @@ def test_execution_orchestrator_is_internal_and_never_dispatches() -> None:
     for directory in SCANNED:
         for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
             relative = path.relative_to(REPOSITORY_ROOT).as_posix()
-            if relative == "app/payments/execution_orchestration.py":
+            if relative in {
+                "app/payments/execution_orchestration.py",
+                "app/payments/execution_worker.py",  # E3.4b.1: its only (unwired) user
+            }:
                 continue
             source = path.read_text(encoding="utf-8")
             assert "PaymentExecutionOrchestrator" not in source, relative
@@ -256,3 +260,48 @@ def test_execution_orchestrator_is_internal_and_never_dispatches() -> None:
             getattr(route, "endpoint", None)
         }:
             assert getattr(call, "__module__", "") != "app.payments.execution_orchestration"
+
+
+def test_execution_worker_is_internal_inactive_and_never_dispatches() -> None:
+    """E3.4b.1: the dry-run worker is built and started by nothing."""
+
+    for directory in SCANNED:
+        for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            if relative == "app/payments/execution_worker.py":
+                continue
+            source = path.read_text(encoding="utf-8")
+            assert "ExecutionWorker" not in source, relative
+            # Bare "execution_worker" is also an existing evidence-source value, so match
+            # the module path instead.
+            assert "payments.execution_worker" not in source, relative
+            assert "import execution_worker" not in source, relative
+
+    source = (REPOSITORY_ROOT / "app/payments/execution_worker.py").read_text(encoding="utf-8")
+    for forbidden in ("payment_submission", "PaymentSubmissionService", "providers", ".submit("):
+        assert forbidden not in source, forbidden
+
+    from app.bootstrap.container import AppContainer
+    from app.payments.execution_worker import ExecutionWorker
+
+    container = AppContainer.mock()
+    assert not any(isinstance(value, ExecutionWorker) for value in vars(container).values())
+    for route in app.routes:
+        for call in _dependency_calls(getattr(route, "dependant", None)) | {
+            getattr(route, "endpoint", None)
+        }:
+            assert getattr(call, "__module__", "") != "app.payments.execution_worker"
+
+
+def test_the_preparation_harness_is_test_only() -> None:
+    """E3.4b.1: real preparation is exercised only by tests, on disposable PostgreSQL."""
+
+    assert (REPOSITORY_ROOT / "tests/integration/preparation_harness.py").is_file()
+    for directory in SCANNED:
+        for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
+            source = path.read_text(encoding="utf-8")
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            assert "preparation_harness" not in source, relative
+            assert "postgres_target" not in source, relative
+            assert "DisposablePreparationHarness" not in source, relative
+            assert "from tests" not in source and "import tests" not in source, relative

@@ -283,7 +283,7 @@ export MPESA_TEST_POSTGRES_URL=postgresql+psycopg://ci_test:ci_test@127.0.0.1:15
 uv run pytest
 ```
 
-Never point it at a database you need: the tests destroy and recreate the schema.
+Never point it at a database you need: the tests destroy and recreate the schema. Before any destructive step, a shared test-only guard (`tests/integration/postgres_target.py`) checks the URL statically and then the live connection that does the work. The URL must name a loopback host, an explicit port and a `_test` database, with no query-string or `PG*` environment overrides. The live connection must report that database name, a non-public server address, and the database comment `mpesa-mcp-server:disposable-test-database`. An empty database is marked automatically (as in CI); a database that already holds tables must be marked once by hand, for example with `psql -c "COMMENT ON DATABASE mpesa_ci_test IS 'mpesa-mcp-server:disposable-test-database'"`.
 
 ## 7. API and MCP Reference
 
@@ -379,7 +379,8 @@ CI uses no repository secrets beyond the default `GITHUB_TOKEN` and never contac
 - Recovery-case opening (`RecoveryCaseService.evaluate_and_open`).
 - Durable payment preparation (E3.1).
 - Controlled provider submission (E3.2). Since E3.4a it also requires its worker ID to be the claim owner derived from the authenticated executor (`execution_owner_id`).
-- Authenticated execution orchestration (E3.4a): `PaymentExecutionOrchestrator` lets an authenticated execution identity prepare an admitted, human-approved payment by calling E3.1 preparation with the owner derived from that identity. It never dispatches, returns the claim token once in a redacting wrapper, and never reissues it.
+- Authenticated execution orchestration (E3.4a): `PaymentExecutionOrchestrator` lets an authenticated execution identity prepare an admitted, human-approved payment by calling E3.1 preparation with the owner derived from that identity. It never dispatches, returns the claim token once in a redacting wrapper, and never reissues it. It is not connected to any runtime worker, route or tool.
+- Execution worker inspection (E3.4b.1): `ExecutionWorker` authenticates as the execution service and inspects one named approval at a time, **read-only**: every eligibility check runs in a `READ ONLY` transaction without row locks, and nothing is reserved or written. It has no operation that prepares, claims, submits or dispatches, and no setting can add one. Durable preparation is exercised only by the test suite, through a test-only harness that verifies it is running against the disposable test database; it is not an application feature.
 
 ### Known gaps in the current increment
 

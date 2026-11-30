@@ -43,7 +43,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.approvals.postgres_repository import ApprovalIntegrityError, _verify_payload_integrity
-from app.auth.execution_identity import ExecutionAuthenticator, execution_owner_id
+from app.auth.execution_identity import (
+    ExecutionAuthenticator,
+    ExecutionPrincipal,
+    execution_owner_id,
+)
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments.execution_preparation import (
     REASONS as PREPARATION_REASONS,
@@ -163,6 +167,57 @@ class PaymentExecutionOrchestrator:
     ) -> OrchestrationResult:
         """Reserve the execution right for ``approval_id``, or refuse. Never dispatches."""
 
+        checked = self._checked_request(approval_id, executor, correlation_id)
+        if isinstance(checked, OrchestrationResult):
+            return checked
+        principal, intent = checked
+        prepared = self._preparations(execution_owner_id(principal)).prepare(
+            approval_id, intent=intent, correlation_id=correlation_id
+        )
+        token = prepared.claim_token if prepared.ready else None
+        result = OrchestrationResult(
+            status=prepared.status,
+            reason=REASONS[prepared.status],
+            prepared=prepared.ready and token is not None,
+            preparation=prepared.preparation,
+            mismatched_fields=prepared.mismatched_fields,
+            claim_token=ExecutionClaimToken(token) if token is not None else None,
+        )
+        return self._log(result, approval_id)
+
+    def inspect(
+        self,
+        approval_id: str,
+        *,
+        executor: object,
+        correlation_id: str | None = None,
+    ) -> OrchestrationResult:
+        """Read-only eligibility for ``approval_id`` (E3.4b.1). Reserves and writes nothing.
+
+        The same authentication and admitted-intent checks as ``prepare``, then E3.1's
+        checks in a read-only transaction without row locks. The best possible result is
+        ``eligible``; ``prepared`` is always ``False`` and no claim token exists.
+        """
+
+        checked = self._checked_request(approval_id, executor, correlation_id)
+        if isinstance(checked, OrchestrationResult):
+            return checked
+        principal, intent = checked
+        assessed = self._preparations(execution_owner_id(principal)).assess(
+            approval_id, intent=intent
+        )
+        result = OrchestrationResult(
+            status=assessed.status,
+            reason=REASONS[assessed.status],
+            prepared=False,
+            preparation=assessed.preparation,
+            mismatched_fields=assessed.mismatched_fields,
+        )
+        return self._log(result, approval_id)
+
+    def _checked_request(
+        self, approval_id: str, executor: object, correlation_id: str | None
+    ) -> tuple[ExecutionPrincipal, PaymentIntent] | OrchestrationResult:
         authenticator = self._authenticator
         if authenticator is None or not authenticator.available:
             return self._log(_refusal("execution_unavailable"), approval_id)
@@ -175,28 +230,17 @@ class PaymentExecutionOrchestrator:
             correlation_id, MAX_CORRELATION_ID_LENGTH
         ):
             return self._log(_refusal("invalid_request"), approval_id)
-
         try:
-            intent = self._admitted_intent(approval_id)
+            return principal, self._admitted_intent(approval_id)
         except _Ineligible as ineligible:
             return self._log(_refusal(ineligible.status), approval_id)
 
-        preparations = PaymentExecutionPreparationService(
+    def _preparations(self, worker_id: str) -> PaymentExecutionPreparationService:
+        return PaymentExecutionPreparationService(
             self._session_factory,
-            worker_id=execution_owner_id(principal),
+            worker_id=worker_id,
             trusted_reviewer_issuers=self._trusted_reviewer_issuers,
         )
-        prepared = preparations.prepare(approval_id, intent=intent, correlation_id=correlation_id)
-        token = prepared.claim_token if prepared.ready else None
-        result = OrchestrationResult(
-            status=prepared.status,
-            reason=REASONS[prepared.status],
-            prepared=prepared.ready and token is not None,
-            preparation=prepared.preparation,
-            mismatched_fields=prepared.mismatched_fields,
-            claim_token=ExecutionClaimToken(token) if token is not None else None,
-        )
-        return self._log(result, approval_id)
 
     def get_preparation(self, approval_id: str) -> PreparationRecord | None:
         """Return the persisted preparation for ``approval_id`` (never its claim token)."""
