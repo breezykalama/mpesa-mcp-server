@@ -1,4 +1,4 @@
-import { CheckCircle2, XCircle } from "lucide-react";
+import { XCircle } from "lucide-react";
 import type { ApprovalRequest } from "../types/operator";
 import { formatDateTime, relativeTime } from "../utils/date";
 import { EmptyState } from "./EmptyState";
@@ -7,7 +7,6 @@ import { SkeletonRows } from "./Skeleton";
 interface ApprovalsPanelProps {
   approvals?: ApprovalRequest[];
   isLoading: boolean;
-  onApprove: (approvalId: string) => void;
   onReject: (approvalId: string) => void;
   isDeciding: boolean;
 }
@@ -16,7 +15,6 @@ export function ApprovalsPanel({
   approvals,
   isLoading,
   isDeciding,
-  onApprove,
   onReject,
 }: ApprovalsPanelProps) {
   if (isLoading) {
@@ -46,15 +44,6 @@ export function ApprovalsPanel({
               </p>
             </div>
             <div className="flex gap-2">
-              <button
-                className="button button-primary"
-                disabled={isDeciding}
-                onClick={() => onApprove(approval.approval_id)}
-                type="button"
-              >
-                <CheckCircle2 className="h-4 w-4" />
-                Approve
-              </button>
               <button
                 className="button button-danger"
                 disabled={isDeciding}

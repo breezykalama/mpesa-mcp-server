@@ -107,7 +107,6 @@ def no_payment_provider(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         (MockDarajaClient, "initiate_stk_push"),
         (RealDarajaClient, "initiate_stk_push"),
         (RealDarajaClient, "query_stk_push_status"),
-        (PaymentService, "execute_approved_payment"),
         (PaymentService, "initiate_stk_push"),
         (PostgresExecutionEvidenceRepository, "record_submission_started"),
         (PostgresExecutionEvidenceRepository, "record_outcome_unknown"),

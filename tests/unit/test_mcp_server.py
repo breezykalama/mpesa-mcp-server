@@ -33,13 +33,13 @@ def test_registered_handler_delegates_to_stk_push_wrapper(monkeypatch: MonkeyPat
 
     def fake_initiate_stk_push_tool(
         input_data: dict[str, Any],
-        payment_service: object,
+        *args: object,
         **kwargs: object,
     ) -> McpToolResponse:
         calls.append(
             {
                 "input_data": input_data,
-                "payment_service": payment_service,
+                "args": args,
                 "kwargs": kwargs,
             }
         )
@@ -60,7 +60,9 @@ def test_registered_handler_delegates_to_stk_push_wrapper(monkeypatch: MonkeyPat
 
     assert response["status"] == "ok"
     assert calls[0]["input_data"]["phone_number"] == "254700000000"
-    assert calls[0]["payment_service"] is dependencies.payment_service
+    # E3.3b: no payment service (or other executing dependency) is handed to the tool.
+    assert calls[0]["args"] == ()
+    assert dependencies.payment_service not in calls[0]["kwargs"].values()
     assert calls[0]["kwargs"]["rate_limiter"] is dependencies.rate_limiter
 
 

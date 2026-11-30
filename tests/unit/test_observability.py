@@ -16,34 +16,24 @@ from tests.unit.test_receipt_service import seed_transaction
 from tests.unit.test_stk_callback_handler import stk_callback_payload
 
 
-def test_metrics_increment_on_stk_push() -> None:
+@pytest.mark.parametrize("amount", [1_000, 10_001], ids=["below-limit", "above-limit"])
+def test_refused_legacy_initiation_records_no_payment_or_approval_metrics(amount: int) -> None:
+    # Replaces the tests in which legacy initiation counted a successful payment or an
+    # approval: since E3.3b it is refused and records neither.
     container = AppContainer.mock()
 
     response = container.payment_service.initiate_stk_push(
         phone_number="254700000000",
-        amount=1_000,
+        amount=amount,
         account_reference="INV-001",
         description="Invoice payment",
     )
 
     metrics = container.metrics_recorder.snapshot()
-    assert response.status == "pending"
-    assert metrics.successful_payment_count == 1
-
-
-def test_metrics_increment_on_approval_required() -> None:
-    container = AppContainer.mock()
-
-    response = container.payment_service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=10_001,
-        account_reference="INV-002",
-        description="Invoice payment",
-    )
-
-    metrics = container.metrics_recorder.snapshot()
-    assert response.status == "approval_required"
-    assert metrics.approval_required_count == 1
+    assert response.status == "payment_initiation_unavailable"
+    assert metrics.successful_payment_count == 0
+    assert metrics.failed_payment_count == 0
+    assert metrics.approval_required_count == 0
 
 
 def test_metrics_increment_on_callback_received() -> None:

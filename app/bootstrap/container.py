@@ -179,14 +179,8 @@ class AppContainer:
             callback_source_verifier=callback_source_verifier,
             receipt_generator=receipt_generator,
             approval_service=approval_service,
-            payment_service=PaymentService(
-                policy=payment_policy,
-                payment_provider=payment_provider,
-                transaction_repository=transaction_repository,
-                audit_logger=audit_logger,
-                approval_service=approval_service,
-                metrics_recorder=metrics_recorder,
-            ),
+            # Contained legacy entry point (E3.3b): holds no provider, never submits.
+            payment_service=PaymentService(),
             transaction_service=TransactionService(
                 policy=payment_policy,
                 payment_provider=payment_provider,

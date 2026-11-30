@@ -26,7 +26,6 @@ from app.observability.tracing import correlation_context
 from app.policy.tool_policy import ToolPolicyEngine
 from app.rate_limit.limiter import RateLimiterProtocol
 from app.reconciliation.service import ReconciliationSummary
-from app.services.payment_service import PaymentResponse
 from app.services.receipt_service import ReceiptServiceResponse
 from app.services.transaction_service import TransactionStatusServiceResponse
 from app.storage.repositories import PendingTransaction
@@ -38,6 +37,19 @@ MCP_AGENT_REQUEST_ORIGIN = "mcp_agent"
 
 AI agents may request payments, but approval decisions are human-only. This module
 intentionally exposes no tool that approves or rejects approval requests.
+"""
+
+PAYMENT_INITIATION_UNAVAILABLE_STATUS = "payment_initiation_unavailable"
+MCP_PAYMENT_INITIATION_UNAVAILABLE_REASON = (
+    "Payment initiation through MCP is unavailable. MCP callers have no authenticated"
+    " requester identity, so durable admission cannot keep one caller's payment intents"
+    " separate from another's. No payment was initiated and no approval was created."
+)
+"""Fail-closed result of both MCP payment tools (E3.3b).
+
+The tools validate their input (and apply tool policy and rate limits) but never call a
+payment service, the durable admission workflow or a provider. They will be connected to
+governed admission only once MCP requests carry an authenticated requester identity.
 """
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -52,22 +64,6 @@ def with_correlation_context(func: Callable[P, R]) -> Callable[P, R]:  # noqa: U
             return func(*args, **kwargs)
 
     return wrapped
-
-
-class InitiateStkPushServiceProtocol(Protocol):
-    """Service contract required by the initiate_stk_push MCP tool."""
-
-    def initiate_stk_push(
-        self,
-        *,
-        phone_number: str | None,
-        amount: int | None,
-        account_reference: str,
-        description: str,
-        idempotency_key: str | None = None,
-        request_origin: str = "unspecified",
-    ) -> PaymentResponse:
-        """Initiate an STK push payment."""
 
 
 class CheckTransactionStatusServiceProtocol(Protocol):
@@ -105,7 +101,6 @@ class ReconciliationServiceProtocol(Protocol):
 @with_correlation_context
 def initiate_stk_push_tool(
     input_data: InitiateStkPushInput | dict[str, Any],
-    payment_service: InitiateStkPushServiceProtocol,
     *,
     rate_limiter: RateLimiterProtocol | None = None,
     rate_limit_enabled: bool = False,
@@ -113,10 +108,11 @@ def initiate_stk_push_tool(
     rate_limit_max_requests: int = 5,
     tool_policy: ToolPolicyEngine | None = None,
 ) -> McpToolResponse:
-    """Validate MCP input and delegate payment initiation to the payment service.
+    """Validate MCP input, then refuse: MCP payment initiation is unavailable (E3.3b).
 
-    The public MCP tool remains M-Pesa-first for compatibility. The service layer
-    delegates to the configured payment provider, which can be Daraja or another rail.
+    The tool never reaches a payment service, the durable admission workflow or a
+    payment provider, for any amount or idempotency key. See
+    ``MCP_PAYMENT_INITIATION_UNAVAILABLE_REASON``.
     """
 
     policy_response = _check_tool_policy("initiate_stk_push", tool_policy)
@@ -145,32 +141,17 @@ def initiate_stk_push_tool(
         _log_tool_event("initiate_stk_push", "mcp_tool_rate_limited", status="rate_limited")
         return rate_limit_response
 
-    _log_tool_event("initiate_stk_push", "mcp_tool_delegated")
-    payment_response = payment_service.initiate_stk_push(
-        phone_number=tool_input.phone_number,
-        amount=tool_input.amount,
-        account_reference=tool_input.account_reference,
-        description=tool_input.description,
-        idempotency_key=tool_input.idempotency_key,
-        request_origin=MCP_AGENT_REQUEST_ORIGIN,
+    _log_tool_event(
+        "initiate_stk_push",
+        "mcp_tool_payment_initiation_unavailable",
+        status=PAYMENT_INITIATION_UNAVAILABLE_STATUS,
     )
-
-    return McpToolResponse(
-        status=payment_response.status,
-        allowed=payment_response.allowed,
-        reason=payment_response.reason,
-        requires_approval=payment_response.requires_approval,
-        data=payment_response.model_dump(
-            exclude={"status", "allowed", "reason", "requires_approval"},
-            exclude_none=True,
-        ),
-    )
+    return _payment_initiation_unavailable()
 
 
 @with_correlation_context
 def initiate_payment_tool(
     input_data: InitiatePaymentInput | dict[str, Any],
-    payment_service: InitiateStkPushServiceProtocol,
     *,
     rate_limiter: RateLimiterProtocol | None = None,
     rate_limit_enabled: bool = False,
@@ -178,7 +159,11 @@ def initiate_payment_tool(
     rate_limit_max_requests: int = 5,
     tool_policy: ToolPolicyEngine | None = None,
 ) -> McpToolResponse:
-    """Validate MCP input and delegate generic payment initiation to the service."""
+    """Validate MCP input, then refuse: MCP payment initiation is unavailable (E3.3b).
+
+    Like ``initiate_stk_push_tool``, it never reaches a payment service, admission or a
+    payment provider.
+    """
 
     policy_response = _check_tool_policy("initiate_payment", tool_policy)
     if policy_response is not None:
@@ -206,25 +191,20 @@ def initiate_payment_tool(
         _log_tool_event("initiate_payment", "mcp_tool_rate_limited", status="rate_limited")
         return rate_limit_response
 
-    _log_tool_event("initiate_payment", "mcp_tool_delegated")
-    payment_response = payment_service.initiate_stk_push(
-        phone_number=tool_input.phone_number,
-        amount=tool_input.amount,
-        account_reference=tool_input.account_reference,
-        description=tool_input.description,
-        idempotency_key=tool_input.idempotency_key,
-        request_origin=MCP_AGENT_REQUEST_ORIGIN,
+    _log_tool_event(
+        "initiate_payment",
+        "mcp_tool_payment_initiation_unavailable",
+        status=PAYMENT_INITIATION_UNAVAILABLE_STATUS,
     )
+    return _payment_initiation_unavailable()
 
+
+def _payment_initiation_unavailable() -> McpToolResponse:
     return McpToolResponse(
-        status=payment_response.status,
-        allowed=payment_response.allowed,
-        reason=payment_response.reason,
-        requires_approval=payment_response.requires_approval,
-        data=payment_response.model_dump(
-            exclude={"status", "allowed", "reason", "requires_approval"},
-            exclude_none=True,
-        ),
+        status=PAYMENT_INITIATION_UNAVAILABLE_STATUS,
+        allowed=False,
+        reason=MCP_PAYMENT_INITIATION_UNAVAILABLE_REASON,
+        requires_approval=True,
     )
 
 

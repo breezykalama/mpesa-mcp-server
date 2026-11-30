@@ -140,7 +140,6 @@ def no_live_payment_path(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("the live payment service must not be used")
 
     monkeypatch.setattr(PaymentService, "initiate_stk_push", forbidden)
-    monkeypatch.setattr(PaymentService, "execute_approved_payment", forbidden)
 
 
 @pytest.fixture

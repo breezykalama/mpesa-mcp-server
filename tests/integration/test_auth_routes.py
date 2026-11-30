@@ -71,7 +71,7 @@ def test_viewer_cannot_approve() -> None:
     assert container.transaction_repository.list_transactions() == []
 
 
-def test_approver_can_approve_and_reject() -> None:
+def test_approver_can_reject_and_approve_is_retired() -> None:
     container = build_auth_container()
     approval_to_approve = create_pending_approval(container)
     approval_to_reject = create_pending_approval(container)
@@ -89,10 +89,11 @@ def test_approver_can_approve_and_reject() -> None:
         token=APPROVER_TOKEN,
     )
 
-    assert approve_response.status_code == 200
-    assert approve_response.json()["status"] == "approved"
+    assert approve_response.status_code == 410
+    assert approve_response.json()["status"] == "legacy_approval_retired"
     assert reject_response.status_code == 200
     assert reject_response.json()["status"] == "rejected"
+    assert container.transaction_repository.list_transactions() == []
 
 
 def test_approver_cannot_run_admin_reconciliation() -> None:
@@ -137,8 +138,8 @@ def test_admin_can_do_everything() -> None:
     assert transactions_response.status_code == 200
     assert reconciliation_response.status_code == 200
     assert reconciliation_response.json()["summary"]["status"] == "ok"
-    assert approval_response.status_code == 200
-    assert approval_response.json()["status"] == "approved"
+    assert approval_response.status_code == 410
+    assert approval_response.json()["status"] == "legacy_approval_retired"
 
 
 def test_shared_static_tokens_cannot_satisfy_multi_reviewer_approval() -> None:
@@ -167,9 +168,8 @@ def test_shared_static_tokens_cannot_satisfy_multi_reviewer_approval() -> None:
     )
 
     for response in (first_response, duplicate_response, second_response):
-        assert response.status_code == 403
-        assert response.json()["status"] == "reviewer_not_authorized"
-        assert response.json()["approval"] is None
+        assert response.status_code == 410
+        assert response.json()["status"] == "legacy_approval_retired"
     approval = container.approval_service.get_approval_request(approval_id)
     assert approval is not None
     assert approval.status == "pending"
@@ -256,16 +256,21 @@ def seed_transaction(container: AppContainer) -> str:
 
 
 def create_pending_approval(container: AppContainer, *, amount: int = 10_001) -> str:
-    response = container.payment_service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=amount,
-        account_reference="INV-AUTH-APPROVAL-001",
-        description="Auth approval route test payment",
-        idempotency_key=f"auth-approval-{len(container.audit_logger.events)}",
-    )
+    """Create a legacy in-memory request directly (MCP no longer creates them)."""
 
-    assert response.approval_id is not None
-    return response.approval_id
+    approval = container.approval_service.create_approval_request(
+        action="initiate_stk_push",
+        payload={
+            "phone_number": "254700000000",
+            "amount": amount,
+            "account_reference": "INV-AUTH-APPROVAL-001",
+            "description": "Auth approval route test payment",
+            "idempotency_key": f"auth-approval-{len(container.audit_logger.events)}",
+        },
+        reason="Legacy in-memory approval",
+        request_origin="mcp_agent",
+    )
+    return approval.approval_id
 
 
 def request_with_container(

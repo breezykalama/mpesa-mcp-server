@@ -1,234 +1,157 @@
-"""Tests for MCP tool wrappers."""
+"""Tests for MCP tool wrappers.
+
+Since E3.3b both MCP payment tools fail closed with ``payment_initiation_unavailable``:
+MCP callers have no authenticated requester identity, so durable admission cannot keep
+their intent keys apart, and the tools reach no payment service, admission workflow or
+provider. The former delegation tests are replaced by their containment counterparts;
+input validation and tool-policy tests are unchanged in substance.
+"""
 
 from __future__ import annotations
 
-from app.approvals.repository import InMemoryApprovalRepository
-from app.approvals.service import ApprovalService
-from app.audit.logger import InMemoryAuditLogger
+from typing import Any
+
+import pytest
 from app.bootstrap.container import AppContainer
 from app.config import Settings
 from app.daraja.client import MockDarajaClient
-from app.mcp.tools import initiate_payment_tool, initiate_stk_push_tool
-from app.observability.metrics import InMemoryMetricsRecorder
-from app.payments.providers import DarajaPaymentProvider
+from app.mcp.tools import (
+    MCP_PAYMENT_INITIATION_UNAVAILABLE_REASON,
+    PAYMENT_INITIATION_UNAVAILABLE_STATUS,
+    initiate_payment_tool,
+    initiate_stk_push_tool,
+)
+from app.payments.providers import AirtelMoneyMockProvider, DarajaPaymentProvider
 from app.policy.tool_policy import ToolPolicyEngine
-from app.safety.policy import PaymentPolicy
-from app.services.payment_service import PaymentResponse, PaymentService
-from app.storage.repositories import InMemoryTransactionRepository
+from app.services.payment_service import PaymentService
+
+TOOLS = {"initiate_stk_push": initiate_stk_push_tool, "initiate_payment": initiate_payment_tool}
 
 
-class RecordingPaymentService:
-    """Payment service test double that records delegation."""
+@pytest.fixture(autouse=True)
+def forbid_provider_and_service(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Fail on any provider submission or legacy service call during these tests."""
 
-    def __init__(self) -> None:
-        self.called = False
-        self.phone_number: str | None = None
-        self.amount: int | None = None
-        self.account_reference: str | None = None
-        self.description: str | None = None
-        self.idempotency_key: str | None = None
-        self.request_origin: str | None = None
+    calls: list[str] = []
 
-    def initiate_stk_push(
-        self,
-        *,
-        phone_number: str | None,
-        amount: int | None,
-        account_reference: str,
-        description: str,
-        idempotency_key: str | None = None,
-        request_origin: str = "unspecified",
-    ) -> PaymentResponse:
-        self.called = True
-        self.request_origin = request_origin
-        self.phone_number = phone_number
-        self.amount = amount
-        self.account_reference = account_reference
-        self.description = description
-        self.idempotency_key = idempotency_key
-        return PaymentResponse(
-            status="pending",
-            allowed=True,
-            reason="Delegated.",
-            transaction_id="txn_123",
-        )
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        calls.append("called")
+        raise AssertionError("unexpected payment submission or service call")
+
+    monkeypatch.setattr(DarajaPaymentProvider, "initiate_payment", forbidden)
+    monkeypatch.setattr(AirtelMoneyMockProvider, "initiate_payment", forbidden)
+    monkeypatch.setattr(MockDarajaClient, "initiate_stk_push", forbidden)
+    monkeypatch.setattr(PaymentService, "initiate_stk_push", forbidden)
+    return calls
 
 
-def build_payment_service(max_stk_amount: int = 10_000) -> PaymentService:
-    return PaymentService(
-        policy=PaymentPolicy(max_stk_amount=max_stk_amount),
-        payment_provider=DarajaPaymentProvider(MockDarajaClient()),
-        transaction_repository=InMemoryTransactionRepository(),
-        audit_logger=InMemoryAuditLogger(),
-        approval_service=ApprovalService(approval_repository=InMemoryApprovalRepository()),
-        metrics_recorder=InMemoryMetricsRecorder(),
-    )
+def _input(**overrides: Any) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        "phone_number": "254700000000",
+        "amount": 1_000,
+        "account_reference": "INV-001",
+        "description": "Invoice payment",
+    }
+    values.update(overrides)
+    return values
 
 
-def test_successful_stk_push_response() -> None:
-    response = initiate_stk_push_tool(
-        {
-            "phone_number": "254700000000",
-            "amount": 1_000,
-            "account_reference": "INV-001",
-            "description": "Invoice payment",
-        },
-        build_payment_service(),
-    )
-
-    assert response.status == "pending"
-    assert response.allowed is True
-    assert response.data["transaction_id"] is not None
-    assert response.data["checkout_request_id"] is not None
+def _assert_unavailable(response: Any) -> None:
+    assert response.status == PAYMENT_INITIATION_UNAVAILABLE_STATUS
+    assert response.allowed is False
+    assert response.requires_approval is True
+    assert response.reason == MCP_PAYMENT_INITIATION_UNAVAILABLE_REASON
+    assert response.data == {}
+    assert response.errors == []
 
 
-def test_generic_payment_tool_works_with_daraja() -> None:
+# --- Replaces: successful, approval-required and delegation tests ------------------------
+
+
+@pytest.mark.parametrize("tool", list(TOOLS))
+@pytest.mark.parametrize(
+    "amount", [1, 9_999, 10_000, 10_001, 50_001], ids=["1", "below", "at", "above", "high"]
+)
+@pytest.mark.parametrize("idempotency_key", [None, "mcp-key"], ids=["no-key", "key"])
+def test_payment_tools_fail_closed_at_every_amount(
+    tool: str, amount: int, idempotency_key: str | None, forbid_provider_and_service: list[str]
+) -> None:
     container = AppContainer.mock()
 
-    response = initiate_payment_tool(
-        {
-            "phone_number": "254700000000",
-            "amount": 1_000,
-            "account_reference": "INV-GENERIC-001",
-            "description": "Invoice payment",
-        },
-        container.payment_service,
-    )
+    response = TOOLS[tool](_input(amount=amount, idempotency_key=idempotency_key))
 
-    assert response.status == "pending"
-    assert response.allowed is True
-    transaction = container.transaction_repository.get_transaction(
-        response.data["transaction_id"]
-    )
-    assert transaction is not None
-    assert transaction.provider == "daraja"
-    assert transaction.rail == "mpesa"
+    _assert_unavailable(response)
+    assert forbid_provider_and_service == []
+    assert container.transaction_repository.list_transactions() == []
 
 
-def test_generic_payment_tool_works_with_airtel_mock() -> None:
+@pytest.mark.parametrize("tool", list(TOOLS))
+def test_repeated_and_replayed_requests_never_submit(
+    tool: str, forbid_provider_and_service: list[str]
+) -> None:
+    responses = [TOOLS[tool](_input(idempotency_key="replayed-key")) for _ in range(3)]
+
+    for response in responses:
+        _assert_unavailable(response)
+    assert forbid_provider_and_service == []
+
+
+@pytest.mark.parametrize(
+    "payment_provider", ["daraja", "airtel_mock"], ids=["daraja", "airtel-mock"]
+)
+def test_generic_payment_tool_fails_closed_for_every_provider(
+    payment_provider: str, forbid_provider_and_service: list[str]
+) -> None:
     container = AppContainer.mock(
         settings=Settings(
             database_url="postgresql+asyncpg://user:pass@localhost:5432/test",
-            payment_provider="airtel_mock",
+            payment_provider=payment_provider,
         )
     )
 
-    response = initiate_payment_tool(
-        {
-            "phone_number": "254700000000",
-            "amount": 1_000,
-            "account_reference": "INV-AIRTEL-GENERIC-001",
-            "description": "Invoice payment",
-        },
-        container.payment_service,
-    )
+    response = initiate_payment_tool(_input(account_reference="INV-GENERIC-001"))
 
-    assert response.status == "pending"
-    assert response.allowed is True
-    transaction = container.transaction_repository.get_transaction(
-        response.data["transaction_id"]
-    )
-    assert transaction is not None
-    assert transaction.provider == "airtel"
-    assert transaction.rail == "airtel_money"
+    _assert_unavailable(response)
+    assert container.transaction_repository.list_transactions() == []
+    assert forbid_provider_and_service == []
 
 
-def test_approval_required_response() -> None:
-    response = initiate_stk_push_tool(
-        {
-            "phone_number": "254700000000",
-            "amount": 10_001,
-            "account_reference": "INV-002",
-            "description": "Invoice payment",
-        },
-        build_payment_service(max_stk_amount=10_000),
-    )
-
-    assert response.status == "approval_required"
-    assert response.allowed is False
-    assert response.requires_approval is True
-    assert response.data["approval_id"] is not None
+def test_tools_accept_no_payment_service_argument() -> None:
+    for tool in TOOLS.values():
+        with pytest.raises(TypeError):
+            tool(_input(), AppContainer.mock().payment_service)  # type: ignore[misc, arg-type]
 
 
-def test_invalid_input_handled_cleanly() -> None:
-    service = RecordingPaymentService()
+# --- Kept: input validation and tool policy run before the refusal ---------------------
 
-    response = initiate_stk_push_tool(
-        {
-            "amount": 1_000,
-            "account_reference": "INV-003",
-            "description": "Invoice payment",
-        },
-        service,
+
+@pytest.mark.parametrize("tool", list(TOOLS))
+def test_invalid_input_handled_cleanly(tool: str) -> None:
+    response = TOOLS[tool](
+        {"amount": 1_000, "account_reference": "INV-003", "description": "Invoice payment"}
     )
 
     assert response.status == "invalid_input"
     assert response.allowed is False
     assert response.errors != []
-    assert service.called is False
-
-
-def test_tool_delegates_to_payment_service() -> None:
-    service = RecordingPaymentService()
-
-    response = initiate_stk_push_tool(
-        {
-            "phone_number": "254700000000",
-            "amount": 1_000,
-            "account_reference": "INV-004",
-            "description": "Invoice payment",
-            "idempotency_key": "mcp-key",
-        },
-        service,
-    )
-
-    assert service.called is True
-    assert service.phone_number == "254700000000"
-    assert service.amount == 1_000
-    assert service.account_reference == "INV-004"
-    assert service.description == "Invoice payment"
-    assert service.idempotency_key == "mcp-key"
-    assert response.status == "pending"
 
 
 def test_blocked_tool_denied_by_policy() -> None:
-    service = RecordingPaymentService()
     policy = ToolPolicyEngine(blocked_tools={"initiate_stk_push"})
 
-    response = initiate_stk_push_tool(
-        {
-            "phone_number": "254700000000",
-            "amount": 1_000,
-            "account_reference": "INV-005",
-            "description": "Invoice payment",
-        },
-        service,
-        tool_policy=policy,
-    )
+    response = initiate_stk_push_tool(_input(account_reference="INV-005"), tool_policy=policy)
 
     assert response.status == "blocked"
     assert response.allowed is False
     assert response.reason == "Tool disabled by policy"
-    assert service.called is False
 
 
 def test_approval_required_tool_returns_policy_approval_required() -> None:
-    service = RecordingPaymentService()
     policy = ToolPolicyEngine(approval_required_tools={"initiate_stk_push"})
 
-    response = initiate_stk_push_tool(
-        {
-            "phone_number": "254700000000",
-            "amount": 1_000,
-            "account_reference": "INV-006",
-            "description": "Invoice payment",
-        },
-        service,
-        tool_policy=policy,
-    )
+    response = initiate_stk_push_tool(_input(account_reference="INV-006"), tool_policy=policy)
 
     assert response.status == "approval_required"
     assert response.allowed is False
     assert response.requires_approval is True
     assert response.reason == "Tool requires approval by policy"
-    assert service.called is False

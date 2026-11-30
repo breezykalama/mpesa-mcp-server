@@ -42,7 +42,9 @@ def test_get_approval_by_id() -> None:
     assert body["payload"]["amount"] == 10_001
 
 
-def test_approve_executes_payment() -> None:
+def test_approve_is_retired_and_never_executes_a_payment() -> None:
+    # Replaces test_approve_executes_payment: the legacy route used to approve and then
+    # submit the payment. Since E3.3b it fails closed and changes nothing.
     container = build_approval_container()
     approval_id = create_pending_approval(container)
 
@@ -52,14 +54,15 @@ def test_approve_executes_payment() -> None:
         f"/approvals/{approval_id}/approve",
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 410
     body = response.json()
-    assert body["status"] == "approved"
-    assert body["approval"]["approval_id"] == approval_id
-    assert body["approval"]["status"] == "approved"
-    assert body["payment"]["status"] == "pending"
-    assert body["payment"]["checkout_request_id"].startswith("ws_CO_")
-    assert len(container.transaction_repository.list_transactions()) == 1
+    assert body["status"] == "legacy_approval_retired"
+    assert body["allowed"] is False
+    assert body["payment_execution"] == "not_performed"
+    approval = container.approval_service.get_approval_request(approval_id)
+    assert approval is not None and approval.status == "pending"
+    assert approval.reviewer_ids == []
+    assert container.transaction_repository.list_transactions() == []
 
 
 def test_reject_blocks_execution() -> None:
@@ -79,9 +82,8 @@ def test_reject_blocks_execution() -> None:
 
     assert reject_response.status_code == 200
     assert reject_response.json()["status"] == "rejected"
-    assert approve_response.status_code == 200
-    assert approve_response.json()["status"] == "blocked"
-    assert approve_response.json()["approval"]["status"] == "rejected"
+    assert approve_response.status_code == 410
+    assert approve_response.json()["status"] == "legacy_approval_retired"
     assert container.transaction_repository.list_transactions() == []
 
 
@@ -102,8 +104,9 @@ def test_missing_approval_returns_404() -> None:
 
     assert get_response.status_code == 404
     assert get_response.json()["status"] == "not_found"
-    assert approve_response.status_code == 404
-    assert approve_response.json()["status"] == "not_found"
+    # The retired approve route never looks the request up, so it reveals nothing.
+    assert approve_response.status_code == 410
+    assert approve_response.json()["status"] == "legacy_approval_retired"
     assert reject_response.status_code == 404
     assert reject_response.json()["status"] == "not_found"
 
@@ -164,16 +167,21 @@ def build_approval_container(
 
 
 def create_pending_approval(container: AppContainer) -> str:
-    response = container.payment_service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=10_001,
-        account_reference="INV-APPROVAL-001",
-        description="Approval route test payment",
-        idempotency_key=f"approval-route-{len(container.audit_logger.events)}",
-    )
+    """Create a legacy in-memory request directly (MCP no longer creates them)."""
 
-    assert response.approval_id is not None
-    return response.approval_id
+    approval = container.approval_service.create_approval_request(
+        action="initiate_stk_push",
+        payload={
+            "phone_number": "254700000000",
+            "amount": 10_001,
+            "account_reference": "INV-APPROVAL-001",
+            "description": "Approval route test payment",
+            "idempotency_key": f"approval-route-{len(container.audit_logger.events)}",
+        },
+        reason="Legacy in-memory approval",
+        request_origin="mcp_agent",
+    )
+    return approval.approval_id
 
 
 def request_with_container(

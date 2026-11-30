@@ -63,6 +63,8 @@ def create_tool_handlers(container: AppContainer) -> dict[str, ToolHandler]:
         description: str,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        # Fails closed: MCP payment initiation is unavailable (E3.3b). No payment
+        # service, admission workflow or provider is reachable from this tool.
         response = initiate_stk_push_tool(
             {
                 "phone_number": phone_number,
@@ -71,7 +73,6 @@ def create_tool_handlers(container: AppContainer) -> dict[str, ToolHandler]:
                 "description": description,
                 "idempotency_key": idempotency_key,
             },
-            container.payment_service,
             rate_limiter=container.rate_limiter,
             rate_limit_enabled=container.settings.rate_limit_enabled,
             rate_limit_window_seconds=container.settings.rate_limit_window_seconds,
@@ -99,6 +100,8 @@ def create_tool_handlers(container: AppContainer) -> dict[str, ToolHandler]:
         description: str,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        # Fails closed: MCP payment initiation is unavailable (E3.3b). No payment
+        # service, admission workflow or provider is reachable from this tool.
         response = initiate_payment_tool(
             {
                 "phone_number": phone_number,
@@ -107,7 +110,6 @@ def create_tool_handlers(container: AppContainer) -> dict[str, ToolHandler]:
                 "description": description,
                 "idempotency_key": idempotency_key,
             },
-            container.payment_service,
             rate_limiter=container.rate_limiter,
             rate_limit_enabled=container.settings.rate_limit_enabled,
             rate_limit_window_seconds=container.settings.rate_limit_window_seconds,

@@ -61,10 +61,6 @@ export async function fetchPendingApprovals(): Promise<ApprovalRequest[]> {
   return response.data.approvals;
 }
 
-export async function approvePaymentRequest(approvalId: string): Promise<void> {
-  await api.post(`/approvals/${approvalId}/approve`);
-}
-
 export async function rejectPaymentRequest(approvalId: string): Promise<void> {
   await api.post(`/approvals/${approvalId}/reject`);
 }

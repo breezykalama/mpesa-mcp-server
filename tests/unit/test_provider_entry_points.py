@@ -1,33 +1,34 @@
-"""Inventory of every code path that can reach payment-provider submission (E3.3a).
+"""Inventory of every code path that can reach payment-provider submission.
 
 Payment submission happens only in ``PaymentProviderProtocol.initiate_payment``, which
 ``DarajaPaymentProvider`` turns into ``DarajaClientProtocol.initiate_stk_push``. This
-test pins every call site that can reach it, and every HTTP route that depends on the
-legacy ``PaymentService``. Adding, removing or moving a provider-reaching path fails
-the test, so the E3.3b cutover cannot overlook one. Update ``EXPECTED_CALL_SITES`` only
-together with a deliberate review of the new path.
+test pins every call site that can reach it. Adding, removing or moving a
+provider-reaching path fails the test, so a new path cannot appear unreviewed. Update
+``EXPECTED_CALL_SITES`` only together with a deliberate review of the new path.
 
-Current legacy paths (to be replaced by governed admission, preparation and controlled
-submission in E3.3b):
+Before E3.3b (the E3.3a baseline) the legacy paths were:
 
-* MCP ``initiate_stk_push`` / ``initiate_payment`` -> ``PaymentService.initiate_stk_push``.
-  At or below ``MAX_STK_AMOUNT`` this calls the provider directly with no approval.
+* MCP ``initiate_stk_push`` / ``initiate_payment`` -> ``PaymentService.initiate_stk_push``,
+  which called the provider directly at or below ``MAX_STK_AMOUNT`` with no approval;
 * ``POST /approvals/{approval_id}/approve`` -> ``PaymentService.execute_approved_payment``,
-  which calls the provider once the in-memory approval reaches quorum.
+  which called the provider once the in-memory approval reached quorum.
 
-The isolated governed path is ``PaymentSubmissionService._call_provider`` (E3.2), which
-no route, tool or container field reaches.
+E3.3b removed both. What remains is the provider adapter itself and the isolated E3.2
+governed submission (``PaymentSubmissionService._call_provider``), which no route, MCP
+tool, container field or worker reaches.
 """
 
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
-from app.approvals.routes import get_payment_service
 from app.main import app
 from app.mcp.server import create_tool_handlers
+from app.payments.payment_submission import PaymentSubmissionService
 from app.policy.tool_policy import AGENT_FORBIDDEN_TOOLS, CURRENT_MCP_TOOLS
+from app.services.payment_service import PaymentService
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 SCANNED = ("app", "scripts")
@@ -36,13 +37,13 @@ PROVIDER_REACHING_CALLS = frozenset(
         # The provider submission method and its Daraja implementation.
         "initiate_payment",
         "initiate_stk_push",
-        # Legacy PaymentService paths into it.
+        # Retired legacy PaymentService paths into it (must never reappear).
         "execute_approved_payment",
         "_execute_stk_push",
         "_execute_approved_stk_push",
-        # MCP tool wrappers delegating to PaymentService.initiate_stk_push.
-        "initiate_stk_push_tool",
-        "initiate_payment_tool",
+        # The isolated E3.2 governed submission and its entry point.
+        "submit",
+        "_call_provider",
     }
 )
 
@@ -54,41 +55,29 @@ EXPECTED_CALL_SITES = frozenset(
             "DarajaPaymentProvider.initiate_payment",
             "initiate_stk_push",
         ),
-        # Legacy PaymentService: the only live caller of the provider.
-        ("app/services/payment_service.py", "PaymentService._execute_stk_push", "initiate_payment"),
-        (
-            "app/services/payment_service.py",
-            "PaymentService.initiate_stk_push",
-            "_execute_stk_push",
-        ),
-        (
-            "app/services/payment_service.py",
-            "PaymentService._execute_approved_stk_push",
-            "_execute_stk_push",
-        ),
-        (
-            "app/services/payment_service.py",
-            "PaymentService._execute_approved_payment_locked",
-            "_execute_approved_stk_push",
-        ),
-        # HTTP: in-memory approval decision that executes the payment.
-        ("app/approvals/routes.py", "approve_payment_request", "execute_approved_payment"),
-        # MCP tools.
-        ("app/mcp/tools.py", "initiate_stk_push_tool", "initiate_stk_push"),
-        ("app/mcp/tools.py", "initiate_payment_tool", "initiate_stk_push"),
-        ("app/mcp/server.py", "create_tool_handlers.initiate_stk_push", "initiate_stk_push_tool"),
-        ("app/mcp/server.py", "create_tool_handlers.initiate_payment", "initiate_payment_tool"),
         # E3.2 governed submission (isolated; unreachable from routes, tools or wiring).
         (
             "app/payments/payment_submission.py",
             "PaymentSubmissionService._call_provider",
             "initiate_payment",
         ),
-        # Mock-mode smoke demo script (in-memory container, mock Daraja client).
-        ("scripts/smoke_mcp_tools.py", "run_legacy_mpesa_flow", "initiate_stk_push_tool"),
-        ("scripts/smoke_mcp_tools.py", "run_generic_payment_flow", "initiate_payment_tool"),
+        (
+            "app/payments/payment_submission.py",
+            "PaymentSubmissionService._dispatch",
+            "_call_provider",
+        ),
     }
 )
+
+RETIRED_CALL_SITES = frozenset(
+    {
+        ("app/services/payment_service.py", "PaymentService._execute_stk_push", "initiate_payment"),
+        ("app/approvals/routes.py", "approve_payment_request", "execute_approved_payment"),
+        ("app/mcp/tools.py", "initiate_stk_push_tool", "initiate_stk_push"),
+        ("app/mcp/tools.py", "initiate_payment_tool", "initiate_stk_push"),
+    }
+)
+"""E3.3a baseline paths that E3.3b removed; asserted absent."""
 
 
 class _CallSites(ast.NodeVisitor):
@@ -133,29 +122,75 @@ def test_every_provider_reaching_call_site_is_inventoried() -> None:
 
     assert found - EXPECTED_CALL_SITES == set(), "new provider-reaching path; review it"
     assert EXPECTED_CALL_SITES - found == set(), "inventoried path moved or was removed"
+    assert found.isdisjoint(RETIRED_CALL_SITES)
 
 
-def _depends_on(dependant: object, target: object) -> bool:
-    for dependency in getattr(dependant, "dependencies", ()):
-        if dependency.call is target or _depends_on(dependency, target):
-            return True
-    return False
+def test_only_the_isolated_submission_service_calls_the_provider() -> None:
+    callers = {(path, scope) for path, scope, name in _call_sites() if name == "initiate_payment"}
 
-
-def test_only_the_legacy_approval_route_reaches_the_payment_service() -> None:
-    reaching = {
-        (method, getattr(route, "path", ""))
-        for route in app.routes
-        if _depends_on(getattr(route, "dependant", None), get_payment_service)
-        for method in getattr(route, "methods", ()) or ()
+    assert callers == {
+        ("app/payments/payment_submission.py", "PaymentSubmissionService._call_provider")
     }
 
-    assert reaching == {("POST", "/approvals/{approval_id}/approve")}
+
+def test_submission_service_is_not_reachable_from_wiring_routes_or_tools() -> None:
+    for directory in SCANNED:
+        for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            if relative == "app/payments/payment_submission.py":
+                continue
+            source = path.read_text(encoding="utf-8")
+            assert "PaymentSubmissionService" not in source, relative
+            assert "payment_submission" not in source, relative
 
 
-def test_only_the_two_payment_tools_reach_the_payment_service() -> None:
+def test_legacy_payment_service_holds_no_provider() -> None:
+    service = PaymentService()
+    source = (REPOSITORY_ROOT / "app/services/payment_service.py").read_text(encoding="utf-8")
+
+    assert not any(hasattr(value, "initiate_payment") for value in vars(service).values())
+    assert not hasattr(service, "execute_approved_payment")
+    assert "payment_provider" not in source and "initiate_payment" not in source
+
+
+def _dependency_calls(dependant: object) -> set[object]:
+    calls: set[object] = set()
+    for dependency in getattr(dependant, "dependencies", ()):
+        calls.add(dependency.call)
+        calls |= _dependency_calls(dependency)
+    return calls
+
+
+def test_no_http_route_depends_on_a_payment_executing_service() -> None:
+    executing = (PaymentService, PaymentSubmissionService)
+    for route in app.routes:
+        dependant = getattr(route, "dependant", None)
+        for call in _dependency_calls(dependant) | {getattr(route, "endpoint", None)}:
+            returned = getattr(call, "__annotations__", {}).get("return")
+            assert not (isinstance(returned, type) and issubclass(returned, executing)), (
+                getattr(route, "path", ""),
+                call,
+            )
+            name = getattr(call, "__name__", "")
+            assert name not in {"get_payment_service", "get_payment_provider"}, name
+
+
+def test_payment_tools_are_registered_but_reach_no_payment_service() -> None:
     payment_tools = {"initiate_stk_push", "initiate_payment"}
+    tools_source = (REPOSITORY_ROOT / "app/mcp/tools.py").read_text(encoding="utf-8")
+    server_source = (REPOSITORY_ROOT / "app/mcp/server.py").read_text(encoding="utf-8")
 
     assert payment_tools <= CURRENT_MCP_TOOLS
     assert payment_tools.isdisjoint(AGENT_FORBIDDEN_TOOLS)
     assert payment_tools <= set(create_tool_handlers.__code__.co_varnames)
+    assert "payment_service" not in tools_source
+    assert "payment_service" not in server_source
+    for source in (tools_source, server_source):
+        assert "PaymentAdmissionService" not in source and "payment_admission" not in source
+
+
+def test_dashboard_never_calls_the_retired_legacy_approve_route() -> None:
+    legacy_approve = re.compile(r"/approvals/\$\{[^}]+\}/approve")
+    for path in (REPOSITORY_ROOT / "frontend" / "src").rglob("*.ts*"):
+        source = path.read_text(encoding="utf-8")
+        assert not legacy_approve.search(source), path.relative_to(REPOSITORY_ROOT)
