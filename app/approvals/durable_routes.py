@@ -36,6 +36,7 @@ from app.approvals.postgres_repository import (
     ApprovalRequestNotFoundError,
     DecisionOutcome,
     DuplicateReviewerDecisionError,
+    RequesterSelfApprovalError,
 )
 from app.approvals.reviewer import ReviewerNotEligibleError
 from app.auth.security import OperatorPrincipal, require_approver
@@ -178,6 +179,8 @@ def _outcome_body(outcome: DecisionOutcome) -> dict[str, Any]:
 
 
 def _rejection_code(exc: ApprovalDecisionRejectedError) -> str:
+    if isinstance(exc, RequesterSelfApprovalError):
+        return "requester_self_approval"
     if isinstance(exc, DuplicateReviewerDecisionError):
         return "duplicate_decision"
     if isinstance(exc, ApprovalExpiredError):

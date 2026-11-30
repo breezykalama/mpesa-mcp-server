@@ -16,11 +16,16 @@ before the payment can ever be prepared (E3.1) or dispatched (E3.2):
    then requires durable human approval: ``MAX_STK_AMOUNT`` remains an amount-policy
    limit and never bypasses approval.
 3. The canonical intent is built with the E3.1 ``PaymentIntent`` (the same five-field
-   payload and SHA-256 hash that preparation and submission verify). Without an
-   idempotency key, the intent key is derived exactly as the legacy ``PaymentService``
-   derives it.
+   payload and SHA-256 hash that preparation and submission verify). The client key
+   (or, without one, the legacy ``PaymentService`` derivation of the payload) is scoped
+   to the requester: the stored intent key is a versioned SHA-256 over the requester
+   scope and that key (``scoped_intent_key``), so unrelated requesters can never
+   occupy, replay or conflict with each other's intents.
 4. In one locked transaction: an existing admission for the intent is returned if its
-   payload hash matches and refused (``intent_conflict``) if not; otherwise the durable
+   payload hash matches and refused (``intent_conflict``) if not. A replay whose
+   approval is rejected or past its deadline is reported as ``approval_closed`` with
+   that terminal status; it is never presented as pending, reopened or replaced, and a
+   new payment needs a new intent key. Otherwise the durable
    approval request and the ``payment_intent_admissions`` link are created together.
    A concurrent admission of the same intent loses on the primary key, its request is
    rolled back, and it resolves to the winner's request or to a conflict.
@@ -37,6 +42,7 @@ service yet; the live payment paths and the ``APPROVAL_PERSISTENCE`` gate are un
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeGuard
@@ -57,7 +63,11 @@ from app.approvals.postgres_repository import (
 from app.approvals.reviewer import normalize_trusted_issuers
 from app.auth.oidc import OperatorIdentity
 from app.infrastructure.health import InfrastructureUnavailableError
-from app.payments.execution_preparation import PaymentIntent, _resolve_intent
+from app.payments.execution_preparation import (
+    MAX_INTENT_KEY_LENGTH,
+    PaymentIntent,
+    _resolve_intent,
+)
 from app.safety.policy import INITIATE_STK_PUSH, PaymentActionRequest, PaymentPolicy
 from app.storage.database import SessionFactory
 from app.storage.models import ApprovalRequestModel, PaymentIntentAdmissionModel
@@ -68,10 +78,17 @@ REQUESTER_PRINCIPAL_TYPES = frozenset({"human", "application"})
 # Lengths of payment_intent_admissions.requester_issuer / requester_subject (0016).
 MAX_REQUESTER_ISSUER_LENGTH = 512
 MAX_REQUESTER_SUBJECT_LENGTH = 255
+# Length of approval_requests.correlation_id.
+MAX_CORRELATION_ID_LENGTH = 128
+INTENT_KEY_SCOPE_VERSION = "intent-scope/v1"
+SCOPED_INTENT_KEY_PREFIX = "isk1-"
+CLOSED_APPROVAL_STATUSES = frozenset({"rejected", "expired"})
+OPEN_APPROVAL_STATUSES = frozenset({"pending", "approved"})
 
 AdmissionStatus = Literal[
     "approval_required",
     "existing_approval",
+    "approval_closed",
     "intent_conflict",
     "policy_blocked",
     "invalid_request",
@@ -83,6 +100,10 @@ RequesterType = Literal["mcp_agent", "operator"]
 REASONS: dict[str, str] = {
     "approval_required": "Payment admitted; durable human approval is required.",
     "existing_approval": "Payment intent was already admitted; its approval request is returned.",
+    "approval_closed": (
+        "Payment intent was already admitted and its approval is closed (rejected or"
+        " expired); it is never reopened. A new payment requires a new intent key."
+    ),
     "intent_conflict": "Payment intent key is already admitted with a different payload.",
     "policy_blocked": "Payment request is blocked by the payment policy.",
     "invalid_request": "Payment request is not a valid canonical payment intent.",
@@ -198,6 +219,13 @@ class PaymentAdmissionService:
         if resolved is None:
             return _refusal("requester_not_authorized")
 
+        # A correlation ID is optional, but when given it is stored exactly as given, so
+        # it must be storable text; it is never truncated, trimmed or replaced.
+        if correlation_id is not None and not _storable_text(
+            correlation_id, MAX_CORRELATION_ID_LENGTH
+        ):
+            return _refusal("invalid_request")
+
         # Types are checked before the policy model, which would otherwise coerce values
         # (for example "100" -> 100). Nothing is ever coerced into a new intent.
         if not _field_types_valid(request):
@@ -215,7 +243,7 @@ class PaymentAdmissionService:
         if not decision.allowed and not decision.requires_approval:
             return _refusal("policy_blocked", policy_status=decision.status)
 
-        intent = _intent(request)
+        intent = _intent(request, resolved)
         if intent is None:
             return _refusal("invalid_request", policy_status=decision.status)
 
@@ -284,9 +312,9 @@ class PaymentAdmissionService:
             method != REQUESTER_AUTHENTICATION_METHOD
             or not isinstance(principal_type, str)
             or principal_type not in REQUESTER_PRINCIPAL_TYPES
-            or not _storable_identity_text(issuer, MAX_REQUESTER_ISSUER_LENGTH)
+            or not _storable_text(issuer, MAX_REQUESTER_ISSUER_LENGTH)
             or issuer not in self._trusted_issuers
-            or not _storable_identity_text(subject, MAX_REQUESTER_SUBJECT_LENGTH)
+            or not _storable_text(subject, MAX_REQUESTER_SUBJECT_LENGTH)
         ):
             return None
         return _Requester(
@@ -364,6 +392,27 @@ def _existing(
     if approval is None or approval.payload_hash != admission.payload_hash:
         raise ApprovalIntegrityError("Admission is not bound to its approval request.")
     _verify_payload_integrity(approval)
+    approval_status = approval.status
+    if approval_status == "pending":
+        # A pending approval past its database-clock deadline is expired, whether or not
+        # the expiry job has marked it yet. It is reported, never mutated, here.
+        database_now = session.execute(select(func.clock_timestamp())).scalar_one()
+        if database_now >= approval.expires_at:
+            approval_status = "expired"
+    if approval_status in CLOSED_APPROVAL_STATUSES:
+        return AdmissionResult(
+            status="approval_closed",
+            reason=REASONS["approval_closed"],
+            admitted=False,
+            intent_key=admission.intent_key,
+            approval_id=admission.approval_id,
+            payload_hash=admission.payload_hash,
+            approval_status=approval_status,
+            created=False,
+            policy_status=policy_status,
+        )
+    if approval_status not in OPEN_APPROVAL_STATUSES:
+        raise ApprovalIntegrityError("Admitted approval has an unknown status.")
     return AdmissionResult(
         status="existing_approval",
         reason=REASONS["existing_approval"],
@@ -371,7 +420,7 @@ def _existing(
         intent_key=admission.intent_key,
         approval_id=admission.approval_id,
         payload_hash=admission.payload_hash,
-        approval_status=approval.status,
+        approval_status=approval_status,
         created=False,
         policy_status=policy_status,
     )
@@ -417,20 +466,22 @@ def _field_types_valid(request: PaymentAdmissionRequest) -> bool:
     )
 
 
-def _intent(request: PaymentAdmissionRequest) -> PaymentIntent | None:
-    """Build the canonical intent, or ``None`` if the request cannot form one."""
+def _intent(request: PaymentAdmissionRequest, requester: _Requester) -> PaymentIntent | None:
+    """Build the canonical, requester-scoped intent, or ``None`` if the request cannot."""
 
     try:
-        key = request.idempotency_key
-        if key is None:
-            key = derive_intent_key(
+        client_key = request.idempotency_key
+        if client_key is None:
+            client_key = derive_intent_key(
                 phone_number=request.phone_number,
                 amount=request.amount,
                 account_reference=request.account_reference,
                 description=request.description,
             )
+        elif not _client_key_valid(client_key):
+            return None
         return PaymentIntent(
-            intent_key=key,
+            intent_key=_scoped_key(_scope(requester), client_key),
             phone_number=request.phone_number,  # type: ignore[arg-type]
             amount=request.amount,  # type: ignore[arg-type]
             account_reference=request.account_reference,
@@ -438,6 +489,46 @@ def _intent(request: PaymentAdmissionRequest) -> PaymentIntent | None:
         )
     except (TypeError, ValueError):
         return None
+
+
+def _client_key_valid(key: str) -> bool:
+    """A client key must be storable text, already trimmed, within the key length."""
+
+    return _storable_text(key, MAX_INTENT_KEY_LENGTH) and key == key.strip()
+
+
+def scoped_intent_key(requester: OperatorIdentity | _McpAgentRequester, client_key: str) -> str:
+    """Return the stored intent key for ``client_key`` within ``requester``'s scope.
+
+    Client idempotency keys are not global: the stored key is a versioned SHA-256 over
+    the requester scope and the client key, so the same client key from two different
+    requesters names two different intents and neither can occupy, replay or conflict
+    with the other. An operator's scope is its verified ``(issuer, subject)``; every
+    ``MCP_AGENT`` request shares one unauthenticated scope (which is why no MCP tool
+    is connected to admission). This function does not validate the requester.
+    """
+
+    if requester is MCP_AGENT:
+        return _scoped_key(("mcp_agent",), client_key)
+    if isinstance(requester, OperatorIdentity):
+        return _scoped_key(("operator", requester.issuer, requester.subject), client_key)
+    raise TypeError("requester must be MCP_AGENT or an OperatorIdentity")
+
+
+def _scope(requester: _Requester) -> tuple[str | None, ...]:
+    if requester.type == "mcp_agent":
+        return ("mcp_agent",)
+    return ("operator", requester.issuer, requester.subject)
+
+
+def _scoped_key(scope: tuple[str | None, ...], client_key: str) -> str:
+    # JSON with ASCII escapes is an unambiguous, injective encoding of the parts.
+    material = json.dumps(
+        [INTENT_KEY_SCOPE_VERSION, *scope, client_key],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    return SCOPED_INTENT_KEY_PREFIX + hashlib.sha256(material.encode("ascii")).hexdigest()
 
 
 def derive_intent_key(
@@ -455,8 +546,8 @@ def _request_origin(requester: _Requester) -> str:
     return f"operator:{requester.principal_type}"
 
 
-def _storable_identity_text(value: object, max_length: int) -> TypeGuard[str]:
-    """Whether an identity attribute can be persisted exactly as given.
+def _storable_text(value: object, max_length: int) -> TypeGuard[str]:
+    """Whether a caller-influenced text value can be persisted exactly as given.
 
     It must be a non-blank ``str`` of at most ``max_length`` characters (the column
     length), without NUL, and encodable as UTF-8 (no unpaired surrogates).

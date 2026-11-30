@@ -34,7 +34,11 @@ from app.approvals.reviewer import VerifiedReviewer, normalize_trusted_issuers
 from app.auth.oidc import OperatorIdentity
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.storage.database import SessionFactory
-from app.storage.models import ApprovalDecisionModel, ApprovalRequestModel
+from app.storage.models import (
+    ApprovalDecisionModel,
+    ApprovalRequestModel,
+    PaymentIntentAdmissionModel,
+)
 
 SUPPORTED_APPROVAL_STATUSES: frozenset[str] = frozenset(get_args(ApprovalStatus))
 UNIQUE_VIOLATION_SQLSTATE = "23505"
@@ -74,6 +78,10 @@ class ApprovalNotPendingError(ApprovalDecisionRejectedError):
 
 class ApprovalExpiredError(ApprovalDecisionRejectedError):
     """Raised when a pending approval request has passed its expiry time."""
+
+
+class RequesterSelfApprovalError(ApprovalDecisionRejectedError):
+    """The reviewer is the verified requester of the admitted payment (no self-approval)."""
 
 
 class DuplicateReviewerDecisionError(ApprovalDecisionRejectedError):
@@ -390,7 +398,8 @@ class PostgresApprovalRepository:
            on the same approval serialize in the database, across processes and workers;
         3. re-checks payload integrity, ``pending`` status and expiry (database clock);
         4. refuses a second decision by the same issuer + subject, including
-           approve-then-reject;
+           approve-then-reject, and refuses an approval by the verified requester of an
+           admitted payment (``RequesterSelfApprovalError``, E3.3b);
         5. inserts the decision bound to the request's stored payload hash;
         6. derives the approval count from persisted decision rows, then advances
            ``version`` by exactly one and sets ``approved`` (quorum reached),
@@ -461,6 +470,15 @@ class PostgresApprovalRepository:
         database_now = session.execute(select(func.clock_timestamp())).scalar_one()
         if database_now >= model.expires_at:
             raise ApprovalExpiredError("Approval request has expired.")
+
+        # Separation of duties: the verified requester of an admitted payment never
+        # counts as its approver. The requester is read from the persisted admission
+        # under the same row lock, so the rule holds across processes and restarts.
+        # Rejecting (withdrawing) one's own request authorizes nothing and stays allowed.
+        if decision == "approve" and _is_payment_requester(session, approval_id, reviewer):
+            raise RequesterSelfApprovalError(
+                "The requester of a payment cannot approve it; another reviewer must."
+            )
 
         # The row lock serializes every decision on this approval, and READ COMMITTED
         # gives this statement a snapshot that includes all previously committed ones.
@@ -579,6 +597,24 @@ def _begin_locked_transaction(session: Session) -> None:
 
     session.connection(execution_options={"isolation_level": "READ COMMITTED"})
     session.execute(text(f"SET LOCAL lock_timeout = '{DECISION_LOCK_TIMEOUT}'"))
+
+
+def _is_payment_requester(session: Session, approval_id: str, reviewer: VerifiedReviewer) -> bool:
+    """Whether ``reviewer`` is the verified operator who requested this admitted payment."""
+
+    requester = session.execute(
+        select(
+            PaymentIntentAdmissionModel.requester_type,
+            PaymentIntentAdmissionModel.requester_issuer,
+            PaymentIntentAdmissionModel.requester_subject,
+        ).where(PaymentIntentAdmissionModel.approval_id == approval_id)
+    ).one_or_none()
+    return (
+        requester is not None
+        and requester.requester_type == "operator"
+        and (requester.requester_issuer, requester.requester_subject)
+        == (reviewer.issuer, reviewer.subject)
+    )
 
 
 def _expire_due(

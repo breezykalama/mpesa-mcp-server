@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  approvePaymentRequest,
   fetchAuditEvents,
   fetchHealth,
   fetchPendingApprovals,
@@ -49,10 +48,6 @@ export function useOperatorData(isAuthenticated: boolean) {
     ]);
   };
 
-  const approve = useMutation({
-    mutationFn: approvePaymentRequest,
-    onSuccess: invalidateDashboard,
-  });
   const reject = useMutation({
     mutationFn: rejectPaymentRequest,
     onSuccess: invalidateDashboard,
@@ -70,7 +65,6 @@ export function useOperatorData(isAuthenticated: boolean) {
     approvals,
     auditEvents,
     health,
-    approve,
     reject,
     reconciliation,
     receiptLookup,

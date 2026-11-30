@@ -17,20 +17,25 @@ def test_smoke_mcp_tools_main_completes(capsys: pytest.CaptureFixture[str]) -> N
     daraja_flow = outputs["generic_daraja_flow"]
     airtel_flow = outputs["generic_airtel_mock_flow"]
 
-    assert legacy_flow["initiate_stk_push"]["status"] == "pending"
-    assert legacy_flow["check_transaction_status"]["status"] == "completed"
-    assert legacy_flow["simulate_callback"]["status"] == "completed"
-    assert legacy_flow["generate_receipt"]["allowed"] is True
+    # E3.3b: MCP payment initiation is refused at every amount; nothing is submitted.
+    for response in (
+        legacy_flow["initiate_stk_push"],
+        legacy_flow["initiate_stk_push_above_limit"],
+        daraja_flow["initiate_payment"],
+        airtel_flow["initiate_payment"],
+    ):
+        assert response["status"] == "payment_initiation_unavailable"
+        assert response["allowed"] is False
+        assert response["data"] == {}
+    assert legacy_flow["provider_transactions"] == 0
+    assert daraja_flow["provider_transactions"] == 0
+    assert airtel_flow["provider_transactions"] == 0
     assert legacy_flow["get_today_summary"]["allowed"] is True
-    assert legacy_flow["approval_required"]["status"] == "approval_required"
     assert legacy_flow["agent_approval_attempt"]["status"] == "blocked"
     assert legacy_flow["agent_approval_attempt"]["allowed"] is False
-    assert legacy_flow["agent_approval_attempt"]["approval_status"] == "pending"
     assert legacy_flow["run_reconciliation"]["status"] == "ok"
-    assert daraja_flow["provider_metadata"]["provider"] == "daraja"
-    assert daraja_flow["provider_metadata"]["rail"] == "mpesa"
-    assert airtel_flow["provider_metadata"]["provider"] == "airtel"
-    assert airtel_flow["provider_metadata"]["rail"] == "airtel_money"
+    assert daraja_flow["provider"] == "daraja"
+    assert airtel_flow["provider"] == "airtel_mock"
     assert '"initiate_stk_push"' in captured.out
     assert '"generic_airtel_mock_flow"' in captured.out
 

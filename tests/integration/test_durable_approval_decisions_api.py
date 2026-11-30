@@ -108,7 +108,6 @@ def no_execution(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     targets: tuple[tuple[type, str], ...] = (
         (DarajaPaymentProvider, "initiate_payment"),
         (MockDarajaClient, "initiate_stk_push"),
-        (PaymentService, "execute_approved_payment"),
         (PaymentService, "initiate_stk_push"),
         (ApprovalService, "approve_request"),
         (ApprovalService, "reject_request"),

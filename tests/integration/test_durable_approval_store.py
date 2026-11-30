@@ -289,12 +289,13 @@ def test_durable_approvals_are_isolated_from_live_decision_and_execution(
     approval_id = record.approval.approval_id
 
     assert container.approval_service.get_approval_request(approval_id) is None
-    execution = container.payment_service.execute_approved_payment(
-        approval_id, reviewer=verified_human()
-    )
+    # The legacy service has no execution path at all since E3.3b; the in-memory
+    # workflow cannot decide a durable approval either.
+    assert not hasattr(container.payment_service, "execute_approved_payment")
+    approval = container.approval_service.approve_request(approval_id, reviewer=verified_human())
     rejection = container.approval_service.reject_request(approval_id, reviewer=verified_human())
 
-    assert execution.status == "not_found"
+    assert approval.status == "not_found"
     assert rejection.status == "not_found"
     assert no_payment_provider == []
     with engine.connect() as connection:
@@ -326,11 +327,13 @@ def test_live_mcp_payment_path_does_not_write_durable_approvals(
         request_origin="mcp_agent",
     )
 
-    assert response.status == "approval_required"
+    # Since E3.3b the legacy path is refused outright: it writes no durable approval and
+    # no longer creates an in-memory one either.
+    assert response.status == "payment_initiation_unavailable"
     with engine.connect() as connection:
         after = connection.execute(text("SELECT count(*) FROM approval_requests")).scalar_one()
     assert after == before
-    assert len(container.approval_repository.list_pending()) == 1
+    assert container.approval_repository.list_pending() == []
     assert no_payment_provider == []
 
 

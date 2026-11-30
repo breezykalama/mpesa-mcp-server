@@ -99,7 +99,6 @@ def no_payment_or_query(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         (MockDarajaClient, "initiate_stk_push"),
         (RealDarajaClient, "initiate_stk_push"),
         (RealDarajaClient, "query_stk_push_status"),
-        (PaymentService, "execute_approved_payment"),
         (PaymentService, "initiate_stk_push"),
     ):
         monkeypatch.setattr(owner, attribute, forbidden(f"{owner.__name__}.{attribute}"))

@@ -23,10 +23,14 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from app.approvals import postgres_repository
 from app.approvals.durable_decisions import DurableApprovalDecisionService
 from app.approvals.durable_store import DurableApprovalStore
 from app.approvals.integrity import NonCanonicalPayloadError, canonical_payload_hash
-from app.approvals.postgres_repository import PostgresApprovalRepository
+from app.approvals.postgres_repository import (
+    PostgresApprovalRepository,
+    RequesterSelfApprovalError,
+)
 from app.approvals.reviewer import ReviewerNotEligibleError
 from app.auth.oidc import OperatorIdentity
 from app.bootstrap.container import AppContainer
@@ -93,7 +97,6 @@ def no_provider(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         (MockDarajaClient, "initiate_stk_push"),
         (RealDarajaClient, "initiate_stk_push"),
         (PaymentService, "initiate_stk_push"),
-        (PaymentService, "execute_approved_payment"),
         (PaymentSubmissionService, "submit"),
     ):
         monkeypatch.setattr(owner, attribute, forbidden(f"{owner.__name__}.{attribute}"))
@@ -155,6 +158,13 @@ def _request(**overrides: Any) -> PaymentAdmissionRequest:
     }
     values.update(overrides)
     return PaymentAdmissionRequest(**values)
+
+
+def _key(request: PaymentAdmissionRequest, requester: Any = MCP_AGENT) -> str:
+    """The stored, requester-scoped intent key of ``request`` (explicit client key)."""
+
+    assert request.idempotency_key is not None
+    return payment_admission.scoped_intent_key(requester, request.idempotency_key)
 
 
 def _approvals_for(engine: Engine, intent_key: str) -> list[dict[str, Any]]:
@@ -228,7 +238,8 @@ def test_new_admission_creates_one_pending_durable_approval_and_nothing_else(
     assert (result.status, result.admitted, result.created) == ("approval_required", True, True)
     assert result.approval_status == "pending"
     _never_executable(result)
-    approvals = _approvals_for(engine, request.idempotency_key or "")
+    assert result.intent_key == _key(request) != request.idempotency_key
+    approvals = _approvals_for(engine, result.intent_key)
     assert len(approvals) == 1
     approval = approvals[0]
     assert approval["approval_id"] == result.approval_id
@@ -238,7 +249,8 @@ def test_new_admission_creates_one_pending_durable_approval_and_nothing_else(
         "amount": request.amount,
         "account_reference": request.account_reference,
         "description": request.description,
-        "idempotency_key": request.idempotency_key,
+        # The stored key is the requester-scoped intent key, never the raw client key.
+        "idempotency_key": result.intent_key,
     }
     assert approval["payload_hash"] == result.payload_hash
     admission = _admission_row(engine, result.intent_key)
@@ -755,14 +767,15 @@ def test_valid_unicode_text_is_admitted_unchanged(
     assert canonical_payload_hash(payload) == first.payload_hash
 
 
-def test_derived_intent_key_matches_the_legacy_derivation(
+def test_derived_intent_key_is_the_legacy_derivation_scoped_to_the_requester(
     service: PaymentAdmissionService,
 ) -> None:
     request = _request(idempotency_key=None)
-    expected = hashlib.sha256(
+    legacy = hashlib.sha256(
         f"{request.phone_number}|{request.amount}|{request.account_reference}|"
         f"{request.description}".encode()
     ).hexdigest()
+    expected = payment_admission.scoped_intent_key(MCP_AGENT, legacy)
 
     first = service.admit(request, requester=MCP_AGENT)
     again = service.admit(request, requester=MCP_AGENT)
@@ -804,7 +817,7 @@ def test_concurrent_identical_admissions_create_one_approval(
     assert sum(result.created for result in results) == 1
     assert {result.status for result in results} <= {"approval_required", "existing_approval"}
     assert len({result.approval_id for result in results}) == 1
-    assert len(_approvals_for(engine, request.idempotency_key or "")) == 1
+    assert len(_approvals_for(engine, _key(request))) == 1
 
 
 def test_concurrent_conflicting_admissions_admit_exactly_one_payload(
@@ -820,7 +833,7 @@ def test_concurrent_conflicting_admissions_admit_exactly_one_payload(
     assert len(admitted) == 1 and admitted[0].created
     for loser in (result for result in results if not result.admitted):
         _refused(loser, "intent_conflict")
-    approvals = _approvals_for(engine, key)
+    approvals = _approvals_for(engine, _key(requests[0]))
     assert [row["approval_id"] for row in approvals] == [admitted[0].approval_id]
 
 
@@ -906,9 +919,10 @@ def test_invalid_or_untrusted_requesters_are_refused(
     service: PaymentAdmissionService, engine: Engine, requester: Any
 ) -> None:
     request = _request()
+    before = _row_counts(engine)
 
     _refused(service.admit(request, requester=requester), "requester_not_authorized")
-    assert _approvals_for(engine, request.idempotency_key or "") == []
+    assert _row_counts(engine) == before
 
 
 def test_operator_requesters_fail_closed_without_trusted_issuers(
@@ -916,9 +930,10 @@ def test_operator_requesters_fail_closed_without_trusted_issuers(
 ) -> None:
     closed = _service(session_factory, trusted=frozenset())
     request = _request()
+    before = _row_counts(engine)
 
     _refused(closed.admit(request, requester=verified_human("r")), "requester_not_authorized")
-    assert _approvals_for(engine, request.idempotency_key or "") == []
+    assert _row_counts(engine) == before
 
 
 # Requester identity attributes are persisted with the admission, so each one is
@@ -974,7 +989,6 @@ def _assert_refused_before_storage(
     shown = repr(result)
     assert marker not in shown and "Unicode" not in shown and "Error" not in shown
     assert _row_counts(engine) == before
-    assert _approvals_for(engine, request.idempotency_key or "") == []
 
 
 @pytest.mark.parametrize(
@@ -1182,7 +1196,10 @@ def test_agents_and_applications_cannot_decide_an_admitted_approval(
 def test_admitted_intent_is_not_executable_until_a_verified_human_approves(
     service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
 ) -> None:
-    result = service.admit(_request(), requester=MCP_AGENT)
+    request = _request()
+    # A verified requester: MCP admissions are never preparable (see separation tests).
+    requester = application_principal()
+    result = service.admit(request, requester=requester)
     assert result.approval_id is not None
     intent = service.intent_for(result.intent_key)
     assert intent is not None and intent.payload_hash() == result.payload_hash
@@ -1198,19 +1215,9 @@ def test_admitted_intent_is_not_executable_until_a_verified_human_approves(
         result.approval_id, reviewer=verified_human("approver-e33"), decision="approve"
     )
     assert preparations.prepare(result.approval_id, intent=intent).status == "ready"
-    again = service.admit(_request(**_fields(intent)), requester=MCP_AGENT)
+    again = service.admit(request, requester=requester)
     assert (again.status, again.approval_status) == ("existing_approval", "approved")
     _never_executable(again)
-
-
-def _fields(intent: Any) -> dict[str, Any]:
-    return {
-        "phone_number": intent.phone_number,
-        "amount": intent.amount,
-        "account_reference": intent.account_reference,
-        "description": intent.description,
-        "idempotency_key": intent.intent_key,
-    }
 
 
 # --- Failures and restart ---------------------------------------------------------------
@@ -1226,8 +1233,8 @@ def test_failure_after_creating_the_request_rolls_everything_back(
 
     monkeypatch.setattr(payment_admission, "_insert_admission", failing)
     _refused(service.admit(request, requester=MCP_AGENT), "storage_unavailable")
-    assert _approvals_for(engine, request.idempotency_key or "") == []
-    assert _admission_row(engine, request.idempotency_key or "") is None
+    assert _approvals_for(engine, _key(request)) == []
+    assert _admission_row(engine, _key(request)) is None
 
     monkeypatch.undo()
     assert service.admit(request, requester=MCP_AGENT).status == "approval_required"
@@ -1247,7 +1254,7 @@ def test_crash_after_creating_the_request_leaves_nothing(
     monkeypatch.setattr(payment_admission, "_insert_admission", crash)
     with pytest.raises(_Crash):
         service.admit(request, requester=MCP_AGENT)
-    assert _approvals_for(engine, request.idempotency_key or "") == []
+    assert _approvals_for(engine, _key(request)) == []
 
 
 def test_database_failure_never_reports_admission() -> None:
@@ -1268,7 +1275,8 @@ def test_admissions_survive_a_restart(
     service: PaymentAdmissionService, make_service: Callable[..., PaymentAdmissionService]
 ) -> None:
     request = _request()
-    first = service.admit(request, requester=verified_human("requester-restart"))
+    requester = verified_human("requester-restart")
+    first = service.admit(request, requester=requester)
 
     restarted = make_service()
     record = restarted.get_admission(first.intent_key)
@@ -1279,7 +1287,9 @@ def test_admissions_survive_a_restart(
         "operator",
     )
     assert restarted.get_admission("idem-unknown") is None
-    assert restarted.admit(request, requester=MCP_AGENT).approval_id == first.approval_id
+    assert restarted.admit(request, requester=requester).approval_id == first.approval_id
+    # Another requester's identical request is a separate intent, never a replay.
+    assert restarted.admit(request, requester=MCP_AGENT).approval_id != first.approval_id
 
 
 # --- Database guards --------------------------------------------------------------------
@@ -1391,3 +1401,506 @@ def test_admission_is_not_wired_and_the_production_gate_is_unchanged() -> None:
         "providers",
     ):
         assert forbidden not in source, forbidden
+
+
+# --- Correlation ID (E3.3b) ---------------------------------------------------------------
+# approval_requests.correlation_id is String(128). A caller-supplied correlation ID is
+# validated as storable text before any session opens; it is never truncated or trimmed.
+
+MAX_CORRELATION_ID = 128
+
+
+@pytest.mark.parametrize(
+    "correlation_id",
+    [
+        f"corr-marker{NUL}tail",
+        f"corr-marker{HIGH_SURROGATE}tail",
+        f"corr-marker{LOW_SURROGATE}tail",
+        "corr-marker" + "c" * MAX_CORRELATION_ID,
+        "",
+        "   ",
+        12345,
+        b"corr-marker",
+        ["corr-marker"],
+    ],
+    ids=[
+        "nul",
+        "high-surrogate",
+        "low-surrogate",
+        "over-128",
+        "empty",
+        "whitespace",
+        "integer",
+        "bytes",
+        "list",
+    ],
+)
+def test_malformed_correlation_id_is_refused_before_storage(
+    service: PaymentAdmissionService,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    correlation_id: Any,
+) -> None:
+    request = _request()
+    before = _row_counts(engine)
+    with monkeypatch.context() as patched:
+        patched.setattr(service, "_session_factory", _no_session)
+        result = service.admit(request, requester=MCP_AGENT, correlation_id=correlation_id)
+
+    _refused(result, "invalid_request")
+    shown = repr(result)
+    assert "corr-marker" not in shown and "Error" not in shown
+    assert _row_counts(engine) == before
+
+
+@pytest.mark.parametrize(
+    "correlation_id",
+    [None, "c" * MAX_CORRELATION_ID, "3f2b7c1e-5a4d-4e8f-9b0a-1c2d3e4f5a6b", " padded "],
+    ids=["absent", "exactly-128", "uuid", "untrimmed-kept-as-is"],
+)
+def test_valid_correlation_ids_are_stored_exactly(
+    service: PaymentAdmissionService, engine: Engine, correlation_id: str | None
+) -> None:
+    result = service.admit(_request(), requester=MCP_AGENT, correlation_id=correlation_id)
+
+    assert result.status == "approval_required"
+    with engine.connect() as connection:
+        stored = connection.execute(
+            text("SELECT correlation_id FROM approval_requests WHERE approval_id = :id"),
+            {"id": result.approval_id},
+        ).scalar_one()
+    assert stored == correlation_id
+
+
+def test_correlation_id_limit_matches_the_persisted_column(engine: Engine) -> None:
+    lengths = {
+        column["name"]: getattr(column["type"], "length", None)
+        for column in inspect(engine).get_columns("approval_requests")
+    }
+    assert lengths["correlation_id"] == payment_admission.MAX_CORRELATION_ID_LENGTH
+    assert MAX_CORRELATION_ID == 128
+
+
+# --- Requester-scoped intent keys (E3.3b) -------------------------------------------------
+# A client idempotency key is scoped to the requester that supplied it: the stored intent
+# key is derived from the requester scope and the client key, so the existing primary key
+# keeps database-backed uniqueness per (requester, key) and unrelated requesters can never
+# occupy, replay or conflict with each other's intents.
+
+
+def _decisions(session_factory: sessionmaker[Session]) -> DurableApprovalDecisionService:
+    return DurableApprovalDecisionService(
+        PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED)
+    )
+
+
+def test_same_requester_same_key_same_payload_resolves_to_one_approval(
+    service: PaymentAdmissionService, engine: Engine
+) -> None:
+    request = _request()
+
+    first = service.admit(request, requester=verified_human("alice"))
+    again = service.admit(request, requester=verified_human("alice"))
+
+    assert first.status == "approval_required"
+    assert (again.status, again.approval_id, again.intent_key) == (
+        "existing_approval",
+        first.approval_id,
+        first.intent_key,
+    )
+    assert len(_approvals_for(engine, first.intent_key)) == 1
+
+
+def test_same_requester_same_key_different_payload_conflicts(
+    service: PaymentAdmissionService, engine: Engine
+) -> None:
+    alice = verified_human("alice")
+    request = _request()
+    first = service.admit(request, requester=alice)
+    before = _row_counts(engine)
+
+    conflicting = _request(idempotency_key=request.idempotency_key, amount=4_501)
+    _refused(service.admit(conflicting, requester=alice), "intent_conflict")
+    assert _row_counts(engine) == before
+    assert len(_approvals_for(engine, first.intent_key)) == 1
+
+
+def _service_trusting_other_issuer(service: PaymentAdmissionService) -> PaymentAdmissionService:
+    return PaymentAdmissionService(
+        service._session_factory,  # noqa: SLF001
+        approval_store=service._store,  # noqa: SLF001
+        policy=PaymentPolicy(max_stk_amount=MAX_STK_AMOUNT),
+        trusted_requester_issuers=frozenset({VERIFIED_TEST_ISSUER, OTHER_ISSUER}),
+    )
+
+
+@pytest.mark.parametrize("same_payload", [True, False], ids=["same-payload", "other-payload"])
+def test_unrelated_requesters_cannot_claim_each_others_key(
+    service: PaymentAdmissionService, same_payload: bool
+) -> None:
+    key = f"shared-key-{uuid4()}"
+    alice_request = _request(idempotency_key=key)
+    bob_request = _request(idempotency_key=key, amount=4_500 if same_payload else 7_000)
+
+    alice = service.admit(alice_request, requester=verified_human("alice"))
+    bob = service.admit(bob_request, requester=verified_human("bob"))
+    other_issuer_alice = _service_trusting_other_issuer(service).admit(
+        alice_request, requester=verified_human("alice", issuer=OTHER_ISSUER)
+    )
+    app = service.admit(alice_request, requester=application_principal("svc-alice"))
+    agent = service.admit(alice_request, requester=MCP_AGENT)
+
+    results = [alice, bob, other_issuer_alice, app, agent]
+    assert [result.status for result in results] == ["approval_required"] * 5
+    assert len({result.approval_id for result in results}) == 5
+    assert len({result.intent_key for result in results}) == 5
+    assert key not in {result.intent_key for result in results}
+
+
+def test_derived_keys_are_also_requester_scoped(service: PaymentAdmissionService) -> None:
+    request = _request(idempotency_key=None)
+
+    alice = service.admit(request, requester=verified_human("alice"))
+    alice_again = service.admit(request, requester=verified_human("alice"))
+    bob = service.admit(request, requester=verified_human("bob"))
+
+    assert (alice.status, alice_again.status, bob.status) == (
+        "approval_required",
+        "existing_approval",
+        "approval_required",
+    )
+    assert alice_again.approval_id == alice.approval_id
+    assert bob.approval_id != alice.approval_id
+
+
+def test_scoped_intent_key_is_deterministic_and_bounded() -> None:
+    alice = verified_human("alice")
+    key = payment_admission.scoped_intent_key(alice, "k-1")
+
+    assert key == payment_admission.scoped_intent_key(verified_human("alice"), "k-1")
+    assert key != payment_admission.scoped_intent_key(verified_human("bob"), "k-1")
+    assert key != payment_admission.scoped_intent_key(alice, "k-2")
+    assert key != payment_admission.scoped_intent_key(MCP_AGENT, "k-1")
+    assert len(key) <= 128 and key == key.strip() and "k-1" not in key
+
+
+@pytest.mark.parametrize(
+    "client_key",
+    ["", "   ", " padded", "padded ", "k" * 129, f"k{NUL}k", f"k{HIGH_SURROGATE}k"],
+    ids=["empty", "whitespace", "leading-space", "trailing-space", "over-128", "nul", "surr"],
+)
+def test_malformed_client_keys_are_refused_before_storage(
+    service: PaymentAdmissionService,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    client_key: str,
+) -> None:
+    before = _row_counts(engine)
+    with monkeypatch.context() as patched:
+        patched.setattr(service, "_session_factory", _no_session)
+        result = service.admit(_request(idempotency_key=client_key), requester=MCP_AGENT)
+
+    _refused(result, "invalid_request")
+    assert _row_counts(engine) == before
+
+
+# --- Terminal approval replay (E3.3b) -----------------------------------------------------
+
+
+def _force_deadline_passed(engine: Engine, approval_id: str) -> None:
+    """Moves a pending approval's deadline into the past (test-only trigger bypass)."""
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("ALTER TABLE approval_requests DISABLE TRIGGER trg_approval_requests_guard")
+        )
+        try:
+            connection.execute(
+                text(
+                    "UPDATE approval_requests SET"
+                    " created_at = clock_timestamp() - make_interval(hours => 2),"
+                    " expires_at = clock_timestamp() - make_interval(hours => 1)"
+                    " WHERE approval_id = :id"
+                ),
+                {"id": approval_id},
+            )
+        finally:
+            connection.execute(
+                text("ALTER TABLE approval_requests ENABLE TRIGGER trg_approval_requests_guard")
+            )
+
+
+def _assert_closed(result: AdmissionResult, approval_id: str, approval_status: str) -> None:
+    assert result.status == "approval_closed", result
+    assert result.admitted is False and result.created is False
+    assert (result.approval_id, result.approval_status) == (approval_id, approval_status)
+    _never_executable(result)
+
+
+def test_rejected_approval_replay_is_reported_as_closed(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    request = _request()
+    first = service.admit(request, requester=application_principal())
+    assert first.approval_id is not None
+    _decisions(session_factory).reject(first.approval_id, reviewer=verified_human("reviewer"))
+    before = _row_counts(engine)
+
+    replay = service.admit(request, requester=application_principal())
+
+    _assert_closed(replay, first.approval_id, "rejected")
+    assert _row_counts(engine) == before
+    assert _approvals_for(engine, first.intent_key)[0]["status"] == "rejected"
+
+
+@pytest.mark.parametrize("expired_by_job", [True, False], ids=["expired", "deadline-passed"])
+def test_expired_approval_replay_is_never_presented_as_pending(
+    service: PaymentAdmissionService,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    expired_by_job: bool,
+) -> None:
+    request = _request()
+    first = service.admit(request, requester=MCP_AGENT)
+    assert first.approval_id is not None
+    _force_deadline_passed(engine, first.approval_id)
+    if expired_by_job:
+        repository = PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED)
+        assert repository.expire_request(first.approval_id).expired is True
+    before = _row_counts(engine)
+
+    replay = service.admit(request, requester=MCP_AGENT)
+
+    _assert_closed(replay, first.approval_id, "expired")
+    assert _row_counts(engine) == before
+    # Replay never reopens, replaces or mutates the closed approval.
+    stored = _approvals_for(engine, first.intent_key)
+    assert [row["approval_id"] for row in stored] == [first.approval_id]
+    assert stored[0]["status"] == ("expired" if expired_by_job else "pending")
+
+
+def test_closed_intent_with_a_different_payload_still_conflicts(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session]
+) -> None:
+    request = _request()
+    first = service.admit(request, requester=MCP_AGENT)
+    assert first.approval_id is not None
+    _decisions(session_factory).reject(first.approval_id, reviewer=verified_human("reviewer"))
+
+    changed = _request(idempotency_key=request.idempotency_key, amount=4_501)
+    _refused(service.admit(changed, requester=MCP_AGENT), "intent_conflict")
+
+
+def test_a_new_attempt_after_a_closed_approval_needs_a_new_intent_key(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session]
+) -> None:
+    first = service.admit(_request(), requester=MCP_AGENT)
+    assert first.approval_id is not None
+    _decisions(session_factory).reject(first.approval_id, reviewer=verified_human("reviewer"))
+
+    retry = service.admit(_request(idempotency_key=f"idem-e33-{uuid4()}"), requester=MCP_AGENT)
+    assert retry.status == "approval_required"
+    assert retry.approval_id != first.approval_id
+
+
+def test_approved_approval_replay_is_existing_and_still_not_executable(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    request = _request()
+    first = service.admit(request, requester=application_principal())
+    assert first.approval_id is not None
+    _decisions(session_factory).approve(first.approval_id, reviewer=verified_human("reviewer"))
+
+    replay = service.admit(request, requester=application_principal())
+
+    assert (replay.status, replay.approval_status) == ("existing_approval", "approved")
+    _never_executable(replay)
+    # One decision exists; no claim, attempt, preparation or dispatch row does.
+    assert _execution_rows(engine, first.approval_id)[:-1] == [0] * len(EXECUTION_TABLES)
+
+
+# --- Requester-approver separation (E3.3b) ------------------------------------------------
+# A verified requester can never count as a human approver of their own payment: the
+# durable decision path refuses the approval, and E3.1 preparation re-checks the persisted
+# decisions against the persisted requester, so the rule holds across processes and
+# restarts. A payment whose requester is not verified (MCP_AGENT, or an approval with no
+# admission record) never becomes preparable: separation cannot be established for it.
+
+
+def _preparations(session_factory: sessionmaker[Session]) -> PaymentExecutionPreparationService:
+    return PaymentExecutionPreparationService(
+        session_factory, worker_id="separation-worker", trusted_reviewer_issuers=TRUSTED
+    )
+
+
+def _status_of(engine: Engine, approval_id: str) -> str:
+    with engine.connect() as connection:
+        return str(
+            connection.execute(
+                text("SELECT status FROM approval_requests WHERE approval_id = :id"),
+                {"id": approval_id},
+            ).scalar_one()
+        )
+
+
+@pytest.mark.parametrize(
+    ("requester", "self_reviewer"),
+    [
+        (verified_human("alice"), verified_human("alice")),
+        # Same verified (issuer, subject): the same principal, whatever its token type.
+        (application_principal("svc-1"), verified_human("svc-1")),
+    ],
+    ids=["human-requester", "application-requester"],
+)
+def test_requester_cannot_approve_their_own_payment(
+    service: PaymentAdmissionService,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    requester: OperatorIdentity,
+    self_reviewer: OperatorIdentity,
+) -> None:
+    result = service.admit(_request(), requester=requester)
+    assert result.approval_id is not None
+
+    with pytest.raises(RequesterSelfApprovalError):
+        _decisions(session_factory).approve(result.approval_id, reviewer=self_reviewer)
+
+    assert _execution_rows(engine, result.approval_id) == [0] * (len(EXECUTION_TABLES) + 1)
+    assert _status_of(engine, result.approval_id) == "pending"
+
+
+def test_self_approval_is_refused_by_a_fresh_process(
+    service: PaymentAdmissionService, postgres_url: str, engine: Engine
+) -> None:
+    result = service.admit(_request(), requester=verified_human("alice"))
+    assert result.approval_id is not None
+
+    fresh_engine = create_engine(postgres_url)
+    try:
+        fresh = DurableApprovalDecisionService(
+            PostgresApprovalRepository(
+                sessionmaker(bind=fresh_engine, expire_on_commit=False),
+                trusted_reviewer_issuers=TRUSTED,
+            )
+        )
+        with pytest.raises(RequesterSelfApprovalError):
+            fresh.approve(result.approval_id, reviewer=verified_human("alice"))
+    finally:
+        fresh_engine.dispose()
+    assert _status_of(engine, result.approval_id) == "pending"
+
+
+def test_requester_may_still_withdraw_their_own_request_by_rejecting(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    # A rejection authorizes nothing, so it is not a separation-of-duties concern.
+    result = service.admit(_request(), requester=verified_human("alice"))
+    assert result.approval_id is not None
+
+    _decisions(session_factory).reject(result.approval_id, reviewer=verified_human("alice"))
+    assert _status_of(engine, result.approval_id) == "rejected"
+
+
+def test_self_approval_never_counts_towards_a_two_reviewer_quorum(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    request = _request(amount=HIGH_RISK_THRESHOLD + 1)
+    result = service.admit(request, requester=verified_human("alice"))
+    assert result.approval_id is not None
+    decisions = _decisions(session_factory)
+
+    decisions.approve(result.approval_id, reviewer=verified_human("bob"))
+    with pytest.raises(RequesterSelfApprovalError):
+        decisions.approve(result.approval_id, reviewer=verified_human("alice"))
+    assert _status_of(engine, result.approval_id) == "pending"
+
+    decisions.approve(result.approval_id, reviewer=verified_human("carol"))
+    assert _status_of(engine, result.approval_id) == "approved"
+    intent = service.intent_for(result.intent_key)
+    assert intent is not None
+    assert _preparations(session_factory).prepare(result.approval_id, intent=intent).ready
+
+
+def test_independent_human_approval_of_a_verified_request_is_preparable(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], no_provider: list[str]
+) -> None:
+    result = service.admit(_request(), requester=application_principal())
+    assert result.approval_id is not None
+    _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("bob"))
+    intent = service.intent_for(result.intent_key)
+    assert intent is not None
+
+    prepared = _preparations(session_factory).prepare(result.approval_id, intent=intent)
+
+    assert prepared.status == "ready"
+    # Preparation reserves the execution right only; nothing is submitted.
+    assert no_provider == []
+
+
+def test_preparation_refuses_a_self_approval_recorded_before_the_rule(
+    service: PaymentAdmissionService,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = service.admit(_request(), requester=verified_human("alice"))
+    assert result.approval_id is not None
+    # Simulates a self-approval persisted without the decision-time check (for example
+    # by an older release): preparation must still refuse it from persisted data.
+    with monkeypatch.context() as patched:
+        patched.setattr(postgres_repository, "_is_payment_requester", lambda *_a: False)
+        _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("alice"))
+    assert _status_of(engine, result.approval_id) == "approved"
+    intent = service.intent_for(result.intent_key)
+    assert intent is not None
+
+    prepared = _preparations(session_factory).prepare(result.approval_id, intent=intent)
+
+    assert (prepared.status, prepared.ready) == ("requester_self_approval", False)
+    assert _execution_rows(engine, result.approval_id)[:-1] == [0] * len(EXECUTION_TABLES)
+
+
+def test_mcp_admitted_payment_is_never_preparable(
+    service: PaymentAdmissionService, session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    result = service.admit(_request(), requester=MCP_AGENT)
+    assert result.approval_id is not None
+    _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("bob"))
+    intent = service.intent_for(result.intent_key)
+    assert intent is not None
+
+    prepared = _preparations(session_factory).prepare(result.approval_id, intent=intent)
+
+    assert (prepared.status, prepared.ready) == ("requester_unverified", False)
+    assert _execution_rows(engine, result.approval_id)[:-1] == [0] * len(EXECUTION_TABLES)
+
+
+def test_approval_without_an_admission_record_is_never_preparable(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    store = DurableApprovalStore.from_settings(_settings(), session_factory)
+    intent = PaymentIntent(
+        intent_key=f"direct-{uuid4()}",
+        phone_number="254700000033",
+        amount=4_500,
+        account_reference="INV-E33",
+        description="Supplier settlement",
+    )
+    approval_id = store.create_approval_request(
+        action="initiate_stk_push",
+        payload=intent.canonical_payload(),
+        reason="Direct durable approval without admission",
+        request_origin="operator:human",
+    ).approval.approval_id
+    _decisions(session_factory).approve(approval_id, reviewer=verified_human("bob"))
+
+    prepared = _preparations(session_factory).prepare(approval_id, intent=intent)
+
+    assert (prepared.status, prepared.ready) == ("requester_unverified", False)
+    assert _execution_rows(engine, approval_id)[:-1] == [0] * len(EXECUTION_TABLES)
+
+
+def test_durable_decision_route_reports_self_approval_distinctly() -> None:
+    from app.approvals.durable_routes import _rejection_code
+
+    assert _rejection_code(RequesterSelfApprovalError("x")) == "requester_self_approval"

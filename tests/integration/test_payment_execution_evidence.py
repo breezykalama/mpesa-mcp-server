@@ -95,7 +95,6 @@ def no_payment_provider(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         (DarajaPaymentProvider, "initiate_payment"),
         (DarajaPaymentProvider, "check_transaction_status"),
         (MockDarajaClient, "initiate_stk_push"),
-        (PaymentService, "execute_approved_payment"),
         (PaymentService, "initiate_stk_push"),
     ):
         monkeypatch.setattr(owner, attribute, forbidden(f"{owner.__name__}.{attribute}"))

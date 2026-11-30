@@ -1,44 +1,34 @@
-"""Tests for the payment service vertical slice."""
+"""Tests for the contained legacy payment service (E3.3b).
+
+Until E3.3b, ``PaymentService.initiate_stk_push`` called the provider directly at or below
+``MAX_STK_AMOUNT``, replayed existing transactions by idempotency key, and created
+in-memory approvals above the limit that ``execute_approved_payment`` later executed.
+Those tests are replaced here by their containment counterparts: every request is
+refused, nothing reaches a provider, no transaction or approval is created, and no
+idempotency key or in-memory approval can trigger a submission.
+
+Repository and provider adapter tests that never depended on ``PaymentService`` are kept.
+"""
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
 from app.approvals.repository import InMemoryApprovalRepository
 from app.approvals.service import ApprovalService
-from app.audit.logger import InMemoryAuditLogger
-from app.daraja.client import (
-    DarajaClientProtocol,
-    MockDarajaClient,
-    StkPushResponse,
-    TransactionStatusResponse,
-)
-from app.observability.metrics import InMemoryMetricsRecorder
+from app.daraja.client import StkPushResponse, TransactionStatusResponse
 from app.payments.providers import AirtelMoneyMockProvider, DarajaPaymentProvider
-from app.safety.policy import PaymentPolicy
-from app.services.payment_service import PaymentService
+from app.services.payment_service import PAYMENT_INITIATION_UNAVAILABLE_STATUS, PaymentService
 from app.storage.repositories import InMemoryTransactionRepository
 from tests.identity_fixtures import verified_human
 
-REVIEWER = verified_human()
+MAX_STK_AMOUNT = 10_000
+HIGH_RISK_THRESHOLD = 50_000
 
 
-class FailingDarajaClient:
-    """Daraja client test double that raises an error."""
-
-    def initiate_stk_push(
-        self,
-        phone_number: str,
-        amount: int,
-        account_reference: str,
-        description: str,
-    ) -> StkPushResponse:
-        raise RuntimeError("network unavailable")
-
-    def check_transaction_status(self, checkout_request_id: str) -> TransactionStatusResponse:
-        raise RuntimeError("network unavailable")
-
-
-class CountingDarajaClient:
-    """Daraja client test double that counts STK push calls."""
+class ForbiddenDarajaClient:
+    """Daraja client that fails the test on any STK push (provider submission)."""
 
     def __init__(self) -> None:
         self.stk_push_calls = 0
@@ -51,302 +41,197 @@ class CountingDarajaClient:
         description: str,
     ) -> StkPushResponse:
         self.stk_push_calls += 1
-        return StkPushResponse(
-            checkout_request_id=f"ws_CO_{self.stk_push_calls}",
-            merchant_request_id=f"merchant_{self.stk_push_calls}",
-            response_code="0",
-            response_description="Success. Request accepted for processing.",
-        )
+        raise AssertionError("unexpected provider submission")
 
     def check_transaction_status(self, checkout_request_id: str) -> TransactionStatusResponse:
-        return TransactionStatusResponse(
-            checkout_request_id=checkout_request_id,
-            result_code="0",
-            result_description="Success",
-            status="completed",
-        )
+        raise AssertionError("unexpected provider status query")
 
 
-def build_service(
-    *,
-    max_stk_amount: int = 10_000,
-    daraja_client: DarajaClientProtocol | None = None,
-) -> tuple[PaymentService, InMemoryTransactionRepository, InMemoryAuditLogger]:
-    service, repository, audit_logger, _approval_service = build_service_components(
-        max_stk_amount=max_stk_amount,
-        daraja_client=daraja_client,
-    )
-    return service, repository, audit_logger
+@pytest.fixture
+def forbid_provider(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Fail on any provider submission anywhere in the process; record attempts."""
+
+    calls: list[str] = []
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        calls.append("initiate_payment")
+        raise AssertionError("unexpected provider submission")
+
+    monkeypatch.setattr(DarajaPaymentProvider, "initiate_payment", forbidden)
+    monkeypatch.setattr(AirtelMoneyMockProvider, "initiate_payment", forbidden)
+    return calls
 
 
-def build_service_components(
-    *,
-    max_stk_amount: int = 10_000,
-    daraja_client: DarajaClientProtocol | None = None,
-) -> tuple[
-    PaymentService,
-    InMemoryTransactionRepository,
-    InMemoryAuditLogger,
-    ApprovalService,
-]:
+def _initiate(service: PaymentService, **overrides: Any) -> Any:
+    values: dict[str, Any] = {
+        "phone_number": "254700000000",
+        "amount": 1_000,
+        "account_reference": "INV-001",
+        "description": "Invoice payment",
+        "idempotency_key": None,
+        "request_origin": "mcp_agent",
+    }
+    values.update(overrides)
+    return service.initiate_stk_push(**values)
+
+
+def _assert_refused(response: Any) -> None:
+    assert response.status == PAYMENT_INITIATION_UNAVAILABLE_STATUS
+    assert response.allowed is False
+    assert response.requires_approval is True
+    assert response.approval_id is None
+    assert response.transaction_id is None
+    assert response.checkout_request_id is None
+    assert response.merchant_request_id is None
+
+
+# --- Replaces: successful/approval/blocked/failed initiation and threshold tests --------
+
+
+@pytest.mark.parametrize(
+    "amount",
+    [
+        1,
+        MAX_STK_AMOUNT - 1,
+        MAX_STK_AMOUNT,
+        MAX_STK_AMOUNT + 1,
+        HIGH_RISK_THRESHOLD + 1,
+        None,
+        0,
+        -5,
+    ],
+    ids=["one", "below-limit", "at-limit", "above-limit", "high-risk", "none", "zero", "neg"],
+)
+@pytest.mark.parametrize("idempotency_key", [None, "client-key-1"], ids=["derived", "keyed"])
+def test_initiation_is_refused_at_every_amount_without_reaching_a_provider(
+    forbid_provider: list[str], amount: int | None, idempotency_key: str | None
+) -> None:
+    service = PaymentService()
+
+    response = _initiate(service, amount=amount, idempotency_key=idempotency_key)
+
+    _assert_refused(response)
+    assert forbid_provider == []
+
+
+def test_missing_phone_number_is_refused_without_reaching_a_provider(
+    forbid_provider: list[str],
+) -> None:
+    _assert_refused(_initiate(PaymentService(), phone_number=None))
+    assert forbid_provider == []
+
+
+# --- Replaces: idempotency replay and duplicate-request tests ---------------------------
+
+
+def test_duplicate_and_concurrent_requests_never_submit(forbid_provider: list[str]) -> None:
+    import threading
+
+    service = PaymentService()
+    results: list[Any] = []
+    barrier = threading.Barrier(8)
+
+    def run() -> None:
+        barrier.wait()
+        results.append(_initiate(service, idempotency_key="same-key"))
+
+    threads = [threading.Thread(target=run) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(results) == 8
+    for response in results:
+        _assert_refused(response)
+    assert forbid_provider == []
+
+
+def test_existing_transaction_for_a_key_is_never_replayed_into_a_submission(
+    forbid_provider: list[str],
+) -> None:
     repository = InMemoryTransactionRepository()
-    audit_logger = InMemoryAuditLogger()
-    approval_service = ApprovalService(approval_repository=InMemoryApprovalRepository())
-    service = PaymentService(
-        policy=PaymentPolicy(max_stk_amount=max_stk_amount),
-        payment_provider=DarajaPaymentProvider(daraja_client or MockDarajaClient()),
-        transaction_repository=repository,
-        audit_logger=audit_logger,
-        approval_service=approval_service,
-        metrics_recorder=InMemoryMetricsRecorder(),
-    )
-    return service, repository, audit_logger, approval_service
-
-
-def build_expiring_service_components(
-    *,
-    daraja_client: DarajaClientProtocol | None = None,
-) -> tuple[
-    PaymentService,
-    InMemoryTransactionRepository,
-    InMemoryAuditLogger,
-    ApprovalService,
-]:
-    repository = InMemoryTransactionRepository()
-    audit_logger = InMemoryAuditLogger()
-    approval_service = ApprovalService(
-        approval_repository=InMemoryApprovalRepository(),
-        expiry_minutes=0,
-    )
-    service = PaymentService(
-        policy=PaymentPolicy(max_stk_amount=500),
-        payment_provider=DarajaPaymentProvider(daraja_client or MockDarajaClient()),
-        transaction_repository=repository,
-        audit_logger=audit_logger,
-        approval_service=approval_service,
-        metrics_recorder=InMemoryMetricsRecorder(),
-    )
-    return service, repository, audit_logger, approval_service
-
-
-def build_high_risk_service_components(
-    *,
-    daraja_client: DarajaClientProtocol | None = None,
-) -> tuple[
-    PaymentService,
-    InMemoryTransactionRepository,
-    InMemoryAuditLogger,
-    ApprovalService,
-]:
-    repository = InMemoryTransactionRepository()
-    audit_logger = InMemoryAuditLogger()
-    approval_service = ApprovalService(
-        approval_repository=InMemoryApprovalRepository(),
-        high_risk_amount_threshold=50_000,
-        high_risk_required_reviewers=2,
-    )
-    service = PaymentService(
-        policy=PaymentPolicy(max_stk_amount=500),
-        payment_provider=DarajaPaymentProvider(daraja_client or MockDarajaClient()),
-        transaction_repository=repository,
-        audit_logger=audit_logger,
-        approval_service=approval_service,
-        metrics_recorder=InMemoryMetricsRecorder(),
-    )
-    return service, repository, audit_logger, approval_service
-
-
-def test_successful_mocked_stk_push() -> None:
-    service, repository, _audit_logger = build_service()
-
-    response = service.initiate_stk_push(
+    repository.save_pending_transaction(
         phone_number="254700000000",
         amount=1_000,
         account_reference="INV-001",
         description="Invoice payment",
+        checkout_request_id="ws_CO_EXISTING",
+        merchant_request_id="merchant_existing",
+        idempotency_key="replayed-key",
     )
 
-    assert response.status == "pending"
-    assert response.allowed is True
-    assert response.transaction_id is not None
-    assert response.checkout_request_id is not None
-    assert response.merchant_request_id is not None
+    response = _initiate(PaymentService(), idempotency_key="replayed-key")
 
-    transaction = repository.get_transaction(response.transaction_id)
-    assert transaction is not None
-    assert transaction.amount == 1_000
-    assert transaction.provider == "daraja"
-    assert transaction.rail == "mpesa"
-    assert transaction.provider_transaction_id == response.checkout_request_id
-    assert transaction.provider_reference == response.merchant_request_id
-    assert transaction.phone_number == "254700000000"
+    # The legacy service used to return (and could resubmit) the stored transaction.
+    _assert_refused(response)
+    assert response.idempotency_key is None
+    assert len(repository.list_transactions()) == 1
+    assert forbid_provider == []
 
 
-def test_amount_above_limit_returns_approval_required() -> None:
-    service, repository, audit_logger = build_service(max_stk_amount=500)
+# --- Replaces: approval execution tests (execute_approved_payment) ----------------------
 
-    response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=501,
-        account_reference="INV-002",
-        description="Invoice payment",
+
+def test_service_exposes_no_approval_execution_path() -> None:
+    service = PaymentService()
+
+    for retired in (
+        "execute_approved_payment",
+        "_execute_approved_payment_locked",
+        "_execute_approved_stk_push",
+        "_execute_stk_push",
+    ):
+        assert not hasattr(service, retired), retired
+    assert vars(service) == {}
+
+
+def test_in_memory_approval_reaching_quorum_never_submits(forbid_provider: list[str]) -> None:
+    approval_service = ApprovalService(
+        approval_repository=InMemoryApprovalRepository(),
+        high_risk_amount_threshold=HIGH_RISK_THRESHOLD,
+        high_risk_required_reviewers=2,
+    )
+    approval = approval_service.create_approval_request(
+        action="initiate_stk_push",
+        payload={
+            "phone_number": "254700000000",
+            "amount": HIGH_RISK_THRESHOLD + 1,
+            "account_reference": "INV-HIGH",
+            "description": "High-risk payment",
+            "idempotency_key": "high-risk-key",
+        },
+        reason="Legacy in-memory approval",
+        request_origin="mcp_agent",
     )
 
-    assert response.status == "approval_required"
-    assert response.allowed is False
-    assert response.requires_approval is True
-    assert response.approval_id is not None
-    assert response.transaction_id is None
-    assert repository.get_transaction("missing") is None
-    assert audit_logger.events == []
-
-
-def test_missing_phone_number_blocked() -> None:
-    service, _repository, audit_logger = build_service()
-
-    response = service.initiate_stk_push(
-        phone_number=None,
-        amount=1_000,
-        account_reference="INV-003",
-        description="Invoice payment",
+    first = approval_service.approve_request(
+        approval.approval_id, reviewer=verified_human("reviewer-1")
+    )
+    second = approval_service.approve_request(
+        approval.approval_id, reviewer=verified_human("reviewer-2")
     )
 
-    assert response.status == "blocked"
-    assert response.allowed is False
-    assert "Phone number is required" in response.reason
-    assert audit_logger.events == []
+    assert (first.status, second.status) == ("partially_approved", "approved")
+    # In-memory approval state is never an input to any provider submission.
+    assert forbid_provider == []
 
 
-def test_daraja_failure_returns_failed_response() -> None:
-    service, _repository, audit_logger = build_service(daraja_client=FailingDarajaClient())
+def test_initiation_creates_no_in_memory_or_durable_approval(forbid_provider: list[str]) -> None:
+    approval_repository = InMemoryApprovalRepository()
+    ApprovalService(approval_repository=approval_repository)
 
-    response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=1_000,
-        account_reference="INV-004",
-        description="Invoice payment",
-    )
+    _assert_refused(_initiate(PaymentService(), amount=MAX_STK_AMOUNT + 1))
 
-    assert response.status == "failed"
-    assert response.allowed is False
-    assert "Payment provider initiation failed" in response.reason
-    assert audit_logger.events == []
+    assert approval_repository.list_pending() == []
+    assert forbid_provider == []
 
 
-def test_audit_log_is_written_on_success() -> None:
-    service, _repository, audit_logger = build_service()
-
-    response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=1_000,
-        account_reference="INV-005",
-        description="Invoice payment",
-    )
-
-    assert len(audit_logger.events) == 1
-    event = audit_logger.events[0]
-    assert event.event_type == "stk_push_initiated"
-    assert event.payload["transaction_id"] == response.transaction_id
-    assert event.payload["amount"] == 1_000
-
-
-def test_duplicate_request_does_not_call_daraja_twice() -> None:
-    daraja_client = CountingDarajaClient()
-    service, _repository, _audit_logger = build_service(daraja_client=daraja_client)
-
-    first_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=1_000,
-        account_reference="INV-006",
-        description="Invoice payment",
-        idempotency_key="same-key",
-    )
-    second_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=1_000,
-        account_reference="INV-006",
-        description="Invoice payment",
-        idempotency_key="same-key",
-    )
-
-    assert daraja_client.stk_push_calls == 1
-    assert second_response.transaction_id == first_response.transaction_id
-    assert second_response.checkout_request_id == first_response.checkout_request_id
-    assert second_response.reason == "Existing transaction returned for idempotency key."
-
-
-def test_same_idempotency_key_returns_existing_transaction() -> None:
-    daraja_client = CountingDarajaClient()
-    service, _repository, _audit_logger = build_service(daraja_client=daraja_client)
-
-    first_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=1_000,
-        account_reference="INV-007",
-        description="Invoice payment",
-        idempotency_key="fixed-key",
-    )
-    second_response = service.initiate_stk_push(
-        phone_number="254711111111",
-        amount=9_000,
-        account_reference="DIFFERENT",
-        description="Different payment",
-        idempotency_key="fixed-key",
-    )
-
-    assert daraja_client.stk_push_calls == 1
-    assert second_response.transaction_id == first_response.transaction_id
-    assert second_response.idempotency_key == "fixed-key"
-
-
-def test_different_idempotency_key_creates_new_transaction() -> None:
-    daraja_client = CountingDarajaClient()
-    service, _repository, _audit_logger = build_service(daraja_client=daraja_client)
-
-    first_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=1_000,
-        account_reference="INV-008",
-        description="Invoice payment",
-        idempotency_key="key-one",
-    )
-    second_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=1_000,
-        account_reference="INV-008",
-        description="Invoice payment",
-        idempotency_key="key-two",
-    )
-
-    assert daraja_client.stk_push_calls == 2
-    assert second_response.transaction_id != first_response.transaction_id
-    assert second_response.idempotency_key == "key-two"
-
-
-def test_missing_idempotency_key_uses_deterministic_key() -> None:
-    daraja_client = CountingDarajaClient()
-    service, _repository, _audit_logger = build_service(daraja_client=daraja_client)
-
-    first_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=1_000,
-        account_reference="INV-009",
-        description="Invoice payment",
-    )
-    second_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=1_000,
-        account_reference="INV-009",
-        description="Invoice payment",
-    )
-
-    assert daraja_client.stk_push_calls == 1
-    assert first_response.idempotency_key is not None
-    assert second_response.idempotency_key == first_response.idempotency_key
+# --- Kept: repository and provider adapter behavior (independent of PaymentService) -----
 
 
 def test_repository_finds_transaction_by_idempotency_key() -> None:
-    _service, repository, _audit_logger = build_service()
+    repository = InMemoryTransactionRepository()
     transaction = repository.save_pending_transaction(
         phone_number="254700000000",
         amount=1_000,
@@ -381,354 +266,27 @@ def test_in_memory_repository_defaults_provider_fields() -> None:
     assert transaction.provider_reference is None
 
 
-def test_payment_using_airtel_mock_stores_provider_and_rail() -> None:
-    repository = InMemoryTransactionRepository()
-    service = PaymentService(
-        policy=PaymentPolicy(max_stk_amount=10_000),
-        payment_provider=AirtelMoneyMockProvider(),
-        transaction_repository=repository,
-        audit_logger=InMemoryAuditLogger(),
-        approval_service=ApprovalService(approval_repository=InMemoryApprovalRepository()),
-        metrics_recorder=InMemoryMetricsRecorder(),
-    )
-
-    response = service.initiate_stk_push(
+def test_airtel_mock_provider_reports_its_provider_and_rail() -> None:
+    response = AirtelMoneyMockProvider().initiate_payment(
         phone_number="254700000000",
         amount=1_000,
         account_reference="INV-AIRTEL-001",
         description="Invoice payment",
     )
 
-    assert response.transaction_id is not None
-    transaction = repository.get_transaction(response.transaction_id)
-    assert transaction is not None
-    assert transaction.provider == "airtel"
-    assert transaction.rail == "airtel_money"
-    assert transaction.provider_transaction_id == response.checkout_request_id
-    assert transaction.provider_reference == response.merchant_request_id
+    assert (response.provider, response.rail) == ("airtel", "airtel_money")
+    assert response.provider_transaction_id == response.checkout_request_id
+    assert response.provider_reference == response.merchant_request_id
 
 
-def test_above_limit_stk_creates_approval_request() -> None:
-    repository = InMemoryTransactionRepository()
-    audit_logger = InMemoryAuditLogger()
-    approval_service = ApprovalService(approval_repository=InMemoryApprovalRepository())
-    service = PaymentService(
-        policy=PaymentPolicy(max_stk_amount=500),
-        payment_provider=DarajaPaymentProvider(MockDarajaClient()),
-        transaction_repository=repository,
-        audit_logger=audit_logger,
-        approval_service=approval_service,
-        metrics_recorder=InMemoryMetricsRecorder(),
-    )
+def test_forbidden_client_fails_on_submission() -> None:
+    client = ForbiddenDarajaClient()
 
-    response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=501,
-        account_reference="INV-011",
-        description="Invoice payment",
-    )
-
-    assert response.status == "approval_required"
-    assert response.requires_approval is True
-    assert response.approval_id is not None
-    approval = approval_service.get_approval_request(response.approval_id)
-    assert approval is not None
-    assert approval.status == "pending"
-    assert approval.action == "initiate_stk_push"
-    assert approval.payload["amount"] == 501
-
-
-def test_daraja_not_called_when_approval_required() -> None:
-    daraja_client = CountingDarajaClient()
-    service, repository, _audit_logger = build_service(
-        max_stk_amount=500,
-        daraja_client=daraja_client,
-    )
-
-    response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=501,
-        account_reference="INV-012",
-        description="Invoice payment",
-    )
-
-    assert response.status == "approval_required"
-    assert daraja_client.stk_push_calls == 0
-    assert repository.list_transactions() == []
-
-
-def test_approving_pending_request_executes_stk_push() -> None:
-    daraja_client = CountingDarajaClient()
-    service, repository, _audit_logger, _approval_service = build_service_components(
-        max_stk_amount=500,
-        daraja_client=daraja_client,
-    )
-    approval_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=501,
-        account_reference="INV-013",
-        description="Invoice payment",
-        idempotency_key="approval-key",
-    )
-
-    assert approval_response.approval_id is not None
-    execution_response = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=REVIEWER,
-    )
-
-    assert execution_response.status == "approved"
-    assert execution_response.payment is not None
-    assert execution_response.payment.status == "pending"
-    assert execution_response.payment.idempotency_key == "approval-key"
-    assert daraja_client.stk_push_calls == 1
-    assert len(repository.list_transactions()) == 1
-
-
-def test_approval_execution_uses_original_payload() -> None:
-    daraja_client = CountingDarajaClient()
-    service, repository, _audit_logger, _approval_service = build_service_components(
-        max_stk_amount=500,
-        daraja_client=daraja_client,
-    )
-    approval_response = service.initiate_stk_push(
-        phone_number="254722222222",
-        amount=999,
-        account_reference="INV-014",
-        description="Original description",
-        idempotency_key="original-key",
-    )
-
-    assert approval_response.approval_id is not None
-    execution_response = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=REVIEWER,
-    )
-
-    assert execution_response.payment is not None
-    assert execution_response.payment.status == "pending"
-    transaction = repository.find_by_idempotency_key("original-key")
-    assert transaction is not None
-    assert transaction.phone_number == "254722222222"
-    assert transaction.amount == 999
-    assert transaction.account_reference == "INV-014"
-    assert transaction.description == "Original description"
-
-
-def test_duplicate_approval_does_not_execute_twice() -> None:
-    daraja_client = CountingDarajaClient()
-    service, _repository, _audit_logger, _approval_service = build_service_components(
-        max_stk_amount=500,
-        daraja_client=daraja_client,
-    )
-    approval_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=501,
-        account_reference="INV-015",
-        description="Invoice payment",
-        idempotency_key="duplicate-approval-key",
-    )
-
-    assert approval_response.approval_id is not None
-    first_execution = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=REVIEWER,
-    )
-    second_execution = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=REVIEWER,
-    )
-
-    assert first_execution.payment is not None
-    assert first_execution.payment.status == "pending"
-    assert second_execution.status == "blocked"
-    assert second_execution.payment is None
-    assert daraja_client.stk_push_calls == 1
-
-
-def test_rejected_request_cannot_execute() -> None:
-    daraja_client = CountingDarajaClient()
-    service, _repository, _audit_logger, approval_service = build_service_components(
-        max_stk_amount=500,
-        daraja_client=daraja_client,
-    )
-    approval_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=501,
-        account_reference="INV-016",
-        description="Invoice payment",
-    )
-
-    assert approval_response.approval_id is not None
-    approval_service.reject_request(approval_response.approval_id, reviewer=REVIEWER)
-    execution_response = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=REVIEWER,
-    )
-
-    assert execution_response.status == "blocked"
-    assert execution_response.payment is None
-    assert daraja_client.stk_push_calls == 0
-
-
-def test_expired_approval_cannot_execute_payment() -> None:
-    daraja_client = CountingDarajaClient()
-    service, repository, _audit_logger, _approval_service = build_expiring_service_components(
-        daraja_client=daraja_client
-    )
-    approval_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=501,
-        account_reference="INV-EXPIRED",
-        description="Invoice payment",
-    )
-
-    assert approval_response.approval_id is not None
-    execution_response = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=REVIEWER,
-    )
-
-    assert execution_response.status == "expired"
-    assert execution_response.allowed is False
-    assert execution_response.payment is None
-    assert daraja_client.stk_push_calls == 0
-    assert repository.list_transactions() == []
-
-
-def test_missing_approval_id_returns_not_found() -> None:
-    service, _repository, _audit_logger, _approval_service = build_service_components()
-
-    execution_response = service.execute_approved_payment("missing", reviewer=REVIEWER)
-
-    assert execution_response.status == "not_found"
-    assert execution_response.allowed is False
-    assert execution_response.payment is None
-
-
-def test_daraja_failure_after_approval_is_handled_cleanly() -> None:
-    service, _repository, _audit_logger, _approval_service = build_service_components(
-        max_stk_amount=500,
-        daraja_client=FailingDarajaClient(),
-    )
-    approval_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=501,
-        account_reference="INV-017",
-        description="Invoice payment",
-    )
-
-    assert approval_response.approval_id is not None
-    execution_response = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=REVIEWER,
-    )
-
-    assert execution_response.status == "approved"
-    assert execution_response.allowed is False
-    assert execution_response.approval is not None
-    assert execution_response.approval.status == "approved"
-    assert execution_response.payment is not None
-    assert execution_response.payment.status == "failed"
-
-
-def test_idempotency_prevents_duplicate_execution_for_approved_payload() -> None:
-    daraja_client = CountingDarajaClient()
-    service, repository, _audit_logger, approval_service = build_service_components(
-        max_stk_amount=500,
-        daraja_client=daraja_client,
-    )
-    first_approval = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=501,
-        account_reference="INV-018",
-        description="Invoice payment",
-        idempotency_key="shared-approved-key",
-    )
-    second_approval = approval_service.create_approval_request(
-        action="initiate_stk_push",
-        payload={
-            "phone_number": "254700000000",
-            "amount": 501,
-            "account_reference": "INV-018",
-            "description": "Invoice payment",
-            "idempotency_key": "shared-approved-key",
-        },
-        reason="Manual duplicate approval.",
-    )
-
-    assert first_approval.approval_id is not None
-    first_execution = service.execute_approved_payment(
-        first_approval.approval_id,
-        reviewer=REVIEWER,
-    )
-    second_execution = service.execute_approved_payment(
-        second_approval.approval_id,
-        reviewer=REVIEWER,
-    )
-
-    assert first_execution.payment is not None
-    assert second_execution.payment is not None
-    assert second_execution.payment.reason == "Existing transaction returned for idempotency key."
-    assert daraja_client.stk_push_calls == 1
-    assert len(repository.list_transactions()) == 1
-
-
-def test_high_risk_approval_executes_after_second_distinct_reviewer() -> None:
-    daraja_client = CountingDarajaClient()
-    service, repository, _audit_logger, _approval_service = build_high_risk_service_components(
-        daraja_client=daraja_client
-    )
-    approval_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=50_000,
-        account_reference="INV-HIGH-RISK",
-        description="High risk payment",
-        idempotency_key="high-risk-key",
-    )
-
-    assert approval_response.approval_id is not None
-    first_execution = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=verified_human("operator-1"),
-    )
-    second_execution = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=verified_human("operator-2"),
-    )
-
-    assert first_execution.status == "partially_approved"
-    assert first_execution.payment is None
-    assert second_execution.status == "approved"
-    assert second_execution.payment is not None
-    assert second_execution.payment.status == "pending"
-    assert daraja_client.stk_push_calls == 1
-    assert len(repository.list_transactions()) == 1
-
-
-def test_same_reviewer_does_not_execute_high_risk_payment_twice() -> None:
-    daraja_client = CountingDarajaClient()
-    service, repository, _audit_logger, _approval_service = build_high_risk_service_components(
-        daraja_client=daraja_client
-    )
-    approval_response = service.initiate_stk_push(
-        phone_number="254700000000",
-        amount=50_000,
-        account_reference="INV-HIGH-RISK-DUP",
-        description="High risk payment",
-    )
-
-    assert approval_response.approval_id is not None
-    service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=verified_human("operator-1"),
-    )
-    duplicate_execution = service.execute_approved_payment(
-        approval_response.approval_id,
-        reviewer=verified_human("operator-1"),
-    )
-
-    assert duplicate_execution.status == "blocked"
-    assert duplicate_execution.payment is None
-    assert daraja_client.stk_push_calls == 0
-    assert repository.list_transactions() == []
+    with pytest.raises(AssertionError):
+        DarajaPaymentProvider(client).initiate_payment(
+            phone_number="254700000000",
+            amount=1,
+            account_reference="INV",
+            description="Guard self-check",
+        )
+    assert client.stk_push_calls == 1

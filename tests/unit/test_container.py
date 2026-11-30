@@ -53,8 +53,10 @@ def test_services_are_correctly_wired() -> None:
         description="Invoice payment",
     )
 
-    assert response.status == "approval_required"
-    assert response.requires_approval is True
+    # E3.3b: the legacy service is contained; it never creates approvals or payments.
+    assert response.status == "payment_initiation_unavailable"
+    assert response.allowed is False and response.approval_id is None
+    assert vars(container.payment_service) == {}
 
 
 def test_mcp_server_uses_container() -> None:
@@ -69,7 +71,9 @@ def test_mcp_server_uses_container() -> None:
         description="Invoice payment",
     )
 
-    assert response["status"] == "pending"
+    # E3.3b: the payment tool stays registered but fails closed.
+    assert response["status"] == "payment_initiation_unavailable"
+    assert container.transaction_repository.list_transactions() == []
     assert set(list_registered_tool_names(server)) == {
         "initiate_stk_push",
         "initiate_payment",
@@ -80,7 +84,7 @@ def test_mcp_server_uses_container() -> None:
         "get_failed_transactions",
         "run_reconciliation",
     }
-    assert container.transaction_repository.list_transactions() != []
+    assert container.transaction_repository.list_transactions() == []
 
 
 def test_container_selects_real_daraja_client_for_sandbox_mode() -> None:

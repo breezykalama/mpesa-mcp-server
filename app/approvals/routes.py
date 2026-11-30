@@ -1,4 +1,12 @@
-"""Operator-facing approval routes."""
+"""Operator-facing routes for legacy in-memory approval requests.
+
+Listing, reading, rejecting and expiring legacy requests are unchanged. Approving one
+is retired (E3.3b): ``POST /approvals/{approval_id}/approve`` used to record an
+in-memory approval and then submit the payment to the provider. It now fails closed
+with ``410 Gone`` for every authenticated approver, changes no state and never reaches
+a payment provider. Durable approvals are decided through ``/durable-approvals``, which
+never executes a payment either.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +26,6 @@ from app.approvals.service import (
 from app.auth.security import OperatorPrincipal, require_approver
 from app.bootstrap.container import AppContainer
 from app.callbacks.routes import get_app_container
-from app.services.payment_service import ApprovalExecutionResponse, PaymentService
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
 logger = logging.getLogger(__name__)
@@ -30,14 +37,6 @@ def get_approval_service(
     """Return the approval service dependency."""
 
     return container.approval_service
-
-
-def get_payment_service(
-    container: Annotated[AppContainer, Depends(get_app_container)],
-) -> PaymentService:
-    """Return the payment service dependency."""
-
-    return container.payment_service
 
 
 @router.get("/pending", response_model=None)
@@ -103,36 +102,47 @@ def get_approval(
     return approval
 
 
+LEGACY_APPROVAL_RETIRED_STATUS = "legacy_approval_retired"
+LEGACY_APPROVAL_RETIRED_REASON = (
+    "Approving legacy payment requests is retired: it executed payments without durable"
+    " human authorization. Nothing was approved and no payment was initiated. Payments"
+    " are approved through the durable approval workflow and are not executed by any"
+    " entry point yet."
+)
+
+
 @router.post("/{approval_id}/approve", response_model=None)
 def approve_payment_request(
     approval_id: str,
-    payment_service: Annotated[PaymentService, Depends(get_payment_service)],
+    _container: Annotated[AppContainer, Depends(get_app_container)],
     principal: Annotated[OperatorPrincipal, Depends(require_approver)],
-) -> ApprovalExecutionResponse | JSONResponse:
-    """Approve and execute an approval request.
+) -> JSONResponse:
+    """Refuse: legacy approval (and its payment execution) is retired (E3.3b).
 
-    The reviewer is always the server-authenticated principal. No request body or
-    header other than the verified credential influences the reviewer identity.
+    Authentication is still required, and the container dependency keeps the startup
+    safety gate in force for this route like every other one. The request is never
+    looked up, so the response is identical for every approval ID and reveals nothing;
+    no state changes.
     """
 
-    response = payment_service.execute_approved_payment(
-        approval_id,
-        reviewer=principal,
-    )
     logger.info(
-        "Approval approve endpoint completed.",
+        "Retired legacy approval endpoint refused.",
         extra={
-            "event_type": "approval_route_approved",
-            "approval_id": approval_id,
-            "status": response.status,
+            "event_type": "legacy_approval_retired",
+            "approval_id": approval_id[:64],
+            "operator_id": principal.operator_id,
+            "status": LEGACY_APPROVAL_RETIRED_STATUS,
         },
     )
-    if response.status == "not_found":
-        return _response_with_status(response, status.HTTP_404_NOT_FOUND)
-    if response.status == REVIEWER_NOT_AUTHORIZED_STATUS:
-        return _response_with_status(response, status.HTTP_403_FORBIDDEN)
-
-    return response
+    return JSONResponse(
+        status_code=status.HTTP_410_GONE,
+        content={
+            "status": LEGACY_APPROVAL_RETIRED_STATUS,
+            "allowed": False,
+            "reason": LEGACY_APPROVAL_RETIRED_REASON,
+            "payment_execution": "not_performed",
+        },
+    )
 
 
 @router.post("/{approval_id}/reject", response_model=None)
@@ -172,7 +182,7 @@ def _not_found_response() -> JSONResponse:
 
 
 def _response_with_status(
-    response: ApprovalExecutionResponse | ApprovalServiceResponse,
+    response: ApprovalServiceResponse,
     status_code: int,
 ) -> JSONResponse:
     return JSONResponse(

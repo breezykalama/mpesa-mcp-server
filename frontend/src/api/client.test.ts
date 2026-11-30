@@ -17,3 +17,12 @@ describe("operator token storage", () => {
     expect(getStoredToken()).toBe("");
   });
 });
+
+describe("legacy approval containment", () => {
+  it("exposes no client call to the retired legacy approve route", async () => {
+    const client = await import("./client");
+
+    expect("approvePaymentRequest" in client).toBe(false);
+    expect(typeof client.rejectPaymentRequest).toBe("function");
+  });
+});

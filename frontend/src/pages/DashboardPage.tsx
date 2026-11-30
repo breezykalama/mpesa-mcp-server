@@ -89,15 +89,17 @@ export function DashboardPage() {
           <div className="panel-header">
             <div>
               <h2 className="text-base font-semibold">Pending Approvals</h2>
-              <p className="mt-1 text-sm text-muted">Human decisions before risky execution.</p>
+              <p className="mt-1 text-sm text-muted">
+                Legacy requests can be rejected here. Approving them is retired: it executed
+                payments without durable human authorization.
+              </p>
             </div>
           </div>
           <div className="p-5">
             <ApprovalsPanel
               approvals={data.approvals.data}
-              isDeciding={data.approve.isPending || data.reject.isPending}
+              isDeciding={data.reject.isPending}
               isLoading={data.approvals.isLoading}
-              onApprove={(approvalId) => data.approve.mutate(approvalId)}
               onReject={(approvalId) => data.reject.mutate(approvalId)}
             />
           </div>

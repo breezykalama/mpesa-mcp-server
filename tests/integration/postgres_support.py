@@ -50,3 +50,43 @@ def disposable_postgres_url() -> str:
     if not (url.database or "").endswith("_test"):
         pytest.fail(f"{POSTGRES_URL_ENV} database name must end with '_test'")
     return raw_url
+
+
+VERIFIED_REQUESTER_SUBJECT = "verified-requester-e33b"
+"""Requester recorded by ``link_verified_admission``; distinct from every test approver."""
+
+
+def link_verified_admission(session_factory: object, approval_id: str) -> None:
+    """Record the admission that binds a pending approval to a verified requester.
+
+    Since E3.3b, preparation requires the persisted admission of a verified (OIDC JWKS)
+    requester who is not among the approvers. Tests that create durable approvals
+    directly call this right after creating the approval, as admission would. Admission
+    binds an intent key to exactly one approval, so a second approval for an already
+    admitted intent is left unlinked (and is never preparable).
+    """
+
+    from app.storage.models import ApprovalRequestModel, PaymentIntentAdmissionModel
+    from sqlalchemy import func
+    from tests.identity_fixtures import VERIFIED_TEST_ISSUER
+
+    with session_factory() as session, session.begin():  # type: ignore[operator]
+        approval = session.get(ApprovalRequestModel, approval_id)
+        assert approval is not None
+        intent_key = approval.payment_payload["idempotency_key"]
+        if session.get(PaymentIntentAdmissionModel, intent_key) is not None:
+            return
+        session.add(
+            PaymentIntentAdmissionModel(
+                intent_key=intent_key,
+                approval_id=approval_id,
+                payload_hash=approval.payload_hash,
+                amount=approval.payment_payload["amount"],
+                currency="KES",
+                requester_type="operator",
+                requester_issuer=VERIFIED_TEST_ISSUER,
+                requester_subject=VERIFIED_REQUESTER_SUBJECT,
+                requester_principal_type="application",
+                admitted_at=func.clock_timestamp(),
+            )
+        )

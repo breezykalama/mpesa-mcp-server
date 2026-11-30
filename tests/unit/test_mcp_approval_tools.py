@@ -1,6 +1,8 @@
 """Tests proving MCP agents hold no approval decision authority.
 
-AI agents may request payments, but must never approve or reject them.
+AI agents must never approve or reject payments. Since E3.3b they cannot request them
+through MCP either: both payment tools fail closed (no authenticated requester identity)
+and create no approval, in memory or durable.
 """
 
 from __future__ import annotations
@@ -17,7 +19,6 @@ from app.mcp.server import (
     list_registered_tool_names,
 )
 from app.policy.tool_policy import AGENT_FORBIDDEN_TOOLS, ToolPolicyEngine
-from tests.unit.test_mcp_tools import RecordingPaymentService
 
 DECISION_TOOLS = ("approve_payment_request", "reject_payment_request")
 TEST_DATABASE_URL = "postgresql+asyncpg://mpesa:mpesa@localhost:5432/mpesa_mcp"
@@ -64,13 +65,19 @@ def test_no_mcp_handler_can_reach_approval_decisions(
 
     monkeypatch.setattr(container.approval_service, "approve_request", fail)
     monkeypatch.setattr(container.approval_service, "reject_request", fail)
-    monkeypatch.setattr(container.payment_service, "execute_approved_payment", fail)
+    monkeypatch.setattr(container.payment_service, "initiate_stk_push", fail)
 
     handlers = create_tool_handlers(container)
     handlers["initiate_stk_push"](
         phone_number="254700000000",
         amount=container.settings.max_stk_amount + 1,
         account_reference="INV-AGENT-001",
+        description="Agent requested payment",
+    )
+    handlers["initiate_payment"](
+        phone_number="254700000000",
+        amount=1_000,
+        account_reference="INV-AGENT-001B",
         description="Agent requested payment",
     )
     handlers["get_today_summary"]()
@@ -136,57 +143,41 @@ def test_server_refuses_to_register_forbidden_tool(
         create_mcp_server(container=AppContainer.mock())
 
 
-def test_agent_payment_request_creates_pending_approval_without_provider_call() -> None:
+@pytest.mark.parametrize("tool", ["initiate_stk_push", "initiate_payment"])
+def test_agent_payment_request_creates_nothing_and_calls_no_provider(tool: str) -> None:
+    # Replaces the test in which an above-limit agent request created a pending
+    # in-memory approval: since E3.3b the request is refused and nothing is created.
     container = AppContainer.mock()
     handlers = create_tool_handlers(container)
 
-    response = handlers["initiate_stk_push"](
+    response = handlers[tool](
         phone_number="254700000000",
         amount=container.settings.max_stk_amount + 1,
         account_reference="INV-AGENT-002",
         description="Agent requested payment",
     )
 
-    approval = container.approval_service.get_approval_request(response["data"]["approval_id"])
-    assert response["status"] == "approval_required"
-    assert approval is not None
-    assert approval.status == "pending"
-    assert approval.reviewer_ids == []
+    assert response["status"] == mcp_tools.PAYMENT_INITIATION_UNAVAILABLE_STATUS
+    assert response["data"] == {}
+    assert container.approval_service.list_pending_requests() == []
     assert container.transaction_repository.list_transactions() == []
+    assert not [e for e in container.audit_logger.events if e.event_type == "approval_created"]
 
 
-def test_agent_payment_request_is_attributed_to_mcp_agent_not_a_human() -> None:
+def test_mcp_agent_is_never_presented_as_a_verified_requester() -> None:
+    # Replaces the request-origin attribution tests: no request is created at all, and
+    # the refusal states that MCP callers have no authenticated requester identity.
     container = AppContainer.mock()
     handlers = create_tool_handlers(container)
 
-    handlers["initiate_stk_push"](
+    response = handlers["initiate_stk_push"](
         phone_number="254700000000",
-        amount=container.settings.max_stk_amount + 1,
-        account_reference="INV-AGENT-003",
-        description="Agent requested payment",
+        amount=1_000,
+        account_reference="INV-001",
+        description="Invoice payment",
     )
 
-    created = [
-        event for event in container.audit_logger.events if event.event_type == "approval_created"
-    ]
-    assert len(created) == 1
-    assert created[0].actor == "mcp_agent"
-    assert created[0].payload["request_origin"] == "mcp_agent"
-    assert created[0].operator_subject is None
-    assert created[0].operator_roles is None
-
-
-def test_mcp_initiate_tools_pass_mcp_agent_request_origin() -> None:
-    service = RecordingPaymentService()
-
-    mcp_tools.initiate_stk_push_tool(
-        {
-            "phone_number": "254700000000",
-            "amount": 1_000,
-            "account_reference": "INV-001",
-            "description": "Invoice payment",
-        },
-        service,
+    assert "no authenticated requester identity" in response["reason"]
+    assert container.audit_logger.events == [] or all(
+        event.operator_subject is None for event in container.audit_logger.events
     )
-
-    assert service.request_origin == "mcp_agent"

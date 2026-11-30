@@ -62,6 +62,7 @@ from tests.identity_fixtures import (
     static_token_identity,
     verified_human,
 )
+from tests.integration.postgres_support import link_verified_admission
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 TRUSTED = frozenset({VERIFIED_TEST_ISSUER})
@@ -139,7 +140,6 @@ def no_live_payment_path(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("the live payment service must not be used")
 
     monkeypatch.setattr(PaymentService, "initiate_stk_push", forbidden)
-    monkeypatch.setattr(PaymentService, "execute_approved_payment", forbidden)
 
 
 @pytest.fixture
@@ -228,6 +228,7 @@ def _approved(approvals: PostgresApprovalRepository, intent: PaymentIntent) -> s
         correlation_id="corr-e32",
     )
     approval_id = record.approval.approval_id
+    link_verified_admission(approvals._session_factory, approval_id)  # noqa: SLF001
     approvals.record_decision(
         approval_id, reviewer=verified_human(f"approver-{uuid4()}"), decision="approve"
     )
