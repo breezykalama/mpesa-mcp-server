@@ -706,3 +706,36 @@ def test_production_gate_is_unchanged() -> None:
     issues = collect_config_issues(Settings(app_env="production"))
 
     assert APPROVAL_PERSISTENCE_ISSUE in {issue.setting for issue in issues}
+
+
+# --- Read-only inspection (E3.4b.1) ----------------------------------------------------------
+
+
+def test_inspection_reports_eligibility_without_reserving_anything(
+    orchestrator: PaymentExecutionOrchestrator,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+) -> None:
+    approval_id = _approved(session_factory)
+
+    inspected = orchestrator.inspect(approval_id, executor=_executor())
+
+    assert (inspected.status, inspected.prepared) == ("eligible", False)
+    assert inspected.claim_token is None
+    _never_dispatched(inspected)
+    assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
+    # The authoritative, locked preparation still decides.
+    assert orchestrator.prepare(approval_id, executor=_executor()).status == "ready"
+    after = orchestrator.inspect(approval_id, executor=_executor())
+    assert (after.status, after.claim_token) == ("already_prepared", None)
+
+
+def test_inspection_applies_the_same_refusals_as_preparation(
+    orchestrator: PaymentExecutionOrchestrator, session_factory: sessionmaker[Session]
+) -> None:
+    pending, _ = _admit(session_factory)
+    mcp = _approved(session_factory, requester=MCP_AGENT)
+
+    assert orchestrator.inspect(pending, executor=_executor()).status == "approval_pending"
+    assert orchestrator.inspect(mcp, executor=_executor()).status == "requester_unverified"
+    assert orchestrator.inspect(pending, executor=None).status == "execution_not_authorized"

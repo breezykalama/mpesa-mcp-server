@@ -43,7 +43,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -98,6 +98,7 @@ PAYLOAD_FIELDS = {
 
 PreparationStatus = Literal[
     "ready",
+    "eligible",
     "already_prepared",
     "approval_not_found",
     "approval_integrity_failure",
@@ -118,6 +119,7 @@ PreparationStatus = Literal[
 
 REASONS: dict[str, str] = {
     "ready": "Execution claim and attempt reserved; no payment has been submitted.",
+    "eligible": "Payment is eligible for preparation; nothing was reserved or written.",
     "already_prepared": "Payment intent is already prepared; the execution right is not re-issued.",
     "approval_not_found": "Approval request was not found.",
     "approval_integrity_failure": "Stored approval payload failed its integrity check.",
@@ -320,6 +322,34 @@ class PaymentExecutionPreparationService:
         except SQLAlchemyError:
             return _refusal("storage_unavailable")
 
+    def assess(self, approval_id: str, *, intent: PaymentIntent) -> PreparationResult:
+        """Run every preparation check read-only; reserve and write nothing (E3.4b.1).
+
+        The checks are exactly those ``prepare`` applies, in a PostgreSQL
+        ``READ ONLY`` transaction without row locks, so nothing can be written and no
+        concurrent decision or preparation is blocked. ``eligible`` is advisory: only
+        ``prepare`` decides, under the row lock. No result carries a claim token.
+        """
+
+        if not isinstance(intent, PaymentIntent):
+            raise TypeError("intent must be a PaymentIntent")
+        try:
+            with self._session_factory() as session, session.begin():
+                if session.get_bind().dialect.name == "postgresql":
+                    session.execute(text("SET TRANSACTION READ ONLY"))
+                self._check_eligibility(session, approval_id, intent, lock=False)
+                return PreparationResult(status="eligible", ready=False, reason=REASONS["eligible"])
+        except _Refused as refused:
+            return _refusal(
+                refused.status,
+                preparation=refused.preparation,
+                mismatched_fields=refused.mismatched_fields,
+            )
+        except ApprovalIntegrityError:
+            return _refusal("approval_integrity_failure")
+        except SQLAlchemyError:
+            return _refusal("storage_unavailable")
+
     def get_preparation(self, approval_id: str) -> PreparationRecord | None:
         """Return the persisted preparation for ``approval_id``, or ``None``."""
 
@@ -330,21 +360,25 @@ class PaymentExecutionPreparationService:
         except SQLAlchemyError as exc:
             raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
 
-    def _prepare_locked(
-        self,
-        session: Session,
-        approval_id: str,
-        intent: PaymentIntent,
-        correlation_id: str | None,
-    ) -> PreparationResult:
-        # The same row lock D3 decisions, D4.3 expiry and E1 claims take: concurrent
-        # preparers of one approval serialize here, across processes and workers.
-        approval = session.scalars(
+    def _check_eligibility(
+        self, session: Session, approval_id: str, intent: PaymentIntent, *, lock: bool
+    ) -> None:
+        """Every preparation check, raising ``_Refused`` on the first failure.
+
+        With ``lock`` (``prepare``) the approval row is locked, the same row lock D3
+        decisions, D4.3 expiry and E1 claims take, so concurrent preparers of one
+        approval serialize across processes and workers. Without it (``assess``) the
+        checks run in a read-only transaction and the outcome is advisory only.
+        """
+
+        query = (
             select(ApprovalRequestModel)
             .where(ApprovalRequestModel.approval_id == approval_id)
-            .with_for_update()
             .execution_options(populate_existing=True)
-        ).one_or_none()
+        )
+        if lock:
+            query = query.with_for_update()
+        approval = session.scalars(query).one_or_none()
         if approval is None:
             raise _Refused("approval_not_found")
         _verify_payload_integrity(approval)
@@ -389,6 +423,15 @@ class PaymentExecutionPreparationService:
             raise _Refused("intent_already_prepared")
         # Last check before the execution right is reserved (E3.3b).
         _require_separation(session, approval, intent, approvers)
+
+    def _prepare_locked(
+        self,
+        session: Session,
+        approval_id: str,
+        intent: PaymentIntent,
+        correlation_id: str | None,
+    ) -> PreparationResult:
+        self._check_eligibility(session, approval_id, intent, lock=True)
 
         outcome = self._claims.claim_within(session, approval_id, correlation_id=correlation_id)
         attempt = self._attempts.record_attempt_within(
