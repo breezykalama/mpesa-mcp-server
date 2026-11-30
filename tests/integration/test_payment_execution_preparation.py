@@ -776,7 +776,9 @@ def test_preparations_are_append_only_and_bound_to_the_approved_intent(
     _expect_restrict(
         engine, "DELETE FROM payment_execution_preparations WHERE preparation_id = :id", params
     )
-    _expect_restrict(engine, "TRUNCATE payment_execution_preparations", {})
+    # CASCADE reaches the guard triggers; plain TRUNCATE is refused earlier by the
+    # E3.2 dispatch-operation foreign key.
+    _expect_restrict(engine, "TRUNCATE payment_execution_preparations CASCADE", {})
 
     # A linkage row for an existing attempt but a different intent or amount is refused.
     other = _intent()

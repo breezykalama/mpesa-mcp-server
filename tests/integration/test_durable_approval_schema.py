@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 from tests.integration.postgres_support import alembic_config
 
-HEAD_REVISION = "0014_payment_execution_prepare"
+HEAD_REVISION = "0015_payment_dispatch_operations"
 """Current Alembic head; downgrading to 0007 also removes the later E1 and E2 schema."""
 PREVIOUS_REVISION = "0007_audit_operator_roles"
 

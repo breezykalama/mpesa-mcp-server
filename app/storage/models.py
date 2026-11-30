@@ -637,3 +637,69 @@ class PaymentExecutionPreparationModel(Base):
     prepared_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
     )
+
+
+class PaymentDispatchOperationModel(Base):
+    """The single durable record of sending one prepared payment to the provider (E3.2).
+
+    ``reserved`` -> ``dispatch_started`` (committed, with ``submission_started`` evidence,
+    before the provider call) -> ``acknowledged`` / ``provider_rejected`` / ``uncertain``;
+    or ``reserved`` -> ``refused`` (nothing sent). Unique per preparation, intent, claim,
+    attempt and submission key. Migration ``0015_payment_dispatch_operations`` adds the
+    PostgreSQL guard triggers that enforce the lifecycle and bindings.
+    """
+
+    __tablename__ = "payment_dispatch_operations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["preparation_id"],
+            ["payment_execution_preparations.preparation_id"],
+            name="fk_payment_dispatch_operations_preparation",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["submission_evidence_id"],
+            ["payment_execution_evidence.evidence_id"],
+            name="fk_payment_dispatch_operations_submission_evidence",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["outcome_evidence_id"],
+            ["payment_execution_evidence.evidence_id"],
+            name="fk_payment_dispatch_operations_outcome_evidence",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("preparation_id", name="uq_payment_dispatch_operations_preparation"),
+        UniqueConstraint("intent_key", name="uq_payment_dispatch_operations_intent_key"),
+        UniqueConstraint("claim_id", name="uq_payment_dispatch_operations_claim_id"),
+        UniqueConstraint("attempt_id", name="uq_payment_dispatch_operations_attempt_id"),
+        UniqueConstraint("submission_key", name="uq_payment_dispatch_operations_submission_key"),
+    )
+
+    operation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    preparation_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    intent_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    approval_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    claim_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    attempt_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    submission_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    executor_worker: Mapped[str] = mapped_column(String(255), nullable=False)
+    requested_by_issuer: Mapped[str] = mapped_column(String(512), nullable=False)
+    requested_by_subject: Mapped[str] = mapped_column(String(255), nullable=False)
+    requested_by_authentication_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    requested_by_principal_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    reserved_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    dispatch_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submission_evidence_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    outcome_evidence_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    checkout_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    merchant_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    response_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    failure_classification: Mapped[str | None] = mapped_column(String(64), nullable=True)
