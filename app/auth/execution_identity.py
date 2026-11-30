@@ -1,7 +1,7 @@
 """Authenticated execution-service identity (Slice E3.3c).
 
-Only the trusted internal execution service may ever operate controlled payment
-submission (``app.payments.payment_submission``). This module establishes that identity
+Only the trusted internal execution service may ever operate controlled provider
+submission (E3.2). This module establishes that identity
 from a bearer token, reusing the existing OIDC JWKS verification
 (``JWKSOIDCIdentityProvider.verify_claims``); it adds no identity provider of its own.
 

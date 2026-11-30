@@ -17,6 +17,7 @@ skip unless ``MPESA_TEST_POSTGRES_URL`` points at a local disposable ``*_test`` 
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -26,6 +27,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from app.approvals.postgres_repository import PostgresApprovalRepository
+from app.auth.execution_identity import ExecutionAuthenticator, VerifiedExecutionIdentity
 from app.auth.oidc import OperatorIdentity
 from app.bootstrap.container import AppContainer
 from app.config import Settings
@@ -43,6 +45,7 @@ from app.payments.execution_preparation import (
     PaymentExecutionPreparationService,
     PaymentIntent,
 )
+from app.payments.payment_admission import MCP_AGENT
 from app.payments.payment_submission import PaymentSubmissionService, SubmissionResult
 from app.payments.provider_verification import AttemptCorrelationContext
 from app.payments.providers import DarajaPaymentProvider, PaymentInitiationResponse
@@ -63,13 +66,20 @@ from tests.identity_fixtures import (
     verified_human,
 )
 from tests.integration.postgres_support import link_verified_admission
+from tests.unit.test_execution_identity import (
+    EXECUTOR,
+    execution_token,
+    make_execution_authenticator,
+)
+from tests.unit.test_oidc_jwks_provider import ISSUER as EXECUTION_ISSUER
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 TRUSTED = frozenset({VERIFIED_TEST_ISSUER})
 OTHER_ISSUER = "https://login.example.test/other-tenant/v2.0"
 WORKER = "submission-worker-1"
-EXECUTOR_SUBJECT = "payment-execution-service"
-ALLOWED_EXECUTORS = frozenset({EXECUTOR_SUBJECT})
+EXECUTOR_SUBJECT = EXECUTOR
+AUTHENTICATOR = make_execution_authenticator()
+"""Execution authority for these tests: a real ``ExecutionAuthenticator`` over a mock JWKS."""
 RESTRICT_VIOLATION = "23001"
 UNIQUE_VIOLATION = "23505"
 POLICY_SNAPSHOT: dict[str, Any] = {
@@ -85,14 +95,24 @@ class _Crash(BaseException):
     """Simulates a process dying (not an ordinary, catchable error)."""
 
 
-def _executor(**overrides: Any) -> OperatorIdentity:
+def _executor(authenticator: ExecutionAuthenticator = AUTHENTICATOR) -> VerifiedExecutionIdentity:
+    """An execution identity minted from a signed execution-service token."""
+
+    result = authenticator.authenticate(execution_token())
+    assert result.identity is not None, result
+    return result.identity
+
+
+def _forged_operator_executor(**overrides: Any) -> OperatorIdentity:
+    """What the pre-E3.3c service accepted: a caller-built application identity."""
+
     values: dict[str, Any] = {
         "subject": EXECUTOR_SUBJECT,
         "display_name": "Payment Execution Service",
         "roles": ["viewer"],
         "authentication_method": "oidc_jwks",
         "principal_type": "application",
-        "issuer": VERIFIED_TEST_ISSUER,
+        "issuer": EXECUTION_ISSUER,
     }
     values.update(overrides)
     return OperatorIdentity(**values)
@@ -164,15 +184,13 @@ def _service(
     daraja: FakeDaraja,
     *,
     worker_id: str = WORKER,
-    issuers: frozenset[str] = TRUSTED,
-    executors: frozenset[str] = ALLOWED_EXECUTORS,
+    authenticator: ExecutionAuthenticator | None = AUTHENTICATOR,
 ) -> PaymentSubmissionService:
     return PaymentSubmissionService(
         session_factory,
         worker_id=worker_id,
         provider=DarajaPaymentProvider(daraja),
-        trusted_execution_issuers=issuers,
-        allowed_execution_subjects=executors,
+        execution_authenticator=authenticator,
     )
 
 
@@ -266,7 +284,7 @@ def _submit(
     *,
     key: str | None = None,
     token: str | None = None,
-    executor: OperatorIdentity | None = None,
+    executor: Any = None,
 ) -> SubmissionResult:
     return service.submit(
         prep.preparation_id,
@@ -365,7 +383,7 @@ def test_authorized_submission_dispatches_exactly_once_from_the_approved_payload
     assert (operation.submission_key, operation.response_code) == ("submit-once", "0")
     assert (operation.requested_by_subject, operation.requested_by_issuer) == (
         EXECUTOR_SUBJECT,
-        VERIFIED_TEST_ISSUER,
+        EXECUTION_ISSUER,
     )
     assert operation.executor_worker == WORKER
     assert operation.dispatch_started_at is not None and operation.finished_at is not None
@@ -413,42 +431,72 @@ def test_replay_of_a_completed_operation_never_calls_the_provider_again(
 # --- Authority, ownership and binding refusals ------------------------------------------
 
 
+def _foreign_identity() -> VerifiedExecutionIdentity:
+    """A genuine identity, minted by a different authenticator instance."""
+
+    return _executor(make_execution_authenticator())
+
+
+def _tampered_identity() -> VerifiedExecutionIdentity:
+    genuine = _executor()
+    forged = object.__new__(VerifiedExecutionIdentity)
+    for name in VerifiedExecutionIdentity.__slots__:
+        object.__setattr__(forged, name, object.__getattribute__(genuine, name))
+    object.__setattr__(forged, "subject", "svc-some-other-application")
+    return forged
+
+
 @pytest.mark.parametrize(
     "executor",
     [
-        verified_human("human-approver"),
-        application_principal(),
-        _executor(issuer=OTHER_ISSUER),
-        _executor(subject="not-the-execution-service"),
-        _executor(principal_type="unknown"),
-        _executor(principal_type="human"),
-        static_token_identity(),
-        _executor(authentication_method="static_token", issuer=None),
-        _executor(issuer=None),
+        lambda: verified_human("human-approver"),
+        lambda: application_principal(EXECUTOR_SUBJECT),
+        lambda: _forged_operator_executor(),
+        lambda: _forged_operator_executor(issuer=OTHER_ISSUER),
+        lambda: _forged_operator_executor(principal_type="human"),
+        lambda: static_token_identity(),
+        lambda: MCP_AGENT,
+        lambda: None,
+        lambda: EXECUTOR_SUBJECT,
+        lambda: execution_token(),
+        _foreign_identity,
+        _tampered_identity,
     ],
     ids=[
         "human-approver",
-        "unlisted-application",
-        "untrusted-issuer",
-        "unlisted-subject",
-        "unknown-principal",
-        "human-principal",
+        "application-operator-identity",
+        "caller-built-executor",
+        "caller-built-untrusted-issuer",
+        "caller-built-human",
         "static-token",
-        "static-token-application",
-        "no-issuer",
+        "mcp-agent",
+        "none",
+        "bare-subject",
+        "raw-token-not-authenticated",
+        "identity-from-another-authenticator",
+        "tampered-identity",
     ],
 )
-def test_only_the_authorized_execution_service_can_dispatch(
+def test_only_the_authenticated_execution_service_can_dispatch(
     service: PaymentSubmissionService,
     prepared: Callable[..., Prepared],
     daraja: FakeDaraja,
     engine: Engine,
-    executor: OperatorIdentity,
+    executor: Callable[[], Any],
 ) -> None:
     prep = prepared()
 
-    _refused(_submit(service, prep, executor=executor), "execution_not_authorized")
+    # The claim token is genuine: possessing it never establishes execution authority.
+    result = service.submit(
+        prep.preparation_id,
+        claim_token=prep.token,
+        submission_key=f"submit-{prep.preparation_id}",
+        executor=executor(),
+    )
+    _refused(result, "execution_not_authorized")
     assert daraja.calls == [] and _operations(engine, prep.preparation_id) == []
+    # The same preparation is still dispatchable by the authenticated service.
+    assert _submit(service, prep).status == "acknowledged"
 
 
 def test_an_unconfigured_execution_authority_refuses_everything(
@@ -458,10 +506,66 @@ def test_an_unconfigured_execution_authority_refuses_everything(
     engine: Engine,
 ) -> None:
     prep = prepared()
-    for issuers, executors in ((frozenset(), ALLOWED_EXECUTORS), (TRUSTED, frozenset())):
-        closed = _service(session_factory, daraja, issuers=issuers, executors=executors)
+    unavailable = make_execution_authenticator(execution_allowed_subjects="")
+    assert unavailable.available is False
+    for authenticator in (None, unavailable):
+        closed = _service(session_factory, daraja, authenticator=authenticator)
         _refused(_submit(closed, prep), "execution_not_authorized")
     assert daraja.calls == [] and _operations(engine, prep.preparation_id) == []
+
+
+def test_an_expired_execution_identity_cannot_dispatch(
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    daraja: FakeDaraja,
+    engine: Engine,
+) -> None:
+    now = [time.time()]
+    authenticator = make_execution_authenticator(clock=lambda: now[0])
+    identity = _executor(authenticator)
+    prep = prepared()
+    now[0] = identity.expires_at + 1
+
+    result = _submit(
+        _service(session_factory, daraja, authenticator=authenticator), prep, executor=identity
+    )
+
+    _refused(result, "execution_not_authorized")
+    assert daraja.calls == [] and _operations(engine, prep.preparation_id) == []
+
+
+def test_authenticated_executor_cannot_use_another_workers_claim(
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    daraja: FakeDaraja,
+    engine: Engine,
+) -> None:
+    prep = prepared()
+    other_worker = _service(session_factory, daraja, worker_id="submission-worker-2")
+
+    _refused(_submit(other_worker, prep), "claim_not_owned")
+    assert daraja.calls == [] and _operations(engine, prep.preparation_id) == []
+
+
+def test_storage_outage_never_authorizes_or_dispatches(
+    prepared: Callable[..., Prepared], daraja: FakeDaraja
+) -> None:
+    prep = prepared()
+
+    def unavailable() -> Any:
+        raise OperationalError("SELECT 1", {}, Exception("database is down"))
+
+    broken = PaymentSubmissionService(
+        unavailable,
+        worker_id=WORKER,
+        provider=DarajaPaymentProvider(daraja),
+        execution_authenticator=AUTHENTICATOR,
+    )
+
+    result = _submit(broken, prep)
+
+    assert result.status == "storage_unavailable" and result.dispatched is False
+    assert daraja.calls == []
 
 
 def test_missing_preparation_is_refused(
@@ -1049,8 +1153,7 @@ def _real_daraja_service(
         session_factory,
         worker_id=WORKER,
         provider=DarajaPaymentProvider(client),
-        trusted_execution_issuers=TRUSTED,
-        allowed_execution_subjects=ALLOWED_EXECUTORS,
+        execution_authenticator=AUTHENTICATOR,
     )
 
 
@@ -1265,8 +1368,7 @@ def test_submission_service_rejects_unsafe_adapter_values(
         session_factory,
         worker_id=WORKER,
         provider=adapter,
-        trusted_execution_issuers=TRUSTED,
-        allowed_execution_subjects=ALLOWED_EXECUTORS,
+        execution_authenticator=AUTHENTICATOR,
     )
 
     result = _submit(service, prep)

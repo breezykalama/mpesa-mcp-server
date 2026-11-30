@@ -69,7 +69,7 @@ class JwksEndpoint:
         return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-def _authenticator(
+def make_execution_authenticator(
     endpoint: JwksEndpoint | None = None, *, clock: Any = None, **overrides: Any
 ) -> ExecutionAuthenticator:
     settings = _settings(**overrides)
@@ -78,7 +78,7 @@ def _authenticator(
     return ExecutionAuthenticator.from_settings(settings, jwks_provider=provider, **extra)
 
 
-def _token(
+def execution_token(
     *,
     subject: str | object = EXECUTOR,
     roles: object = (EXECUTION_ROLE,),
@@ -114,9 +114,9 @@ def _assert_denied(result: Any, status: str) -> None:
 
 
 def test_allowlisted_application_with_execution_role_is_authenticated() -> None:
-    authenticator = _authenticator()
+    authenticator = make_execution_authenticator()
 
-    result = authenticator.authenticate(_token())
+    result = authenticator.authenticate(execution_token())
 
     assert (result.status, result.authenticated) == ("authenticated", True)
     identity = result.identity
@@ -130,67 +130,69 @@ def test_allowlisted_application_with_execution_role_is_authenticated() -> None:
 
 @pytest.mark.parametrize("credential", [None, "", "   ", "not-a-jwt", "static-operator-token"])
 def test_missing_or_malformed_credential_fails_authentication(credential: str | None) -> None:
-    _assert_denied(_authenticator().authenticate(credential), "authentication_failed")
+    _assert_denied(make_execution_authenticator().authenticate(credential), "authentication_failed")
 
 
 def test_expired_token_fails_authentication() -> None:
-    token = _token(expires_at=datetime.now(UTC) - timedelta(minutes=10))
+    token = execution_token(expires_at=datetime.now(UTC) - timedelta(minutes=10))
 
-    _assert_denied(_authenticator().authenticate(token), "authentication_failed")
+    _assert_denied(make_execution_authenticator().authenticate(token), "authentication_failed")
 
 
 @pytest.mark.parametrize("audience", [AUDIENCE, "some-other-api"], ids=["operator-api", "other"])
 def test_wrong_audience_fails_authentication(audience: str) -> None:
     # An operator-API token (the audience humans use) is never an execution token.
     _assert_denied(
-        _authenticator().authenticate(_token(audience=audience)), "authentication_failed"
+        make_execution_authenticator().authenticate(execution_token(audience=audience)),
+        "authentication_failed",
     )
 
 
 def test_wrong_issuer_fails_authentication() -> None:
-    token = _token(issuer="https://attacker.example.test")
+    token = execution_token(issuer="https://attacker.example.test")
 
-    _assert_denied(_authenticator().authenticate(token), "authentication_failed")
+    _assert_denied(make_execution_authenticator().authenticate(token), "authentication_failed")
 
 
 def test_invalid_signature_fails_authentication() -> None:
-    forged = _token(key=create_key_pair(kid="execution-key"))
+    forged = execution_token(key=create_key_pair(kid="execution-key"))
 
-    _assert_denied(_authenticator().authenticate(forged), "authentication_failed")
+    _assert_denied(make_execution_authenticator().authenticate(forged), "authentication_failed")
 
 
 @pytest.mark.parametrize("status", [404, 500], ids=["missing", "error"])
 def test_unavailable_jwks_fails_closed(status: int) -> None:
-    authenticator = _authenticator(JwksEndpoint(status=status))
+    authenticator = make_execution_authenticator(JwksEndpoint(status=status))
 
-    _assert_denied(authenticator.authenticate(_token()), "authentication_failed")
+    _assert_denied(authenticator.authenticate(execution_token()), "authentication_failed")
 
 
 # --- Authorization failures (valid token, not the execution service) ---------------------
 
 
 def test_human_delegated_token_is_not_an_executor() -> None:
-    token = _token(app_only=False, claims={"scp": "operator.access"})
+    token = execution_token(app_only=False, claims={"scp": "operator.access"})
 
-    _assert_denied(_authenticator().authenticate(token), "execution_not_authorized")
+    _assert_denied(make_execution_authenticator().authenticate(token), "execution_not_authorized")
 
 
 def test_token_claiming_both_app_and_delegated_is_not_an_executor() -> None:
-    token = _token(claims={"scp": "operator.access"})
+    token = execution_token(claims={"scp": "operator.access"})
 
-    _assert_denied(_authenticator().authenticate(token), "execution_not_authorized")
+    _assert_denied(make_execution_authenticator().authenticate(token), "execution_not_authorized")
 
 
 def test_unclassified_principal_is_not_an_executor() -> None:
     _assert_denied(
-        _authenticator().authenticate(_token(app_only=False)), "execution_not_authorized"
+        make_execution_authenticator().authenticate(execution_token(app_only=False)),
+        "execution_not_authorized",
     )
 
 
 def test_unallowlisted_application_is_not_an_executor() -> None:
-    token = _token(subject="svc-some-other-application")
+    token = execution_token(subject="svc-some-other-application")
 
-    _assert_denied(_authenticator().authenticate(token), "execution_not_authorized")
+    _assert_denied(make_execution_authenticator().authenticate(token), "execution_not_authorized")
 
 
 @pytest.mark.parametrize(
@@ -199,13 +201,16 @@ def test_unallowlisted_application_is_not_an_executor() -> None:
     ids=["absent", "empty", "other-role", "wrong-case", "string-not-list", "integer"],
 )
 def test_missing_or_malformed_execution_role_is_not_authorized(roles: object) -> None:
-    _assert_denied(_authenticator().authenticate(_token(roles=roles)), "execution_not_authorized")
+    _assert_denied(
+        make_execution_authenticator().authenticate(execution_token(roles=roles)),
+        "execution_not_authorized",
+    )
 
 
 def test_execution_role_in_groups_claim_does_not_count() -> None:
-    token = _token(roles=None, claims={"groups": [EXECUTION_ROLE]})
+    token = execution_token(roles=None, claims={"groups": [EXECUTION_ROLE]})
 
-    _assert_denied(_authenticator().authenticate(token), "execution_not_authorized")
+    _assert_denied(make_execution_authenticator().authenticate(token), "execution_not_authorized")
 
 
 @pytest.mark.parametrize(
@@ -214,9 +219,9 @@ def test_execution_role_in_groups_claim_does_not_count() -> None:
     ids=["nul", "untrimmed", "over-255", "surrogate"],
 )
 def test_malformed_subject_is_never_authorized(subject: str) -> None:
-    authenticator = _authenticator(execution_allowed_subjects=EXECUTOR)
+    authenticator = make_execution_authenticator(execution_allowed_subjects=EXECUTOR)
     try:
-        token = _token(subject=subject)
+        token = execution_token(subject=subject)
     except (UnicodeEncodeError, ValueError):
         return  # cannot even be encoded as a JWT
     result = authenticator.authenticate(token)
@@ -226,7 +231,7 @@ def test_malformed_subject_is_never_authorized(subject: str) -> None:
 
 
 def test_non_string_subject_fails_authentication() -> None:
-    result = _authenticator().authenticate(_token(subject=12345))
+    result = make_execution_authenticator().authenticate(execution_token(subject=12345))
 
     assert result.authenticated is False and result.identity is None
 
@@ -263,10 +268,10 @@ def test_non_string_subject_fails_authentication() -> None:
 )
 def test_incomplete_configuration_makes_execution_unavailable(overrides: dict[str, Any]) -> None:
     endpoint = JwksEndpoint()
-    authenticator = _authenticator(endpoint, **overrides)
+    authenticator = make_execution_authenticator(endpoint, **overrides)
 
     assert authenticator.available is False
-    _assert_denied(authenticator.authenticate(_token()), "execution_unavailable")
+    _assert_denied(authenticator.authenticate(execution_token()), "execution_unavailable")
     assert endpoint.requests == []  # nothing is even verified
     assert authenticator.verify(object()) is None
 
@@ -275,7 +280,7 @@ def test_default_settings_never_enable_execution() -> None:
     authenticator = ExecutionAuthenticator.from_settings(Settings())
 
     assert authenticator.available is False
-    _assert_denied(authenticator.authenticate(_token()), "execution_unavailable")
+    _assert_denied(authenticator.authenticate(execution_token()), "execution_unavailable")
 
 
 def test_default_development_oidc_settings_never_enable_execution() -> None:
@@ -299,7 +304,7 @@ def test_identity_cannot_be_constructed_directly() -> None:
 
 
 def test_identity_cannot_be_constructed_with_a_counterfeit_mint() -> None:
-    authenticator = _authenticator()
+    authenticator = make_execution_authenticator()
 
     with pytest.raises(TypeError, match="minted only"):
         VerifiedExecutionIdentity(
@@ -313,8 +318,8 @@ def test_identity_cannot_be_constructed_with_a_counterfeit_mint() -> None:
 
 
 def test_forged_identity_object_is_rejected() -> None:
-    authenticator = _authenticator()
-    genuine = authenticator.authenticate(_token()).identity
+    authenticator = make_execution_authenticator()
+    genuine = authenticator.authenticate(execution_token()).identity
     assert genuine is not None
 
     forged = object.__new__(VerifiedExecutionIdentity)
@@ -326,7 +331,7 @@ def test_forged_identity_object_is_rejected() -> None:
 
 
 def test_identity_is_immutable() -> None:
-    identity = _authenticator().authenticate(_token()).identity
+    identity = make_execution_authenticator().authenticate(execution_token()).identity
     assert identity is not None
 
     with pytest.raises(AttributeError):
@@ -334,17 +339,17 @@ def test_identity_is_immutable() -> None:
 
 
 def test_identity_minted_by_another_authenticator_is_rejected() -> None:
-    other = _authenticator().authenticate(_token()).identity
+    other = make_execution_authenticator().authenticate(execution_token()).identity
 
     assert other is not None
-    assert _authenticator().verify(other) is None
+    assert make_execution_authenticator().verify(other) is None
 
 
 def test_identity_is_rejected_once_its_token_has_expired() -> None:
     now = [datetime.now(UTC).timestamp()]
-    authenticator = _authenticator(clock=lambda: now[0])
+    authenticator = make_execution_authenticator(clock=lambda: now[0])
     identity = authenticator.authenticate(
-        _token(expires_at=datetime.now(UTC) + timedelta(minutes=2))
+        execution_token(expires_at=datetime.now(UTC) + timedelta(minutes=2))
     ).identity
     assert identity is not None and authenticator.verify(identity) is not None
 
@@ -373,12 +378,12 @@ def test_identity_is_rejected_once_its_token_has_expired() -> None:
     ids=["none", "mcp-agent", "bare-subject", "app-principal", "static-token", "operator-id"],
 )
 def test_nothing_but_a_minted_identity_verifies(candidate: object) -> None:
-    assert _authenticator().verify(candidate) is None
+    assert make_execution_authenticator().verify(candidate) is None
 
 
 def test_result_and_identity_never_expose_the_token_or_seal() -> None:
-    token = _token()
-    result = _authenticator().authenticate(token)
+    token = execution_token()
+    result = make_execution_authenticator().authenticate(token)
 
     shown = repr(result) + repr(result.identity)
     assert token not in shown
@@ -394,11 +399,11 @@ def test_execution_token_is_not_accepted_by_the_operator_api_provider() -> None:
     settings = _settings(oidc_admin_groups=EXECUTION_ROLE)
     operator_api = JWKSOIDCIdentityProvider(settings, http_client=JwksEndpoint().client())
 
-    assert operator_api.authenticate(_token()) is None
+    assert operator_api.authenticate(execution_token()) is None
 
 
 def test_execution_identity_is_never_a_human_reviewer() -> None:
-    identity = _authenticator().authenticate(_token()).identity
+    identity = make_execution_authenticator().authenticate(execution_token()).identity
     assert identity is not None
 
     with pytest.raises((ReviewerNotEligibleError, AttributeError, TypeError)):
@@ -412,6 +417,6 @@ def test_human_approver_token_never_gains_execution_authority() -> None:
         extra_claims={"sub": EXECUTOR, "scp": "operator.access", "roles": [EXECUTION_ROLE]},
     )
 
-    result = _authenticator().authenticate(approver_token)
+    result = make_execution_authenticator().authenticate(approver_token)
 
     assert result.authenticated is False and result.identity is None
