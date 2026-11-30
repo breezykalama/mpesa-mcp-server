@@ -171,7 +171,7 @@ PostgreSQL triggers enforce these transitions, require each row to match its pre
   See [Approval Authority](docs/security-model.md#approval-authority) and [deployment tiers](docs/security-model.md#deployment-tiers).
 - **Approval and payload binding.** Durable payloads are stored canonically and hashed with SHA-256. Decisions, claims, attempts, preparations and dispatch operations all carry the hash, joined by composite foreign keys, and stored payloads are re-verified before each use. Approval rows cannot change once resolved, and their immutable fields are protected by triggers.
 - **Requester-approver separation.** The verified requester of an admitted payment can never approve it. The durable decision path refuses the approval (`409 requester_self_approval`), and preparation re-checks the persisted decisions against the persisted requester, so the rule holds across processes and restarts. Payments without a verified requester are never preparable: separation cannot be established for them.
-- **Execution authority is separate from approval authority.** Controlled submission accepts only an OIDC JWKS *application* principal from a trusted issuer whose subject is explicitly allowed. It also requires the claim-owning worker and the claim token. Humans and agents cannot dispatch, and a claim token alone is never enough. No configuration defines execution-service identities yet, so this service cannot be enabled.
+- **Execution authority is separate from approval authority.** Controlled submission accepts only an execution identity minted by its `ExecutionAuthenticator` (E3.3c, [`app/auth/execution_identity.py`](app/auth/execution_identity.py)) from a verified OIDC JWKS token. The token must be app-only (`idtyp=app`, no `scp`), issued by `OIDC_ISSUER` for `EXECUTION_OIDC_AUDIENCE` (which must differ from `OIDC_AUDIENCE`), within its lifetime, carry the `EXECUTION_REQUIRED_APP_ROLE` app role, and have a subject listed in `EXECUTION_ALLOWED_SUBJECTS`. Caller-built identity objects are refused. Submission also requires the claim-owning worker and the claim token; a claim token alone is never enough. Execution tokens are not accepted by the operator API, so the execution service cannot approve, and humans and agents cannot dispatch. The settings are empty by default, so execution stays unavailable, and nothing wires the authenticator or the service to any entry point.
 - **Idempotency and concurrency controls.** Durable state changes run in READ COMMITTED transactions with row locks (`SELECT ... FOR UPDATE`) and bounded lock timeouts. Database unique keys back them up: one claim per approval, one attempt per claim, one preparation per intent, one dispatch operation per preparation and submission key. Admission's requester-scoped intent key is the primary key of `payment_intent_admissions`, so concurrent admissions of one intent resolve to a single approval request.
 - **Append-only audit evidence.** Approval decisions, execution evidence, preparations, recovery-case events and finished dispatch and investigation records cannot be updated, deleted or truncated (PostgreSQL triggers). Operational audit events record operator identity, never credentials or raw tokens.
 - **Secrets management.** `.env` is ignored by git, and `.env.example` contains no secrets. Startup validation rejects unsafe configurations, and gitleaks scans every push and pull request. See [Secret Handling](docs/security-model.md#secret-handling) and [CI Secret Scanning](docs/security-model.md#ci-secret-scanning).
@@ -382,14 +382,14 @@ CI uses no repository secrets beyond the default `GITHUB_TOKEN` and never contac
 
 ### Known gaps in the current increment
 
-- No configuration or role defines the trusted execution-service identity required by controlled submission, and nothing wires the service.
+- The execution-service identity can be configured (deny-by-default), but nothing builds the authenticator or wires controlled submission to a worker or entry point.
 - An uncertain dispatch without a `CheckoutRequestID` opens a recovery case, but it cannot be investigated with STK Push Query. That query requires an identifier recorded by the claim owner, and none is ever invented.
 - Callbacks are not linked to durable attempts or dispatch operations.
 
 ### Planned or blocked
 
 - Connecting payment requests to governed admission: an authenticated requester identity for MCP callers, and a requester role and permission model for an HTTP admission route.
-- A defined execution-service identity, and the wiring for it.
+- A worker that authenticates as the execution service and operates preparation and controlled submission.
 - A verification authority for financial outcomes. Today, nothing establishes completion or settlement.
 - Scheduled approval expiry and recovery-case opening.
 - Tenant or organization scope.
@@ -404,6 +404,6 @@ CI uses no repository secrets beyond the default `GITHUB_TOKEN` and never contac
   - No entry point is connected to admission. MCP lacks an authenticated requester identity, and no requester role exists for an HTTP admission route.
   - An admitted and approved payment stays non-executing: preparation and controlled submission are not wired to any route, tool or worker.
 - **Missing verification authority.** Provider acknowledgements, callbacks and STK Push Query results are recorded as unverified observations. Nothing establishes financial completion, settlement or safe resubmission.
-- **Execution identity.** Controlled submission requires a trusted execution-service principal that is not yet defined in configuration.
+- **Execution identity.** The execution-service identity boundary exists but is unconfigured by default and wired to nothing. No worker holds credentials for it.
 - **Tenant isolation.** There is no organization or tenant model. Recovery-case access is scoped by OIDC issuer only, so operators from the same trusted issuer share visibility. Currency is assumed to be KES, because approval payloads do not store it.
 - **Operational gaps.** These are tracked in the [production readiness checklist](docs/production-readiness-checklist.md): production Daraja onboarding, provider-grade callback verification, secret-manager integration, alerting, backups and runbooks.
