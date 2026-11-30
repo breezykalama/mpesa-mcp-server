@@ -587,7 +587,12 @@ def test_amount_policy_boundaries_are_unchanged(
         assert result.payload_hash == canonical_payload_hash(expected.canonical_payload())
 
 
-def test_encoding_failure_inside_the_transaction_is_invalid_request(
+# Caller input is fully validated (including the canonical hash) before the admission
+# transaction opens. A canonicalization failure *inside* the transaction can therefore
+# only come from persisted or server-generated data, and is a storage/integrity failure.
+
+
+def test_server_side_encoding_failure_inside_the_transaction_is_storage_unavailable(
     service: PaymentAdmissionService, engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     request = _request()
@@ -599,12 +604,12 @@ def test_encoding_failure_inside_the_transaction_is_invalid_request(
     before = _row_counts(engine)
     result = service.admit(request, requester=MCP_AGENT)
 
-    _refused(result, "invalid_request")
-    assert result.intent_key == "" and "Unicode" not in repr(result)
+    _refused(result, "storage_unavailable")
+    assert "Unicode" not in repr(result) and "ud800" not in repr(result)
     assert _row_counts(engine) == before
 
 
-def test_canonicalization_failure_inside_the_transaction_is_invalid_request(
+def test_server_side_canonicalization_failure_inside_the_transaction_is_storage_unavailable(
     service: PaymentAdmissionService, engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     request = _request()
@@ -613,12 +618,112 @@ def test_canonicalization_failure_inside_the_transaction_is_invalid_request(
         raise NonCanonicalPayloadError("Payment payload is not JSON-serializable.")
 
     monkeypatch.setattr(DurableApprovalStore, "create_approval_request_within", noncanonical)
+    before = _row_counts(engine)
     result = service.admit(request, requester=MCP_AGENT)
 
-    _refused(result, "invalid_request")
-    assert result.intent_key == ""
-    assert _approvals_for(engine, request.idempotency_key or "") == []
-    assert _admission_row(engine, request.idempotency_key or "") is None
+    _refused(result, "storage_unavailable")
+    assert "NonCanonical" not in repr(result) and "serializable" not in repr(result)
+    assert _row_counts(engine) == before
+
+
+def _tamper_stored_amount(engine: Engine, approval_id: str, amount_json: str) -> None:
+    """Simulates a privileged actor who bypasses the D1 guard trigger (test-only)."""
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("ALTER TABLE approval_requests DISABLE TRIGGER trg_approval_requests_guard")
+        )
+        try:
+            connection.execute(
+                text(
+                    "UPDATE approval_requests SET payment_payload = jsonb_set("
+                    "payment_payload, '{amount}', CAST(:amount AS jsonb))"
+                    " WHERE approval_id = :id"
+                ),
+                {"amount": amount_json, "id": approval_id},
+            )
+        finally:
+            connection.execute(
+                text("ALTER TABLE approval_requests ENABLE TRIGGER trg_approval_requests_guard")
+            )
+
+
+@pytest.mark.parametrize(
+    "stored_amount",
+    ["4500.5", "1"],
+    ids=["noncanonical-float", "hash-mismatch"],
+)
+def test_corrupted_stored_payload_on_replay_is_storage_unavailable(
+    service: PaymentAdmissionService, engine: Engine, stored_amount: str
+) -> None:
+    request = _request()
+    first = service.admit(request, requester=MCP_AGENT)
+    assert first.approval_id is not None
+    _tamper_stored_amount(engine, first.approval_id, stored_amount)
+    before = _row_counts(engine)
+
+    result = service.admit(request, requester=MCP_AGENT)  # valid caller input
+
+    _refused(result, "storage_unavailable")
+    shown = repr(result)
+    assert "NonCanonical" not in shown and "4500.5" not in shown  # no stored value echoed
+    # Nothing new is created, and the corrupted record is neither repaired nor replaced.
+    assert _row_counts(engine) == before
+    stored = _approvals_for(engine, first.intent_key)
+    assert [row["approval_id"] for row in stored] == [first.approval_id]
+    assert str(stored[0]["payment_payload"]["amount"]) == stored_amount
+
+    # Unrelated valid admissions, replay and conflicts behave as before.
+    other = _request()
+    assert service.admit(other, requester=MCP_AGENT).status == "approval_required"
+    assert service.admit(other, requester=MCP_AGENT).status == "existing_approval"
+    conflict = _request(idempotency_key=other.idempotency_key, amount=4_501)
+    _refused(service.admit(conflict, requester=MCP_AGENT), "intent_conflict")
+
+
+@pytest.mark.parametrize(
+    "stored_amount",
+    ["4500.5", "1"],
+    ids=["noncanonical-float", "hash-mismatch"],
+)
+def test_corrupted_stored_payload_during_race_resolution_is_storage_unavailable(
+    service: PaymentAdmissionService, engine: Engine, stored_amount: str
+) -> None:
+    request = _request()
+    first = service.admit(request, requester=MCP_AGENT)
+    assert first.approval_id is not None
+    _tamper_stored_amount(engine, first.approval_id, stored_amount)
+    intent = PaymentIntent(
+        intent_key=first.intent_key,
+        phone_number=request.phone_number or "",
+        amount=request.amount or 0,
+        account_reference=request.account_reference,
+        description=request.description,
+    )
+    before = _row_counts(engine)
+
+    # The path a worker takes after losing the intent-key insert race.
+    result = service._resolve_after_race(intent, "allowed")  # noqa: SLF001
+
+    _refused(result, "storage_unavailable")
+    assert "NonCanonical" not in repr(result) and "4500.5" not in repr(result)
+    assert _row_counts(engine) == before
+
+
+def test_invalid_caller_input_is_still_invalid_request_before_any_transaction(
+    service: PaymentAdmissionService, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_transaction(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("invalid caller input must be refused before any transaction")
+
+    monkeypatch.setattr(service, "_session_factory", no_transaction)
+    for request in (
+        _request(description=f"bad{NUL}text"),
+        _request(description=f"bad{HIGH_SURROGATE}text"),
+        _request(amount="100"),
+        _request(phone_number=254700000033),
+    ):
+        _refused(service.admit(request, requester=MCP_AGENT), "invalid_request")
 
 
 def test_storage_failure_is_never_reported_as_invalid_request(

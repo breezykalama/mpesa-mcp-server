@@ -222,10 +222,11 @@ class PaymentAdmissionService:
         except _Conflict:
             return _refusal("intent_conflict", intent.intent_key, decision.status)
         except (NonCanonicalPayloadError, UnicodeEncodeError):
-            # Defensive: the intent is canonical-checked before this transaction. Only
-            # these specific encoding errors map to invalid_request; storage errors
-            # still report storage_unavailable. The rejected key is not echoed.
-            return _refusal("invalid_request", policy_status=decision.status)
+            # Caller input was fully validated, canonical hash included, before this
+            # transaction. A canonicalization failure here therefore comes from
+            # persisted or server-generated data (for example a corrupted stored
+            # approval payload): a storage/integrity failure, never the caller's input.
+            return _refusal("storage_unavailable", intent.intent_key, decision.status)
         except IntegrityError:
             # A concurrent admission of the same intent committed first; resolve to it.
             return self._resolve_after_race(intent, decision.status)
@@ -332,7 +333,8 @@ class PaymentAdmissionService:
         except _Conflict:
             return _refusal("intent_conflict", intent.intent_key, policy_status)
         except (NonCanonicalPayloadError, UnicodeEncodeError):
-            return _refusal("invalid_request", policy_status=policy_status)
+            # Stored data failed canonicalization: an integrity failure, as above.
+            return _refusal("storage_unavailable", intent.intent_key, policy_status)
         except (SQLAlchemyError, ApprovalIntegrityError):
             return _refusal("storage_unavailable", intent.intent_key, policy_status)
 
