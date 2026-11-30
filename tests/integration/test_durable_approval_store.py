@@ -340,6 +340,7 @@ def test_store_exposes_no_decision_operations() -> None:
     assert public == {
         "from_settings",
         "create_approval_request",
+        "create_approval_request_within",  # E3.3a admission; creation only
         "get_approval_request",
         "list_requests",
         "expire_request",

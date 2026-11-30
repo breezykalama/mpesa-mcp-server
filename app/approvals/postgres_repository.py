@@ -196,30 +196,22 @@ class PostgresApprovalRepository:
         failure the transaction is rolled back and nothing is persisted.
         """
 
-        created = _require_aware_utc(created_at or datetime.now(UTC), "created_at")
-        expires = _require_aware_utc(expires_at, "expires_at")
-        canonical_payload_json(payload)
-        canonical_payload_json(policy_snapshot)
-
-        # Keep the ID in a local: after commit the ORM instance may be expired and, once
-        # the session closes, detached, so its attributes must not be read again.
-        new_approval_id = approval_id or str(uuid4())
-        model = ApprovalRequestModel(
-            approval_id=new_approval_id,
+        model = _new_request_model(
             action=action,
-            status="pending",
+            payload=payload,
             reason=reason,
-            payment_payload=payload,
-            payload_hash_algorithm=PAYLOAD_HASH_ALGORITHM,
-            payload_hash=canonical_payload_hash(payload),
+            expires_at=expires_at,
+            required_reviewers=required_reviewers,
             policy_version=policy_version,
             policy_snapshot=policy_snapshot,
-            required_reviewers=required_reviewers,
             requested_by=requested_by,
             correlation_id=correlation_id,
-            created_at=created,
-            expires_at=expires,
+            approval_id=approval_id,
+            created_at=created_at,
         )
+        # Keep the ID in a local: after commit the ORM instance may be expired and, once
+        # the session closes, detached, so its attributes must not be read again.
+        new_approval_id = model.approval_id
 
         with self._session_factory() as session:
             try:
@@ -242,6 +234,46 @@ class PostgresApprovalRepository:
         if record is None:  # pragma: no cover - committed row must be readable
             raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE)
         return record
+
+    def create_within(
+        self,
+        session: Session,
+        *,
+        action: str,
+        payload: dict[str, Any],
+        reason: str,
+        expires_at: datetime,
+        required_reviewers: int,
+        policy_version: str,
+        policy_snapshot: dict[str, Any],
+        requested_by: str | None = None,
+        correlation_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> str:
+        """Insert a new pending request inside the caller's transaction; return its ID.
+
+        For trusted internal composition only (E3.3a admission). The same validation as
+        ``create`` applies, nothing is committed here, and errors are raised unmapped so
+        the caller's transaction decides the outcome.
+        """
+
+        model = _new_request_model(
+            action=action,
+            payload=payload,
+            reason=reason,
+            expires_at=expires_at,
+            required_reviewers=required_reviewers,
+            policy_version=policy_version,
+            policy_snapshot=policy_snapshot,
+            requested_by=requested_by,
+            correlation_id=correlation_id,
+            approval_id=None,
+            created_at=created_at,
+        )
+        approval_id = model.approval_id
+        session.add(model)
+        session.flush()
+        return approval_id
 
     def get(self, approval_id: str) -> DurableApprovalRecord | None:
         """Return the approval request and its decisions, or ``None`` if unknown."""
@@ -498,6 +530,44 @@ class PostgresApprovalRepository:
         record = _to_record(refreshed, decisions)
         recorded = next(row for row in decisions if row.decision_id == decision_id)
         return DecisionOutcome(status=status, record=record, decision=recorded)
+
+
+def _new_request_model(
+    *,
+    action: str,
+    payload: dict[str, Any],
+    reason: str,
+    expires_at: datetime,
+    required_reviewers: int,
+    policy_version: str,
+    policy_snapshot: dict[str, Any],
+    requested_by: str | None,
+    correlation_id: str | None,
+    approval_id: str | None,
+    created_at: datetime | None,
+) -> ApprovalRequestModel:
+    """Validate and build a new ``pending`` request row (canonical payload and hash)."""
+
+    created = _require_aware_utc(created_at or datetime.now(UTC), "created_at")
+    expires = _require_aware_utc(expires_at, "expires_at")
+    canonical_payload_json(payload)
+    canonical_payload_json(policy_snapshot)
+    return ApprovalRequestModel(
+        approval_id=approval_id or str(uuid4()),
+        action=action,
+        status="pending",
+        reason=reason,
+        payment_payload=payload,
+        payload_hash_algorithm=PAYLOAD_HASH_ALGORITHM,
+        payload_hash=canonical_payload_hash(payload),
+        policy_version=policy_version,
+        policy_snapshot=policy_snapshot,
+        required_reviewers=required_reviewers,
+        requested_by=requested_by,
+        correlation_id=correlation_id,
+        created_at=created,
+        expires_at=expires,
+    )
 
 
 def _begin_locked_transaction(session: Session) -> None:
