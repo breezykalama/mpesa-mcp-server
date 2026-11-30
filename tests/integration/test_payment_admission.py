@@ -49,7 +49,7 @@ from app.payments.providers import DarajaPaymentProvider
 from app.policy.tool_policy import CURRENT_MCP_TOOLS
 from app.safety.policy import PaymentPolicy
 from app.services.payment_service import PaymentService
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import (
@@ -919,6 +919,238 @@ def test_operator_requesters_fail_closed_without_trusted_issuers(
 
     _refused(closed.admit(request, requester=verified_human("r")), "requester_not_authorized")
     assert _approvals_for(engine, request.idempotency_key or "") == []
+
+
+# Requester identity attributes are persisted with the admission, so each one is
+# validated as storable text before any database session opens. A malformed value is a
+# requester problem (requester_not_authorized), never a storage failure.
+
+MAX_SUBJECT = 255
+MAX_ISSUER = 512
+SUBJECT_MARKER = "subj-marker"
+ISSUER_MARKER = "iss-marker"
+
+
+def _no_session(*_args: object, **_kwargs: object) -> Any:
+    raise AssertionError("a malformed requester must be refused before any session opens")
+
+
+def _operator(**overrides: Any) -> OperatorIdentity:
+    fields: dict[str, Any] = {
+        "subject": "verified-requester",
+        "display_name": "Requester",
+        "roles": ["viewer"],
+        "authentication_method": "oidc_jwks",
+        "principal_type": "human",
+        "issuer": VERIFIED_TEST_ISSUER,
+    }
+    fields.update(overrides)
+    # model_construct mirrors an identity whose claims were never type-coerced.
+    return OperatorIdentity.model_construct(**fields)
+
+
+def _missing_subject() -> OperatorIdentity:
+    identity = _operator()
+    del identity.__dict__["subject"]
+    return identity
+
+
+def _assert_refused_before_storage(
+    service: PaymentAdmissionService,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    requester: Any,
+    *,
+    marker: str,
+) -> None:
+    request = _request()
+    before = _row_counts(engine)
+    with monkeypatch.context() as patched:
+        patched.setattr(service, "_session_factory", _no_session)
+        result = service.admit(request, requester=requester)
+
+    _refused(result, "requester_not_authorized")
+    assert not result.intent_key and result.payload_hash is None
+    shown = repr(result)
+    assert marker not in shown and "Unicode" not in shown and "Error" not in shown
+    assert _row_counts(engine) == before
+    assert _approvals_for(engine, request.idempotency_key or "") == []
+
+
+@pytest.mark.parametrize(
+    "requester",
+    [
+        verified_human(f"{SUBJECT_MARKER}{NUL}tail"),
+        verified_human(f"{SUBJECT_MARKER}{HIGH_SURROGATE}tail"),
+        verified_human(f"{SUBJECT_MARKER}{LOW_SURROGATE}tail"),
+        verified_human(SUBJECT_MARKER + "s" * (MAX_SUBJECT + 1 - len(SUBJECT_MARKER))),
+        verified_human(""),
+        verified_human("   "),
+        _operator(subject=None),
+        _operator(subject=12345),
+        _operator(subject=b"bytes-subject"),
+        _missing_subject(),
+    ],
+    ids=[
+        "nul",
+        "high-surrogate",
+        "low-surrogate",
+        "over-255",
+        "empty",
+        "whitespace",
+        "none",
+        "integer",
+        "bytes",
+        "missing",
+    ],
+)
+def test_malformed_requester_subject_is_refused_before_storage(
+    service: PaymentAdmissionService,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    requester: OperatorIdentity,
+) -> None:
+    _assert_refused_before_storage(service, engine, monkeypatch, requester, marker=SUBJECT_MARKER)
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    [
+        f"https://{ISSUER_MARKER}.example.test/{NUL}",
+        f"https://{ISSUER_MARKER}.example.test/{HIGH_SURROGATE}",
+        f"https://{ISSUER_MARKER}.example.test/{LOW_SURROGATE}",
+        f"https://{ISSUER_MARKER}.example.test/" + "i" * MAX_ISSUER,
+    ],
+    ids=["nul", "high-surrogate", "low-surrogate", "over-512"],
+)
+def test_unstorable_trusted_issuer_is_refused_before_storage(
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    issuer: str,
+) -> None:
+    # Even a configured (trusted) issuer that cannot be stored is refused up front.
+    trusting = _service(session_factory, trusted=frozenset({issuer}))
+    requester = verified_human("verified-requester", issuer=issuer)
+
+    _assert_refused_before_storage(trusting, engine, monkeypatch, requester, marker=ISSUER_MARKER)
+
+
+@pytest.mark.parametrize(
+    "requester",
+    [
+        _operator(principal_type=["human"]),
+        _operator(principal_type=None),
+        _operator(authentication_method=None),
+        _operator(issuer=12345),
+    ],
+    ids=["list-principal", "none-principal", "none-method", "integer-issuer"],
+)
+def test_malformed_identity_attributes_are_refused_without_raising(
+    service: PaymentAdmissionService,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    requester: OperatorIdentity,
+) -> None:
+    _assert_refused_before_storage(service, engine, monkeypatch, requester, marker="12345")
+
+
+@pytest.mark.parametrize(
+    "requester",
+    [
+        static_token_identity(),
+        development_identity(),
+        verified_human("untrusted", issuer=OTHER_ISSUER),
+        verified_human("no-issuer", issuer=None),
+        _operator(principal_type="unknown"),
+        _operator(authentication_method="static_token"),
+        _operator(authentication_method="oidc_development"),
+        "mcp_agent",
+        None,
+    ],
+    ids=[
+        "static-token",
+        "development",
+        "untrusted-issuer",
+        "no-issuer",
+        "unknown-principal",
+        "static-token-with-issuer",
+        "development-with-issuer",
+        "plain-string",
+        "none",
+    ],
+)
+def test_previously_refused_requesters_never_open_storage(
+    service: PaymentAdmissionService,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    requester: Any,
+) -> None:
+    _assert_refused_before_storage(service, engine, monkeypatch, requester, marker=NUL)
+
+
+@pytest.mark.parametrize(
+    "subject",
+    ["s" * MAX_SUBJECT, "00u1a2b3c4d5e6f7g8h9", "\u00e9t\u00e9-\u4e2d\u6587-\U0001f600"],
+    ids=["exactly-255", "normal", "non-ascii-bmp-and-astral"],
+)
+def test_valid_requester_subjects_are_stored_exactly(
+    service: PaymentAdmissionService, engine: Engine, subject: str
+) -> None:
+    result = service.admit(_request(), requester=verified_human(subject))
+
+    assert result.status == "approval_required"
+    admission = _admission_row(engine, result.intent_key)
+    assert admission is not None
+    assert admission["requester_subject"] == subject  # never truncated or normalized
+    assert admission["requester_issuer"] == VERIFIED_TEST_ISSUER
+
+
+def test_trusted_issuer_at_the_column_limit_is_stored_exactly(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    prefix = "https://login.example.test/"
+    issuer = prefix + "i" * (MAX_ISSUER - len(prefix))
+    trusting = _service(session_factory, trusted=frozenset({issuer}))
+
+    result = trusting.admit(_request(), requester=verified_human("r", issuer=issuer))
+
+    assert result.status == "approval_required"
+    admission = _admission_row(engine, result.intent_key)
+    assert admission is not None and admission["requester_issuer"] == issuer
+
+
+def test_identity_length_limits_match_the_persisted_columns(engine: Engine) -> None:
+    lengths = {
+        column["name"]: getattr(column["type"], "length", None)
+        for column in inspect(engine).get_columns("payment_intent_admissions")
+        if column["name"] in {"requester_issuer", "requester_subject"}
+    }
+    assert lengths == {
+        "requester_issuer": payment_admission.MAX_REQUESTER_ISSUER_LENGTH,
+        "requester_subject": payment_admission.MAX_REQUESTER_SUBJECT_LENGTH,
+    }
+    assert (MAX_ISSUER, MAX_SUBJECT) == (512, 255)
+
+
+def test_mcp_agent_attribution_is_unchanged(
+    service: PaymentAdmissionService, engine: Engine
+) -> None:
+    result = service.admit(_request(), requester=MCP_AGENT)
+
+    assert result.status == "approval_required"
+    admission = _admission_row(engine, result.intent_key)
+    assert admission is not None
+    assert (
+        admission["requester_type"],
+        admission["requester_issuer"],
+        admission["requester_subject"],
+        admission["requester_principal_type"],
+    ) == ("mcp_agent", None, None, None)
+    # Attribution only: admission records no decision and nothing becomes approved.
+    assert result.approval_status == "pending"
+    assert result.approval_id is not None
+    assert _execution_rows(engine, result.approval_id)[-1] == 0
 
 
 @pytest.mark.parametrize(

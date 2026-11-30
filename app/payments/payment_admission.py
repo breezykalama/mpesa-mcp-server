@@ -8,7 +8,10 @@ before the payment can ever be prepared (E3.1) or dispatched (E3.2):
    server, which has no authenticated caller: it is recorded for attribution only and
    carries no identity. Any other requester must be an OIDC JWKS-verified operator
    identity (human or application) from a trusted issuer. Static tokens, development
-   identities, unknown principals and untrusted issuers are refused.
+   identities, unknown principals and untrusted issuers are refused. The issuer and
+   subject are persisted, so both must be storable text as given (non-blank, no NUL,
+   valid UTF-8, within the column length); otherwise the requester is refused before
+   any database session opens.
 2. The existing ``PaymentPolicy`` validates the amount and recipient. **Every** payment
    then requires durable human approval: ``MAX_STK_AMOUNT`` remains an amount-policy
    limit and never bypasses approval.
@@ -36,7 +39,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import func, select
@@ -62,6 +65,9 @@ from app.storage.models import ApprovalRequestModel, PaymentIntentAdmissionModel
 ADMISSION_REASON = "Durable human approval is required for every payment."
 REQUESTER_AUTHENTICATION_METHOD = "oidc_jwks"
 REQUESTER_PRINCIPAL_TYPES = frozenset({"human", "application"})
+# Lengths of payment_intent_admissions.requester_issuer / requester_subject (0016).
+MAX_REQUESTER_ISSUER_LENGTH = 512
+MAX_REQUESTER_SUBJECT_LENGTH = 255
 
 AdmissionStatus = Literal[
     "approval_required",
@@ -266,21 +272,28 @@ class PaymentAdmissionService:
             return _Requester(type="mcp_agent")
         if not isinstance(requester, OperatorIdentity):
             return None
-        issuer = requester.issuer
+        # Attributes are read defensively: an identity may have been built without
+        # validation (model_construct), and nothing here may raise on a bad claim.
+        method = getattr(requester, "authentication_method", None)
+        principal_type = getattr(requester, "principal_type", None)
+        issuer = getattr(requester, "issuer", None)
+        subject = getattr(requester, "subject", None)
+        # The issuer and subject are persisted with the admission, so both must be
+        # storable exactly as given; they are never truncated, normalized or replaced.
         if (
-            requester.authentication_method != REQUESTER_AUTHENTICATION_METHOD
-            or requester.principal_type not in REQUESTER_PRINCIPAL_TYPES
-            or not isinstance(issuer, str)
-            or not issuer.strip()
+            method != REQUESTER_AUTHENTICATION_METHOD
+            or not isinstance(principal_type, str)
+            or principal_type not in REQUESTER_PRINCIPAL_TYPES
+            or not _storable_identity_text(issuer, MAX_REQUESTER_ISSUER_LENGTH)
             or issuer not in self._trusted_issuers
-            or not requester.subject.strip()
+            or not _storable_identity_text(subject, MAX_REQUESTER_SUBJECT_LENGTH)
         ):
             return None
         return _Requester(
             type="operator",
             issuer=issuer,
-            subject=requester.subject,
-            principal_type=requester.principal_type,
+            subject=subject,
+            principal_type=principal_type,
         )
 
     def _admit_locked(
@@ -440,6 +453,24 @@ def _request_origin(requester: _Requester) -> str:
     if requester.type == "mcp_agent":
         return "mcp_agent"
     return f"operator:{requester.principal_type}"
+
+
+def _storable_identity_text(value: object, max_length: int) -> TypeGuard[str]:
+    """Whether an identity attribute can be persisted exactly as given.
+
+    It must be a non-blank ``str`` of at most ``max_length`` characters (the column
+    length), without NUL, and encodable as UTF-8 (no unpaired surrogates).
+    """
+
+    if not isinstance(value, str) or not value.strip() or len(value) > max_length:
+        return False
+    if "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _refusal(
