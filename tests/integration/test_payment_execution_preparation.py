@@ -849,8 +849,10 @@ def test_preparation_is_not_wired_into_any_live_path_and_gates_are_unchanged() -
     }
     forbidden = ("app.daraja", "app.services", "app.mcp", "app.payments.providers", "httpx")
     assert not any(name.startswith(forbidden) for name in imported), imported
+    # E3.4a: only the internal orchestrator uses preparation, and nothing wires the
+    # orchestrator (see tests/unit/test_provider_entry_points.py).
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
-        if path.name == "execution_preparation.py":
+        if path.name in {"execution_preparation.py", "execution_orchestration.py"}:
             continue
         assert "PaymentExecutionPreparationService" not in path.read_text(encoding="utf-8"), path
 

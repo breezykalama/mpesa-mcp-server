@@ -378,18 +378,19 @@ CI uses no repository secrets beyond the default `GITHUB_TOKEN` and never contac
 - Provider correlation (E2.2), STK Push Query evidence (E2.3a) and the outcome assessment (E2.3b).
 - Recovery-case opening (`RecoveryCaseService.evaluate_and_open`).
 - Durable payment preparation (E3.1).
-- Controlled provider submission (E3.2).
+- Controlled provider submission (E3.2). Since E3.4a it also requires its worker ID to be the claim owner derived from the authenticated executor (`execution_owner_id`).
+- Authenticated execution orchestration (E3.4a): `PaymentExecutionOrchestrator` lets an authenticated execution identity prepare an admitted, human-approved payment by calling E3.1 preparation with the owner derived from that identity. It never dispatches, returns the claim token once in a redacting wrapper, and never reissues it.
 
 ### Known gaps in the current increment
 
-- The execution-service identity can be configured (deny-by-default), but nothing builds the authenticator or wires controlled submission to a worker or entry point.
+- The execution-service identity can be configured (deny-by-default), but nothing builds the authenticator, the orchestrator or controlled submission, or wires them to a worker or entry point.
 - An uncertain dispatch without a `CheckoutRequestID` opens a recovery case, but it cannot be investigated with STK Push Query. That query requires an identifier recorded by the claim owner, and none is ever invented.
 - Callbacks are not linked to durable attempts or dispatch operations.
 
 ### Planned or blocked
 
 - Connecting payment requests to governed admission: an authenticated requester identity for MCP callers, and a requester role and permission model for an HTTP admission route.
-- A worker that authenticates as the execution service and operates preparation and controlled submission.
+- A worker that authenticates as the execution service, runs the orchestrator and hands the claim token to controlled submission.
 - A verification authority for financial outcomes. Today, nothing establishes completion or settlement.
 - Scheduled approval expiry and recovery-case opening.
 - Tenant or organization scope.
@@ -402,7 +403,7 @@ CI uses no repository secrets beyond the default `GITHUB_TOKEN` and never contac
 - **`APPROVAL_PERSISTENCE` gate.** Startup validation reports `APPROVAL_PERSISTENCE` for every production-grade configuration, including any `DARAJA_MODE=production` deployment, so production-grade startup is impossible by design. The live approval workflow is process-local and in memory; `STORAGE_MODE=postgres` does not make it durable. The gate must not be weakened; it stays closed until payments are admitted, approved and executed only through the durable path. See [Durable approval blocker](docs/security-model.md#durable-approval-blocker).
 - **Remaining lifecycle integration.** The legacy direct-provider paths are retired (E3.3b), so no entry point can initiate or execute a payment. What is missing is the governed path end to end:
   - No entry point is connected to admission. MCP lacks an authenticated requester identity, and no requester role exists for an HTTP admission route.
-  - An admitted and approved payment stays non-executing: preparation and controlled submission are not wired to any route, tool or worker.
+  - An admitted and approved payment stays non-executing: the orchestrator, preparation and controlled submission are not wired to any route, tool or worker.
 - **Missing verification authority.** Provider acknowledgements, callbacks and STK Push Query results are recorded as unverified observations. Nothing establishes financial completion, settlement or safe resubmission.
 - **Execution identity.** The execution-service identity boundary exists but is unconfigured by default and wired to nothing. No worker holds credentials for it.
 - **Tenant isolation.** There is no organization or tenant model. Recovery-case access is scoped by OIDC issuer only, so operators from the same trusted issuer share visibility. Currency is assumed to be KES, because approval payloads do not store it.
