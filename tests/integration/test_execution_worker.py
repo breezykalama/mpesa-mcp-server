@@ -1,15 +1,17 @@
-"""PostgreSQL tests for the non-dispatching execution worker (E3.4b.1).
+"""PostgreSQL tests for the read-only execution worker (E3.4b.1).
 
-The worker authenticates as the execution service and coordinates E3.4a preparation in a
-dry run: *simulation* performs real preparation, but only on a development deployment
-and only against test data here. *Inspection* is read-only and works anywhere. Nothing
-ever calls controlled submission or a provider.
+The deployable ``ExecutionWorker`` authenticates as the execution service and inspects
+payments read-only. Tests that need a real, durable preparation (concurrency, rollback,
+a worker dying after commit, a lost claim token) run the E3.4a orchestrator through the
+test-only ``DisposablePreparationHarness``, which positively verifies the database is the
+disposable test database. Nothing ever calls controlled submission or a provider.
 """
 
 from __future__ import annotations
 
 import ast
 import dataclasses
+import inspect
 import logging
 import threading
 import time
@@ -44,6 +46,11 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, application_principal, verified_human
+from tests.integration.preparation_harness import (
+    DisposablePreparationHarness,
+    HarnessOutcome,
+    NotDisposableDatabaseError,
+)
 from tests.unit.test_execution_identity import (
     EXECUTOR,
     execution_token,
@@ -56,7 +63,6 @@ SECOND_EXECUTOR = "svc-payment-executor-2"
 AUTHENTICATOR = make_execution_authenticator(
     execution_allowed_subjects=f"{EXECUTOR},{SECOND_EXECUTOR}"
 )
-DEVELOPMENT = Settings(app_env="development", daraja_mode="mock")
 EXECUTION_TABLES = (
     "payment_execution_claims",
     "payment_execution_attempts",
@@ -67,7 +73,7 @@ EXECUTION_TABLES = (
 
 
 class _Crash(BaseException):
-    """Simulates the worker process dying (not an ordinary, catchable error)."""
+    """Simulates a process dying (not an ordinary, catchable error)."""
 
 
 @pytest.fixture(autouse=True)
@@ -76,7 +82,7 @@ def no_dispatch(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     def forbidden(*_args: object, **_kwargs: object) -> Any:
         calls.append("dispatch")
-        raise AssertionError("the dry-run worker must never dispatch")
+        raise AssertionError("nothing in these tests may dispatch")
 
     monkeypatch.setattr(DarajaPaymentProvider, "initiate_payment", forbidden)
     monkeypatch.setattr(AirtelMoneyMockProvider, "initiate_payment", forbidden)
@@ -99,13 +105,23 @@ def _worker(
     session_factory: sessionmaker[Session],
     *,
     authenticator: ExecutionAuthenticator | None = AUTHENTICATOR,
-    settings: Settings = DEVELOPMENT,
 ) -> ExecutionWorker:
     return ExecutionWorker(
         session_factory,
         execution_authenticator=authenticator,
         trusted_reviewer_issuers=TRUSTED,
-        settings=settings,
+    )
+
+
+def _harness(
+    session_factory: sessionmaker[Session],
+    *,
+    authenticator: ExecutionAuthenticator | None = AUTHENTICATOR,
+) -> DisposablePreparationHarness:
+    return DisposablePreparationHarness(
+        session_factory,
+        execution_authenticator=authenticator,
+        trusted_reviewer_issuers=TRUSTED,
     )
 
 
@@ -115,18 +131,20 @@ def worker(session_factory: sessionmaker[Session]) -> ExecutionWorker:
 
 
 @pytest.fixture
-def make_worker(postgres_url: str) -> Iterator[Callable[..., ExecutionWorker]]:
-    """Workers on independent engines (separate processes' connection pools)."""
+def harness(session_factory: sessionmaker[Session]) -> DisposablePreparationHarness:
+    return _harness(session_factory)
+
+
+@pytest.fixture
+def make_session_factory(postgres_url: str) -> Iterator[Callable[[], sessionmaker[Session]]]:
+    """Session factories on independent engines (separate processes' pools)."""
 
     engines: list[Engine] = []
 
-    def factory(**kwargs: Any) -> ExecutionWorker:
+    def factory() -> sessionmaker[Session]:
         database_engine = create_engine(postgres_url, pool_size=2)
         engines.append(database_engine)
-        return _worker(
-            sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False),
-            **kwargs,
-        )
+        return sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
 
     yield factory
     for database_engine in engines:
@@ -187,71 +205,109 @@ def _never_dispatched(outcome: WorkerOutcome) -> None:
     assert outcome.submission_invoked is False
 
 
-# --- Simulation: authenticated preparation, then stop --------------------------------------
+# --- The deployable worker cannot mutate ---------------------------------------------------
 
 
-def test_simulation_prepares_then_stops_without_dispatch(
-    worker: ExecutionWorker,
+def test_worker_exposes_only_authentication_and_read_only_inspection() -> None:
+    public = {
+        name
+        for name, member in inspect.getmembers(ExecutionWorker)
+        if not name.startswith("_") and callable(member)
+    }
+
+    assert public == {"authenticate", "inspect"}
+    for name in dir(ExecutionWorker):
+        lowered = name.lower()
+        assert not any(
+            word in lowered for word in ("prepar", "simul", "submit", "dispatch", "claim")
+        ), name
+
+
+def test_no_configuration_or_flag_can_add_a_mutating_operation(
     session_factory: sessionmaker[Session],
-    engine: Engine,
-    no_dispatch: list[str],
 ) -> None:
-    approval_id = _approved(session_factory)
+    parameters = set(inspect.signature(ExecutionWorker.__init__).parameters)
 
-    outcome = worker.simulate_preparation(approval_id, executor=_executor(), correlation_id="c-1")
-
-    assert (outcome.mode, outcome.category, outcome.status) == ("simulation", "prepared", "ready")
-    assert (outcome.approval_id, outcome.correlation_id) == (approval_id, "c-1")
-    assert outcome.preparation_exists is True
-    # The dry run discards the one-time claim token, so this preparation can never be
-    # submitted automatically: an operator must handle it.
-    assert outcome.operator_intervention_required is True
-    _never_dispatched(outcome)
-    assert _rows(engine, approval_id) == [1, 1, 1, 0, 0]
-    assert no_dispatch == []
-
-
-def test_simulation_is_refused_outside_a_development_deployment(
-    session_factory: sessionmaker[Session], engine: Engine
-) -> None:
-    approval_id = _approved(session_factory)
+    assert parameters == {
+        "self",
+        "session_factory",
+        "execution_authenticator",
+        "trusted_reviewer_issuers",
+    }
     for settings in (
+        Settings(app_env="development", daraja_mode="mock"),
         Settings(app_env="production", daraja_mode="mock"),
-        Settings(app_env="staging", daraja_mode="sandbox"),
-        Settings(
-            app_env="development",
-            daraja_mode="production",
-            daraja_production_consumer_key="k",
-            daraja_production_consumer_secret="s",
-            daraja_production_passkey="p",
-            daraja_production_shortcode="1",
-            daraja_production_callback_url="https://callbacks.example.test/stk",
-        ),
     ):
-        outcome = _worker(session_factory, settings=settings).simulate_preparation(
-            approval_id, executor=_executor()
-        )
-        assert outcome.category == "simulation_refused", settings
-        assert outcome.preparation_exists is None
-        _never_dispatched(outcome)
-    assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
+        with pytest.raises(TypeError):
+            ExecutionWorker(  # type: ignore[call-arg]
+                session_factory,
+                execution_authenticator=AUTHENTICATOR,
+                trusted_reviewer_issuers=TRUSTED,
+                settings=settings,
+            )
+    for removed in ("simulation_allowed", "simulate_preparation"):
+        assert not hasattr(execution_worker, removed)
+        assert not hasattr(ExecutionWorker, removed)
 
 
-def test_simulation_refusal_touches_no_storage(session_factory: sessionmaker[Session]) -> None:
-    def no_session(*_args: object, **_kwargs: object) -> Any:
-        raise AssertionError("a refused simulation must not open a session")
+def test_worker_source_never_prepares_claims_or_dispatches() -> None:
+    source = Path(execution_worker.__file__ or "").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    called = {
+        node.func.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    imported = {
+        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module
+    } | {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
 
-    production = _worker(
-        no_session,  # type: ignore[arg-type]
-        settings=Settings(app_env="production", daraja_mode="mock"),
+    assert called.isdisjoint(
+        {"prepare", "claim_within", "claim_execution", "record_attempt_within", "submit"}
+    ), called
+    forbidden_modules = (
+        "app.payments.payment_submission",
+        "app.payments.providers",
+        "app.payments.execution_preparation",
+        "app.payments.execution_claims",
+        "app.deployment",
+        "app.config",
+        "app.daraja",
+        "app.services",
+        "app.mcp",
+        "fastapi",
+        "threading",
+        "sched",
+        "asyncio",
+        "concurrent",
+        "multiprocessing",
+        "os",
     )
-
-    outcome = production.simulate_preparation(str(uuid4()), executor=_executor())
-
-    assert outcome.category == "simulation_refused"
+    assert not any(name.startswith(forbidden_modules) for name in imported), imported
 
 
-# --- Operational inspection: read-only -----------------------------------------------------
+def test_development_configuration_on_a_non_disposable_database_cannot_prepare() -> None:
+    # The worker has no mutating operation at all, whatever the configuration says.
+    assert not hasattr(ExecutionWorker, "simulate_preparation")
+    # The test-only harness positively verifies the database before doing anything.
+    production_like = sessionmaker(
+        bind=create_engine("postgresql+psycopg://app:secret@db.example.test:5432/payments")
+    )
+    with pytest.raises(NotDisposableDatabaseError):
+        _harness(production_like)
+    other_local = sessionmaker(
+        bind=create_engine("postgresql+psycopg://ci_test:ci_test@127.0.0.1:15432/payments")
+    )
+    with pytest.raises(NotDisposableDatabaseError):
+        _harness(other_local)
+
+
+# --- Read-only inspection -------------------------------------------------------------------
 
 
 def test_inspection_reports_eligibility_and_writes_nothing(
@@ -267,6 +323,7 @@ def test_inspection_reports_eligibility_and_writes_nothing(
 
     monkeypatch.setattr(PostgresExecutionClaimRepository, "claim_within", no_write)
     monkeypatch.setattr(PostgresExecutionEvidenceRepository, "record_attempt_within", no_write)
+    monkeypatch.setattr(PaymentExecutionPreparationService, "prepare", no_write)
 
     outcome = worker.inspect(approval_id, executor=_executor())
 
@@ -281,16 +338,30 @@ def test_inspection_reports_eligibility_and_writes_nothing(
     assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
 
 
-def test_inspection_works_in_production_without_writing(
-    session_factory: sessionmaker[Session], engine: Engine
+def test_inspection_of_existing_records_never_writes(
+    worker: ExecutionWorker, session_factory: sessionmaker[Session], engine: Engine
 ) -> None:
-    approval_id = _approved(session_factory)
-    production = _worker(
-        session_factory, settings=Settings(app_env="production", daraja_mode="mock")
+    # Existing approvals in several states; repeated inspection changes none of them.
+    approved = _approved(session_factory)
+    pending = _approved(session_factory, approve=False)
+    mcp = _approved(session_factory, requester=MCP_AGENT)
+    ids = (approved, pending, mcp)
+    before = {approval_id: _rows(engine, approval_id) for approval_id in ids}
+    query = text(
+        "SELECT approval_id, status, version FROM approval_requests"
+        " WHERE approval_id IN (:a, :b, :c) ORDER BY 1"
     )
+    params = {"a": approved, "b": pending, "c": mcp}
+    with engine.connect() as connection:
+        states_before = connection.execute(query, params).all()
 
-    assert production.inspect(approval_id, executor=_executor()).category == "eligible"
-    assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
+    for _ in range(3):
+        for approval_id in ids:
+            worker.inspect(approval_id, executor=_executor())
+
+    assert {approval_id: _rows(engine, approval_id) for approval_id in ids} == before
+    with engine.connect() as connection:
+        assert connection.execute(query, params).all() == states_before
 
 
 def test_inspection_takes_no_row_lock(
@@ -359,10 +430,12 @@ def test_inspection_reports_ineligible_payments(
 
 
 def test_inspection_of_a_prepared_payment_reports_it_and_needs_an_operator(
-    worker: ExecutionWorker, session_factory: sessionmaker[Session]
+    worker: ExecutionWorker,
+    harness: DisposablePreparationHarness,
+    session_factory: sessionmaker[Session],
 ) -> None:
     approval_id = _approved(session_factory)
-    assert worker.simulate_preparation(approval_id, executor=_executor()).category == "prepared"
+    assert harness.prepare(approval_id, executor=_executor()).status == "ready"
 
     outcome = worker.inspect(approval_id, executor=_executor())
 
@@ -374,7 +447,6 @@ def test_inspection_of_a_prepared_payment_reports_it_and_needs_an_operator(
 # --- Execution identity --------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["inspect", "simulate_preparation"])
 @pytest.mark.parametrize(
     "executor",
     [
@@ -388,17 +460,20 @@ def test_inspection_of_a_prepared_payment_reports_it_and_needs_an_operator(
     ids=["none", "mcp-agent", "human", "app-operator", "raw-token", "foreign-identity"],
 )
 def test_only_an_authenticated_execution_identity_is_accepted(
+    worker: ExecutionWorker,
+    harness: DisposablePreparationHarness,
     session_factory: sessionmaker[Session],
     engine: Engine,
-    mode: str,
     executor: Callable[[], Any],
 ) -> None:
     approval_id = _approved(session_factory)
 
-    outcome = getattr(_worker(session_factory), mode)(approval_id, executor=executor())
+    outcome = worker.inspect(approval_id, executor=executor())
+    prepared = harness.prepare(approval_id, executor=executor())
 
     assert outcome.category == "not_authorized"
     _never_dispatched(outcome)
+    assert (prepared.status, prepared.token_issued) == ("execution_not_authorized", False)
     assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
 
 
@@ -407,10 +482,10 @@ def test_unconfigured_execution_authority_is_unavailable(
 ) -> None:
     approval_id = _approved(session_factory)
     for authenticator in (None, make_execution_authenticator(execution_allowed_subjects="")):
-        unavailable = _worker(session_factory, authenticator=authenticator)
-        for mode in ("inspect", "simulate_preparation"):
-            outcome = getattr(unavailable, mode)(approval_id, executor=_executor())
-            assert outcome.category == "execution_unavailable"
+        outcome = _worker(session_factory, authenticator=authenticator).inspect(
+            approval_id, executor=_executor()
+        )
+        assert outcome.category == "execution_unavailable"
 
 
 def test_identity_expired_before_the_operation_is_refused(
@@ -422,15 +497,19 @@ def test_identity_expired_before_the_operation_is_refused(
     approval_id = _approved(session_factory)
     now[0] = identity.expires_at
 
-    outcome = _worker(session_factory, authenticator=authenticator).simulate_preparation(
+    inspected = _worker(session_factory, authenticator=authenticator).inspect(
+        approval_id, executor=identity
+    )
+    prepared = _harness(session_factory, authenticator=authenticator).prepare(
         approval_id, executor=identity
     )
 
-    assert outcome.category == "not_authorized"
+    assert inspected.category == "not_authorized"
+    assert (prepared.status, prepared.token_issued) == ("execution_not_authorized", False)
     assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
 
 
-def test_identity_expiring_between_check_and_preparation_is_refused(
+def test_identity_expiring_between_the_workers_check_and_the_orchestrator_is_refused(
     session_factory: sessionmaker[Session], engine: Engine
 ) -> None:
     calls = [0]
@@ -448,7 +527,7 @@ def test_identity_expiring_between_check_and_preparation_is_refused(
     identity_holder.append(_executor(authenticator))
     approval_id = _approved(session_factory)
 
-    outcome = _worker(session_factory, authenticator=authenticator).simulate_preparation(
+    outcome = _worker(session_factory, authenticator=authenticator).inspect(
         approval_id, executor=identity_holder[0]
     )
 
@@ -495,28 +574,28 @@ def test_credential_provider_errors_fail_closed_without_leaking(
     assert secret not in caplog.text
 
 
-# --- Concurrency, crash and restart ----------------------------------------------------------
+# --- Preparation through the disposable harness: concurrency, crash, restart -----------------
 
 
-def _race(workers: list[ExecutionWorker], approval_id: str, identities: list[Any]) -> list[Any]:
-    barrier = threading.Barrier(len(workers))
-    results: list[Any] = [None] * len(workers)
+def _race(
+    harnesses: list[DisposablePreparationHarness], approval_id: str, identities: list[Any]
+) -> list[HarnessOutcome]:
+    barrier = threading.Barrier(len(harnesses))
+    results: list[Any] = [None] * len(harnesses)
 
     def run(index: int) -> None:
         barrier.wait()
         try:
-            results[index] = workers[index].simulate_preparation(
-                approval_id, executor=identities[index]
-            )
+            results[index] = harnesses[index].prepare(approval_id, executor=identities[index])
         except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion below
             results[index] = exc
 
-    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(workers))]
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(harnesses))]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    assert all(isinstance(result, WorkerOutcome) for result in results), results
+    assert all(isinstance(result, HarnessOutcome) for result in results), results
     return results
 
 
@@ -525,25 +604,26 @@ def _race(workers: list[ExecutionWorker], approval_id: str, identities: list[Any
     [(EXECUTOR,) * 6, (EXECUTOR, SECOND_EXECUTOR) * 3],
     ids=["shared-identity", "two-identities"],
 )
-def test_concurrent_workers_produce_one_preparation(
-    make_worker: Callable[..., ExecutionWorker],
+def test_concurrent_preparation_produces_one_preparation_and_one_token(
+    make_session_factory: Callable[[], sessionmaker[Session]],
     session_factory: sessionmaker[Session],
     engine: Engine,
     subjects: tuple[str, ...],
 ) -> None:
     approval_id = _approved(session_factory)
-    workers = [make_worker() for _ in subjects]
+    harnesses = [_harness(make_session_factory()) for _ in subjects]
 
-    results = _race(workers, approval_id, [_executor(subject=s) for s in subjects])
+    results = _race(harnesses, approval_id, [_executor(subject=s) for s in subjects])
 
-    assert [r.category for r in results].count("prepared") == 1
-    assert {r.category for r in results} <= {"prepared", "already_prepared"}
+    assert [r.status for r in results].count("ready") == 1
+    assert {r.status for r in results} <= {"ready", "already_prepared"}
+    assert sum(r.token_issued for r in results) == 1
     assert _rows(engine, approval_id) == [1, 1, 1, 0, 0]
 
 
-def test_worker_dying_after_commit_never_gets_a_second_token(
-    worker: ExecutionWorker,
-    make_worker: Callable[..., ExecutionWorker],
+def test_dying_after_commit_loses_the_token_and_never_gets_a_second_one(
+    harness: DisposablePreparationHarness,
+    make_session_factory: Callable[[], sessionmaker[Session]],
     session_factory: sessionmaker[Session],
     engine: Engine,
     monkeypatch: pytest.MonkeyPatch,
@@ -558,18 +638,21 @@ def test_worker_dying_after_commit_never_gets_a_second_token(
     with monkeypatch.context() as patched:
         patched.setattr(PaymentExecutionPreparationService, "prepare", commit_then_die)
         with pytest.raises(_Crash):
-            worker.simulate_preparation(approval_id, executor=_executor())
+            harness.prepare(approval_id, executor=_executor())
     assert _rows(engine, approval_id) == [1, 1, 1, 0, 0]
 
-    restarted = make_worker()
+    restarted = make_session_factory()
     for identity in (_executor(), _executor(subject=SECOND_EXECUTOR)):
-        again = restarted.simulate_preparation(approval_id, executor=identity)
-        assert (again.category, again.preparation_exists) == ("already_prepared", True)
-        assert again.operator_intervention_required is True
+        again = _harness(restarted).prepare(approval_id, executor=identity)
+        assert (again.status, again.token_issued) == ("already_prepared", False)
+    inspected = _worker(restarted).inspect(approval_id, executor=_executor())
+    assert (inspected.category, inspected.preparation_exists) == ("already_prepared", True)
+    assert inspected.operator_intervention_required is True
     assert _rows(engine, approval_id) == [1, 1, 1, 0, 0]
 
 
 def test_failure_before_commit_rolls_back_and_is_safely_retryable(
+    harness: DisposablePreparationHarness,
     worker: ExecutionWorker,
     session_factory: sessionmaker[Session],
     engine: Engine,
@@ -582,16 +665,15 @@ def test_failure_before_commit_rolls_back_and_is_safely_retryable(
 
     with monkeypatch.context() as patched:
         patched.setattr(PostgresExecutionEvidenceRepository, "record_attempt_within", failing)
-        outcome = worker.simulate_preparation(approval_id, executor=_executor())
-    # The worker cannot tell a pre-commit failure from a commit-time one, so it never
-    # retries on its own; it reports an unknown state for an operator to inspect.
-    assert (outcome.category, outcome.preparation_exists) == ("storage_unavailable", None)
-    assert outcome.operator_intervention_required is True
+        failed = harness.prepare(approval_id, executor=_executor())
+    assert (failed.status, failed.token_issued) == ("storage_unavailable", False)
     assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
 
-    # Inspection shows nothing was committed, so preparing again is safe and happens once.
+    # Read-only inspection shows nothing was committed, so preparing again is safe and
+    # happens exactly once.
     assert worker.inspect(approval_id, executor=_executor()).category == "eligible"
-    assert worker.simulate_preparation(approval_id, executor=_executor()).category == "prepared"
+    assert harness.prepare(approval_id, executor=_executor()).status == "ready"
+    assert harness.prepare(approval_id, executor=_executor()).token_issued is False
     assert _rows(engine, approval_id) == [1, 1, 1, 0, 0]
 
 
@@ -599,33 +681,39 @@ def test_database_outage_fails_closed() -> None:
     def unavailable(*_args: object, **_kwargs: object) -> Any:
         raise OperationalError("SELECT 1", {}, Exception("database is down"))
 
-    broken = _worker(unavailable)  # type: ignore[arg-type]
-    for mode in ("inspect", "simulate_preparation"):
-        outcome = getattr(broken, mode)(str(uuid4()), executor=_executor())
-        assert outcome.category == "storage_unavailable"
-        assert outcome.preparation_exists is None
-        _never_dispatched(outcome)
+    outcome = _worker(unavailable).inspect(str(uuid4()), executor=_executor())  # type: ignore[arg-type]
+
+    assert outcome.category == "storage_unavailable"
+    assert outcome.preparation_exists is None
+    assert outcome.operator_intervention_required is True
+    _never_dispatched(outcome)
 
 
 def test_outcomes_are_not_execution_authority(
-    worker: ExecutionWorker, session_factory: sessionmaker[Session], engine: Engine
+    worker: ExecutionWorker,
+    harness: DisposablePreparationHarness,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
 ) -> None:
     approval_id = _approved(session_factory)
-    first = worker.simulate_preparation(approval_id, executor=_executor())
+    inspected = worker.inspect(approval_id, executor=_executor())
+    prepared = harness.prepare(approval_id, executor=_executor())
     other = _approved(session_factory)
 
-    # Replaying an earlier outcome (or a preparation record) proves nothing.
-    replayed = worker.simulate_preparation(other, executor=first)
-    assert replayed.category == "not_authorized"
+    # Replaying an earlier outcome or record proves nothing.
+    for replayed in (inspected, prepared, prepared.preparation):
+        assert worker.inspect(other, executor=replayed).category == "not_authorized"
+        assert harness.prepare(other, executor=replayed).token_issued is False
     assert _rows(engine, other) == [0, 0, 0, 0, 0]
-    assert not hasattr(first, "claim_token")
+    assert not hasattr(inspected, "claim_token")
 
 
 # --- Claim-token confidentiality and observability ------------------------------------------
 
 
-def test_claim_token_never_leaves_the_worker(
+def test_claim_token_never_reaches_the_worker_or_logs(
     worker: ExecutionWorker,
+    harness: DisposablePreparationHarness,
     session_factory: sessionmaker[Session],
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
@@ -642,65 +730,34 @@ def test_claim_token_never_leaves_the_worker(
 
     monkeypatch.setattr(PaymentExecutionPreparationService, "prepare", capture)
     with caplog.at_level(logging.DEBUG):
-        outcome = worker.simulate_preparation(approval_id, executor=_executor())
+        prepared = harness.prepare(approval_id, executor=_executor())
+        inspected = worker.inspect(approval_id, executor=_executor())
 
-    assert outcome.category == "prepared" and len(seen) == 1
+    assert prepared.token_issued and len(seen) == 1
     token = seen[0]
-    assert token not in repr(outcome) and token not in str(outcome)
+    for rendered in (repr(prepared), str(dataclasses.asdict(inspected)), repr(inspected)):
+        assert token not in rendered
     assert token not in caplog.text
-    assert token not in str(dataclasses.asdict(outcome))
-    record = worker.inspect(approval_id, executor=_executor())
-    assert token not in repr(record)
 
 
-def test_outcome_is_logged_with_allowed_fields_only(
+def test_inspection_is_logged_with_allowed_fields_only(
     worker: ExecutionWorker,
+    harness: DisposablePreparationHarness,
     session_factory: sessionmaker[Session],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     approval_id = _approved(session_factory)
+    assert harness.prepare(approval_id, executor=_executor()).status == "ready"
     with caplog.at_level(logging.INFO, logger="app.payments.execution_worker"):
-        worker.simulate_preparation(approval_id, executor=_executor(), correlation_id="c-9")
+        worker.inspect(approval_id, executor=_executor(), correlation_id="c-9")
 
     [record] = [r for r in caplog.records if getattr(r, "event_type", "") == "execution_worker"]
     assert record.approval_id == approval_id  # type: ignore[attr-defined]
     assert record.correlation_id == "c-9"  # type: ignore[attr-defined]
-    assert record.outcome == "prepared"  # type: ignore[attr-defined]
+    assert record.outcome == "already_prepared"  # type: ignore[attr-defined]
     assert record.preparation_exists is True  # type: ignore[attr-defined]
     assert record.operator_intervention_required is True  # type: ignore[attr-defined]
     assert "254700000035" not in caplog.text and EXECUTOR not in caplog.text
-
-
-# --- Isolation -------------------------------------------------------------------------------
-
-
-def test_worker_never_imports_submission_providers_or_entry_points() -> None:
-    source = Path(execution_worker.__file__ or "").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    imported = {
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module
-    } | {
-        alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
-    }
-    forbidden_modules = (
-        "app.payments.payment_submission",
-        "app.payments.providers",
-        "app.daraja",
-        "app.services",
-        "app.mcp",
-        "fastapi",
-        "threading",
-        "sched",
-        "asyncio",
-        "concurrent",
-        "multiprocessing",
-    )
-    assert not any(name.startswith(forbidden_modules) for name in imported), imported
-    for call in ("initiate_payment", ".submit(", "PaymentSubmissionService"):
-        assert call not in source, call
 
 
 def test_production_gate_is_unchanged() -> None:

@@ -291,3 +291,16 @@ def test_execution_worker_is_internal_inactive_and_never_dispatches() -> None:
             getattr(route, "endpoint", None)
         }:
             assert getattr(call, "__module__", "") != "app.payments.execution_worker"
+
+
+def test_the_preparation_harness_is_test_only() -> None:
+    """E3.4b.1: real preparation is exercised only by tests, on disposable PostgreSQL."""
+
+    assert (REPOSITORY_ROOT / "tests/integration/preparation_harness.py").is_file()
+    for directory in SCANNED:
+        for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
+            source = path.read_text(encoding="utf-8")
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            assert "preparation_harness" not in source, relative
+            assert "DisposablePreparationHarness" not in source, relative
+            assert "from tests" not in source and "import tests" not in source, relative
