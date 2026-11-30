@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -192,13 +192,19 @@ class PaymentAdmissionService:
         if resolved is None:
             return _refusal("requester_not_authorized")
 
-        decision = self._policy.evaluate(
-            PaymentActionRequest(
+        # Types are checked before the policy model, which would otherwise coerce values
+        # (for example "100" -> 100). Nothing is ever coerced into a new intent.
+        if not _field_types_valid(request):
+            return _refusal("invalid_request")
+        try:
+            action = PaymentActionRequest(
                 action=INITIATE_STK_PUSH,
                 amount=request.amount,
                 phone_number=request.phone_number,
             )
-        )
+        except ValidationError:
+            return _refusal("invalid_request")
+        decision = self._policy.evaluate(action)
         # Allowed and approval_required both proceed: approval is required either way.
         if not decision.allowed and not decision.requires_approval:
             return _refusal("policy_blocked", policy_status=decision.status)
@@ -215,9 +221,9 @@ class PaymentAdmissionService:
                 )
         except _Conflict:
             return _refusal("intent_conflict", intent.intent_key, decision.status)
-        except NonCanonicalPayloadError:
+        except (NonCanonicalPayloadError, UnicodeEncodeError):
             # Defensive: the intent is canonical-checked before this transaction. Only
-            # this specific validation error maps to invalid_request; storage errors
+            # these specific encoding errors map to invalid_request; storage errors
             # still report storage_unavailable. The rejected key is not echoed.
             return _refusal("invalid_request", policy_status=decision.status)
         except IntegrityError:
@@ -325,7 +331,7 @@ class PaymentAdmissionService:
                 return _existing(session, existing, intent, policy_status)
         except _Conflict:
             return _refusal("intent_conflict", intent.intent_key, policy_status)
-        except NonCanonicalPayloadError:
+        except (NonCanonicalPayloadError, UnicodeEncodeError):
             return _refusal("invalid_request", policy_status=policy_status)
         except (SQLAlchemyError, ApprovalIntegrityError):
             return _refusal("storage_unavailable", intent.intent_key, policy_status)
@@ -378,6 +384,22 @@ def _insert_admission(
         )
     )
     session.flush()
+
+
+def _field_types_valid(request: PaymentAdmissionRequest) -> bool:
+    """Whether every field has its contract type (amount: int, never bool or float).
+
+    ``None`` amount and phone are left to the payment policy, which blocks them.
+    """
+
+    amount = request.amount
+    return (
+        (amount is None or (type(amount) is int))
+        and (request.phone_number is None or isinstance(request.phone_number, str))
+        and isinstance(request.account_reference, str)
+        and isinstance(request.description, str)
+        and (request.idempotency_key is None or isinstance(request.idempotency_key, str))
+    )
 
 
 def _intent(request: PaymentAdmissionRequest) -> PaymentIntent | None:

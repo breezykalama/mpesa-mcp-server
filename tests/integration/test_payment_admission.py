@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Callable, Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -423,6 +424,184 @@ def test_payment_intent_rejects_text_the_canonical_encoding_cannot_store(field: 
         PaymentIntent(**values)
     with pytest.raises(NonCanonicalPayloadError):
         canonical_payload_hash({**values, field: f"a{NUL}b"})
+
+
+HIGH_SURROGATE = "\ud800"
+LOW_SURROGATE = "\udc00"
+
+
+def _assert_refused_without_writes_or_leaks(
+    service: PaymentAdmissionService,
+    engine: Engine,
+    request: PaymentAdmissionRequest,
+    *raw_values: object,
+) -> None:
+    before = _row_counts(engine)
+
+    result = service.admit(request, requester=MCP_AGENT)  # must not raise
+
+    _refused(result, "invalid_request")
+    assert result.intent_key == "" and result.policy_status in (None, "allowed")
+    shown = repr(result)
+    for marker in ("ValidationError", "UnicodeEncodeError", "NonCanonical", "ud800", "udc00"):
+        assert marker not in shown, marker
+    for value in raw_values:
+        assert repr(value) not in shown and str(value) not in shown
+    assert _row_counts(engine) == before
+
+
+@pytest.mark.parametrize(
+    ("overrides", "raw"),
+    [
+        ({"phone_number": f"2547{HIGH_SURROGATE}00000033"}, HIGH_SURROGATE),
+        ({"account_reference": f"INV{HIGH_SURROGATE}"}, HIGH_SURROGATE),
+        ({"description": f"Supplier{HIGH_SURROGATE}settlement"}, HIGH_SURROGATE),
+        ({"description": f"Supplier{LOW_SURROGATE}settlement"}, LOW_SURROGATE),
+        ({"idempotency_key": f"idem-e33-{HIGH_SURROGATE}"}, HIGH_SURROGATE),
+        (
+            {"idempotency_key": None, "description": f"derived{HIGH_SURROGATE}"},
+            HIGH_SURROGATE,
+        ),
+    ],
+    ids=[
+        "recipient",
+        "account-reference",
+        "description-high",
+        "description-low",
+        "explicit-key",
+        "derived-key",
+    ],
+)
+def test_unpaired_surrogates_are_invalid_requests(
+    service: PaymentAdmissionService,
+    engine: Engine,
+    overrides: dict[str, Any],
+    raw: str,
+) -> None:
+    _assert_refused_without_writes_or_leaks(service, engine, _request(**overrides), raw)
+
+
+@pytest.mark.parametrize(
+    "field", ["phone_number", "account_reference", "description", "intent_key"]
+)
+@pytest.mark.parametrize("surrogate", [HIGH_SURROGATE, LOW_SURROGATE], ids=["high", "low"])
+def test_payment_intent_rejects_text_that_cannot_be_hashed(field: str, surrogate: str) -> None:
+    values: dict[str, Any] = {
+        "intent_key": "idem-e33-direct",
+        "phone_number": "254700000033",
+        "amount": 100,
+        "account_reference": "INV",
+        "description": "desc",
+    }
+    values[field] = f"a{surrogate}b"
+    with pytest.raises(ValueError, match="canonical") as raised:
+        PaymentIntent(**values)
+    assert surrogate not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"amount": "abc"},
+        {"amount": "100"},
+        {"amount": 4_500.0},
+        {"amount": 1.5},
+        {"amount": True},
+        {"amount": False},
+        {"amount": float("inf")},
+        {"amount": float("-inf")},
+        {"amount": float("nan")},
+        {"amount": Decimal("4500")},
+        {"amount": [4_500]},
+        {"phone_number": 254700000033},
+        {"phone_number": b"254700000033"},
+        {"phone_number": ["254700000033"]},
+        {"idempotency_key": 12345},
+        {"idempotency_key": b"idem-bytes"},
+        {"account_reference": None},
+        {"account_reference": 7},
+        {"description": None},
+        {"description": 3.5},
+        {"description": {"text": "nested"}},
+    ],
+    ids=[
+        "amount-text",
+        "amount-numeric-text",
+        "amount-float-integral",
+        "amount-float",
+        "amount-true",
+        "amount-false",
+        "amount-inf",
+        "amount-negative-inf",
+        "amount-nan",
+        "amount-decimal",
+        "amount-list",
+        "phone-integer",
+        "phone-bytes",
+        "phone-list",
+        "key-integer",
+        "key-bytes",
+        "reference-none",
+        "reference-integer",
+        "description-none",
+        "description-float",
+        "description-object",
+    ],
+)
+def test_malformed_field_types_are_invalid_requests(
+    service: PaymentAdmissionService, engine: Engine, overrides: dict[str, Any]
+) -> None:
+    request = _request(**overrides)
+    _assert_refused_without_writes_or_leaks(
+        service, engine, request, *(v for v in overrides.values() if v not in (None, True, False))
+    )
+
+
+@pytest.mark.parametrize(
+    ("amount", "status"),
+    [
+        (1, "approval_required"),
+        (MAX_STK_AMOUNT, "approval_required"),
+        (0, "policy_blocked"),
+        (-1, "policy_blocked"),
+    ],
+    ids=["minimum", "at-limit", "zero", "negative"],
+)
+def test_amount_policy_boundaries_are_unchanged(
+    service: PaymentAdmissionService, engine: Engine, amount: int, status: str
+) -> None:
+    before = _row_counts(engine)
+    result = service.admit(_request(amount=amount), requester=MCP_AGENT)
+
+    assert result.status == status
+    if status == "policy_blocked":
+        assert _row_counts(engine) == before
+    else:
+        expected = PaymentIntent(
+            intent_key=result.intent_key,
+            phone_number="254700000033",
+            amount=amount,
+            account_reference="INV-E33",
+            description="Supplier settlement",
+        )
+        assert result.payload_hash == canonical_payload_hash(expected.canonical_payload())
+
+
+def test_encoding_failure_inside_the_transaction_is_invalid_request(
+    service: PaymentAdmissionService, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _request()
+
+    def unencodable(*_args: object, **_kwargs: object) -> Any:
+        return HIGH_SURROGATE.encode("utf-8")
+
+    monkeypatch.setattr(DurableApprovalStore, "create_approval_request_within", unencodable)
+    before = _row_counts(engine)
+    result = service.admit(request, requester=MCP_AGENT)
+
+    _refused(result, "invalid_request")
+    assert result.intent_key == "" and "Unicode" not in repr(result)
+    assert _row_counts(engine) == before
 
 
 def test_canonicalization_failure_inside_the_transaction_is_invalid_request(
