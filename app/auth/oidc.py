@@ -197,7 +197,30 @@ class JWKSOIDCIdentityProvider:
             )
             return None
 
-    def _verify_token(self, token: str) -> dict[str, object]:
+    def verify_claims(self, credential: str | None, *, audience: str) -> dict[str, object] | None:
+        """Verify a bearer JWT for ``audience`` and return its claims, or ``None``.
+
+        The same discovery, JWKS, signature, issuer (``OIDC_ISSUER``) and lifetime checks
+        as ``authenticate`` apply, but against an explicit audience and without operator
+        role mapping. Used by the execution-service boundary (E3.3c), whose tokens are
+        issued for a dedicated audience and carry no operator roles.
+        """
+
+        if not isinstance(credential, str) or not credential.strip():
+            return None
+        if not isinstance(audience, str) or not audience.strip():
+            return None
+        try:
+            return self._verify_token(credential, audience=audience)
+        except Exception:
+            logger.warning(
+                "OIDC token verification failed.",
+                extra={"event_type": "oidc_token_verification_failed"},
+                exc_info=True,
+            )
+            return None
+
+    def _verify_token(self, token: str, *, audience: str | None = None) -> dict[str, object]:
         header = jwt.get_unverified_header(token)
         key_id = header.get("kid")
         if not isinstance(key_id, str) or key_id == "":
@@ -212,7 +235,8 @@ class JWKSOIDCIdentityProvider:
 
         signing_key = jwt.PyJWK.from_dict(jwk, algorithm=algorithm).key
         issuer = _required_setting(self._settings.oidc_issuer, "OIDC_ISSUER")
-        audience = _required_setting(self._settings.oidc_audience, "OIDC_AUDIENCE")
+        if audience is None:
+            audience = _required_setting(self._settings.oidc_audience, "OIDC_AUDIENCE")
         claims = jwt.decode(
             token,
             key=signing_key,
