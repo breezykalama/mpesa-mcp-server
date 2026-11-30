@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -581,3 +582,58 @@ class PaymentRecoveryOperationModel(Base):
         DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
     )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PaymentExecutionPreparationModel(Base):
+    """Durable link from one payment intent to its approval, claim and attempt (E3.1).
+
+    Written once, in the same transaction that reserves the E1 claim and records the
+    E2.1 attempt, so a preparation exists only with both. One row per payment intent
+    (``intent_key``, the approved payload's idempotency key), approval, claim and
+    attempt. A preparation grants no dispatch: it only makes the payment eligible for a
+    separate, explicitly gated submission operation that does not exist yet.
+
+    Migration ``0014_payment_execution_prepare`` adds PostgreSQL triggers that keep
+    rows append-only and require each row to match the approved request's intent key,
+    amount and payload hash and the claim owner.
+    """
+
+    __tablename__ = "payment_execution_preparations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["attempt_id", "claim_id", "approval_id", "payload_hash"],
+            [
+                "payment_execution_attempts.attempt_id",
+                "payment_execution_attempts.claim_id",
+                "payment_execution_attempts.approval_id",
+                "payment_execution_attempts.payload_hash",
+            ],
+            name="fk_payment_execution_preparations_attempt_identity",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("intent_key", name="uq_payment_execution_preparations_intent_key"),
+        UniqueConstraint("approval_id", name="uq_payment_execution_preparations_approval_id"),
+        UniqueConstraint("claim_id", name="uq_payment_execution_preparations_claim_id"),
+        UniqueConstraint("attempt_id", name="uq_payment_execution_preparations_attempt_id"),
+        CheckConstraint("amount > 0", name="ck_payment_execution_preparations_amount_positive"),
+        CheckConstraint(
+            "currency IN ('KES')", name="ck_payment_execution_preparations_currency_allowed"
+        ),
+        CheckConstraint(
+            "length(intent_key) > 0 AND length(prepared_by) > 0",
+            name="ck_payment_execution_preparations_identity_not_empty",
+        ),
+    )
+
+    preparation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    intent_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    approval_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    claim_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    attempt_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    prepared_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    prepared_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
