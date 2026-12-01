@@ -360,16 +360,22 @@ def test_execution_handoff_is_internal_and_inactive() -> None:
 
 
 def test_governed_callback_evidence_is_reached_only_through_the_callback_intake() -> None:
-    """E3.5b: the E3.5a recorder is reachable only via the STK callback intake.
+    """E3.5b/E3.5c: the E3.5a recorder is reachable only via the STK callback intake.
 
     ``GovernedCallbackEvidence`` is built only by ``GovernedCallbackIntake``, which only
-    the container (``postgres`` storage) and ``POST /callbacks/mpesa/stk`` use. The
-    read-only ``assess_dispatch_verification`` is still referenced by nothing, and the
-    intake reaches no submission, handoff, provider or Daraja code.
+    the container (``postgres`` storage), ``POST /callbacks/mpesa/stk`` and the E3.5c
+    correlation service (``app/callbacks/intake.py``) use. The M-Pesa adapter uses only
+    the strict parser. The read-only ``assess_dispatch_verification`` is still referenced
+    by nothing, and none of these modules reaches submission, handoff, provider or
+    Daraja code.
     """
 
-    module_users = {"app/callbacks/governed.py", "app/callbacks/routes.py"}
-    intake_users = module_users | {"app/bootstrap/container.py"}
+    module_users = {
+        "app/callbacks/governed.py",
+        "app/callbacks/routes.py",
+        "app/callbacks/mpesa_adapter.py",
+    }
+    intake_users = module_users | {"app/bootstrap/container.py", "app/callbacks/intake.py"}
     for directory in SCANNED:
         for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
             relative = path.relative_to(REPOSITORY_ROOT).as_posix()
@@ -386,33 +392,42 @@ def test_governed_callback_evidence_is_reached_only_through_the_callback_intake(
                 assert "GovernedCallbackIntake" not in source, relative
             assert "assess_dispatch_verification" not in source, relative
 
-    intake_tree = ast.parse(
-        (REPOSITORY_ROOT / "app/callbacks/governed.py").read_text(encoding="utf-8")
-    )
-    imported = {
-        node.module
-        for node in ast.walk(intake_tree)
-        if isinstance(node, ast.ImportFrom) and node.module
-    }
-    assert not any(
-        name.startswith(
-            (
-                "app.payments.payment_submission",
-                "app.payments.execution_handoff",
-                "app.payments.execution_orchestration",
-                "app.payments.providers",
-                "app.daraja",
-                "app.services",
+    for module in (
+        "app/callbacks/governed.py",
+        "app/callbacks/intake.py",
+        "app/callbacks/mpesa_adapter.py",
+        "app/callbacks/provider_events.py",
+        "app/operator/callback_intake_routes.py",
+    ):
+        intake_tree = ast.parse((REPOSITORY_ROOT / module).read_text(encoding="utf-8"))
+        imported = {
+            node.module
+            for node in ast.walk(intake_tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        assert not any(
+            name.startswith(
+                (
+                    "app.payments.payment_submission",
+                    "app.payments.execution_handoff",
+                    "app.payments.execution_orchestration",
+                    "app.payments.execution_claims",
+                    "app.payments.stk_query_evidence",
+                    "app.payments.providers",
+                    "app.daraja",
+                    "app.services",
+                )
             )
-        )
-        for name in imported
-    ), imported
-    called = {
-        node.func.attr
-        for node in ast.walk(intake_tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-    }
-    assert called.isdisjoint(PROVIDER_REACHING_CALLS | {"query_stk_push", "prepare", "execute"})
+            for name in imported
+        ), (module, imported)
+        called = {
+            node.func.attr
+            for node in ast.walk(intake_tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        }
+        assert called.isdisjoint(
+            PROVIDER_REACHING_CALLS | {"query_stk_push", "prepare", "execute"}
+        ), module
 
     from app.bootstrap.container import AppContainer
     from app.callbacks.governed import GovernedCallbackIntake
