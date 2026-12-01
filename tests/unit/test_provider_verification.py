@@ -1048,6 +1048,7 @@ def test_module_is_pure_and_not_exposed() -> None:
             "outcome_policy.py",  # E2.3b: pure, unwired assessment
             "recovery_operations.py",  # E2.3c.2: internal, unwired investigations
             "provider_evidence.py",  # E3.5a: internal, unwired callback evidence
+            "financial_outcome.py",  # E3.6a: internal, unwired, read-only assessment
         }:
             continue
         assert "provider_verification" not in path.read_text(encoding="utf-8"), path

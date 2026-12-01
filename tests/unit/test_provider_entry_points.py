@@ -365,9 +365,10 @@ def test_governed_callback_evidence_is_reached_only_through_the_callback_intake(
     ``GovernedCallbackEvidence`` is built only by ``GovernedCallbackIntake``, which only
     the container (``postgres`` storage), ``POST /callbacks/mpesa/stk`` and the E3.5c
     correlation service (``app/callbacks/intake.py``) use. The M-Pesa adapter uses only
-    the strict parser. The read-only ``assess_dispatch_verification`` is still referenced
-    by nothing, and none of these modules reaches submission, handoff, provider or
-    Daraja code.
+    the strict parser. The read-only ``assess_dispatch_verification`` is referenced only
+    by the E3.6a financial outcome assessment (``app/payments/financial_outcome.py``),
+    which is itself built by nothing in the application, and none of these modules
+    reaches submission, handoff, provider or Daraja code.
     """
 
     module_users = {
@@ -376,6 +377,7 @@ def test_governed_callback_evidence_is_reached_only_through_the_callback_intake(
         "app/callbacks/mpesa_adapter.py",
     }
     intake_users = module_users | {"app/bootstrap/container.py", "app/callbacks/intake.py"}
+    assessment_users = {"app/payments/financial_outcome.py"}
     for directory in SCANNED:
         for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
             relative = path.relative_to(REPOSITORY_ROOT).as_posix()
@@ -383,14 +385,18 @@ def test_governed_callback_evidence_is_reached_only_through_the_callback_intake(
                 continue
             source = path.read_text(encoding="utf-8")
             # Match the module path: "unresolved_provider_evidence" is an existing status.
-            if relative not in module_users:
+            if relative not in module_users | assessment_users:
                 assert "payments.provider_evidence" not in source, relative
             assert "import provider_evidence" not in source, relative
             if relative != "app/callbacks/governed.py":
                 assert "GovernedCallbackEvidence" not in source, relative
             if relative not in intake_users:
                 assert "GovernedCallbackIntake" not in source, relative
-            assert "assess_dispatch_verification" not in source, relative
+            if relative not in assessment_users:
+                assert "assess_dispatch_verification" not in source, relative
+            if relative != "app/payments/financial_outcome.py":
+                assert "payments.financial_outcome" not in source, relative
+                assert "FinancialOutcomeAuthorityService" not in source, relative
 
     for module in (
         "app/callbacks/governed.py",
@@ -398,6 +404,7 @@ def test_governed_callback_evidence_is_reached_only_through_the_callback_intake(
         "app/callbacks/mpesa_adapter.py",
         "app/callbacks/provider_events.py",
         "app/operator/callback_intake_routes.py",
+        "app/payments/financial_outcome.py",
     ):
         intake_tree = ast.parse((REPOSITORY_ROOT / module).read_text(encoding="utf-8"))
         imported = {
