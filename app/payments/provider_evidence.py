@@ -1,8 +1,10 @@
 """Governed callback evidence and dispatch verification assessment (Slice E3.5a).
 
-Internal and inactive: nothing in the application container, HTTP routes, MCP tools,
-workers or startup hooks builds or calls this module. It never calls a provider,
-never changes a dispatch operation and never resends anything.
+Since E3.5b the recorder is reached only through ``app.callbacks.governed``
+(``GovernedCallbackIntake``), which ``POST /callbacks/mpesa/stk`` uses for a callback
+that belongs to exactly one governed dispatch. ``assess_dispatch_verification`` is still
+referenced by nothing outside this module and its tests. Nothing here calls a provider,
+changes a dispatch operation or resends anything.
 
 **Correlation authority.** A governed payment is tied to provider evidence only through
 identifiers the system itself persisted:
