@@ -32,7 +32,11 @@ preparation, a reservation left ``reserved``, or a provider call left
 
 Outcomes describe persisted evidence only. A provider acknowledgement is not payment
 completion or settlement; ``uncertain`` and ``dispatch_started`` stay unknown and are
-never resent. Nothing in the application container, HTTP routes, MCP tools, the
+never resent. A dispatch record that cannot be read is never taken as proof that
+nothing was sent: ``prepared_not_dispatched`` is reported only when this call made no
+provider contact *and* a lookup confirmed there is no dispatch record. Possible contact
+without a readable record is ``delivery_uncertain``; no contact with an unreadable
+record is ``storage_unavailable``. Nothing in the application container, HTTP routes, MCP tools, the
 execution worker, scripts, startup hooks or any scheduler builds or calls this
 handoff, and no configuration activates it.
 """
@@ -92,9 +96,30 @@ _DISPATCH: dict[str, tuple[HandoffCategory, bool]] = {
 }
 
 
+DISPATCH_NONE = "none"
+"""``dispatch_status`` when a successful lookup confirmed there is no dispatch record."""
+DISPATCH_UNKNOWN = "unknown"
+"""``dispatch_status`` when the dispatch record could not be read: existence unknown."""
+_NO_CONTACT_STATUSES = frozenset({"reserved", "refused"})
+# Submission statuses that mean the provider may have been contacted.
+_CONTACT_POSSIBLE = frozenset({"outcome_unrecorded", "dispatch_in_doubt"})
+
+
+@dataclass(frozen=True)
+class _Lookup:
+    state: Literal["found", "absent", "unknown"]
+    operation: DispatchOperationRecord | None
+
+
 @dataclass(frozen=True)
 class HandoffOutcome:
-    """Result of one handoff, from persisted evidence. Never carries a claim token."""
+    """Result of one handoff, from persisted evidence. Never carries a claim token.
+
+    ``dispatch_status`` is the persisted dispatch status; ``"none"`` when a lookup
+    confirmed there is no dispatch record; ``"unknown"`` when it could not be read; and
+    ``None`` when the handoff stopped before any dispatch could exist.
+    ``provider_call_attempted`` is about *this* invocation only.
+    """
 
     approval_id: str | None
     correlation_id: str | None
@@ -180,29 +205,22 @@ class ControlledExecutionHandoff:
             executor=executor,  # type: ignore[arg-type]
         )
         del token  # the local reference goes; nothing else ever held it
-        operation = submitted.operation or self._operation(
-            submissions, prepared.preparation.preparation_id
+        lookup = (
+            _Lookup("found", submitted.operation)
+            if submitted.operation is not None
+            else self._operation(submissions, prepared.preparation.preparation_id)
         )
-        if operation is None:
-            return self._emit(
-                approval_id,
-                correlation_id,
-                "prepared_not_dispatched",
-                preparation_status=prepared.status,
-                submission_status=submitted.status,
-                provider_call_attempted=submitted.dispatched,
-                intervention=True,
-            )
-        category, intervention = _DISPATCH[operation.status]
-        return self._emit(
+        contact_possible = submitted.provider_call_may_have_occurred or (
+            submitted.dispatched or submitted.status in _CONTACT_POSSIBLE
+        )
+        return self._classify(
             approval_id,
             correlation_id,
-            category,
+            lookup,
+            contact_possible=contact_possible,
             preparation_status=prepared.status,
             submission_status=submitted.status,
-            dispatch_status=operation.status,
             provider_call_attempted=submitted.dispatched,
-            intervention=intervention,
         )
 
     def _without_token(
@@ -228,28 +246,36 @@ class ControlledExecutionHandoff:
             )
         if status == "already_prepared":
             # This call holds no token: report what is persisted, never dispatch again.
-            preparation = self._orchestrator.get_preparation(approval_id)
-            operation = (
-                None
-                if preparation is None
-                else self._operation(submissions, preparation.preparation_id)
-            )
-            if operation is None:
+            # Whether an earlier call reached the provider is known only from records.
+            try:
+                preparation = self._orchestrator.get_preparation(approval_id)
+            except InfrastructureUnavailableError:
                 return self._emit(
                     approval_id,
                     correlation_id,
-                    "prepared_not_dispatched",
+                    "storage_unavailable",
                     preparation_status=status,
+                    dispatch_status=DISPATCH_UNKNOWN,
                     intervention=True,
                 )
-            category, intervention = _DISPATCH[operation.status]
-            return self._emit(
+            if preparation is None:
+                # Inconsistent: preparation reported but not found. Nothing is assumed.
+                return self._emit(
+                    approval_id,
+                    correlation_id,
+                    "preparation_failed",
+                    preparation_status=status,
+                    dispatch_status=DISPATCH_UNKNOWN,
+                    intervention=True,
+                )
+            return self._classify(
                 approval_id,
                 correlation_id,
-                category,
+                self._operation(submissions, preparation.preparation_id),
+                contact_possible=False,
                 preparation_status=status,
-                dispatch_status=operation.status,
-                intervention=intervention,
+                submission_status=None,
+                provider_call_attempted=False,
             )
         if status in _PREPARATION_FAILURES:
             return self._emit(
@@ -262,13 +288,61 @@ class ControlledExecutionHandoff:
         return self._emit(approval_id, correlation_id, "not_eligible", preparation_status=status)
 
     @staticmethod
-    def _operation(
-        submissions: PaymentSubmissionService, preparation_id: str
-    ) -> DispatchOperationRecord | None:
+    def _operation(submissions: PaymentSubmissionService, preparation_id: str) -> _Lookup:
+        """Found, confirmed absent, or unknown (storage failed): never conflated."""
+
         try:
-            return submissions.get_operation(preparation_id)
+            operation = submissions.get_operation(preparation_id)
         except InfrastructureUnavailableError:
-            return None
+            return _Lookup("unknown", None)
+        return _Lookup("found", operation) if operation is not None else _Lookup("absent", None)
+
+    def _classify(
+        self,
+        approval_id: str,
+        correlation_id: str | None,
+        lookup: _Lookup,
+        *,
+        contact_possible: bool,
+        preparation_status: str,
+        submission_status: str | None,
+        provider_call_attempted: bool,
+    ) -> HandoffOutcome:
+        """Classify from the strongest evidence; never a definite negative by default.
+
+        * A persisted operation decides, except that in-process evidence of possible
+          provider contact is never overridden by a record that says otherwise.
+        * Possible contact without a readable or consistent record: delivery uncertain.
+        * No contact, record confirmed absent: prepared but not dispatched.
+        * No contact, record unknown: storage unavailable.
+        """
+
+        category: HandoffCategory
+        dispatch_status: str
+        if lookup.state == "found" and lookup.operation is not None:
+            dispatch_status = lookup.operation.status
+            category, intervention = _DISPATCH[dispatch_status]
+            if contact_possible and dispatch_status in _NO_CONTACT_STATUSES:
+                category, intervention = "delivery_uncertain", True
+        else:
+            dispatch_status = DISPATCH_NONE if lookup.state == "absent" else DISPATCH_UNKNOWN
+            intervention = True
+            if contact_possible:
+                category = "delivery_uncertain"
+            elif lookup.state == "absent":
+                category = "prepared_not_dispatched"
+            else:
+                category = "storage_unavailable"
+        return self._emit(
+            approval_id,
+            correlation_id,
+            category,
+            preparation_status=preparation_status,
+            submission_status=submission_status,
+            dispatch_status=dispatch_status,
+            provider_call_attempted=provider_call_attempted,
+            intervention=intervention,
+        )
 
     @staticmethod
     def _emit(

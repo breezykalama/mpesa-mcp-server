@@ -29,8 +29,10 @@ from app.auth.execution_identity import (
 from app.config import Settings
 from app.config_validation import APPROVAL_PERSISTENCE_ISSUE, collect_config_issues
 from app.daraja.client import DarajaProviderError, StkPushResponse
+from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments import execution_handoff, payment_submission
 from app.payments.execution_handoff import ControlledExecutionHandoff, HandoffOutcome
+from app.payments.execution_orchestration import PaymentExecutionOrchestrator
 from app.payments.execution_preparation import PaymentExecutionPreparationService
 from app.payments.payment_admission import (
     MCP_AGENT,
@@ -931,3 +933,190 @@ def test_production_gate_is_unchanged() -> None:
     issues = collect_config_issues(Settings(app_env="production"))
 
     assert APPROVAL_PERSISTENCE_ISSUE in {issue.setting for issue in issues}
+
+
+# --- Dispatch certainty under storage failures (PR #25 review) -------------------------------
+# A dispatch record that cannot be read is not evidence that nothing was dispatched.
+
+
+def _lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise InfrastructureUnavailableError("Execution storage is unavailable.")
+
+    monkeypatch.setattr(PaymentSubmissionService, "get_operation", unavailable)
+
+
+def test_outcome_unrecorded_with_failed_lookup_is_uncertain_not_undispatched(
+    handoff: ControlledExecutionHandoff,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval_id = _approved(session_factory)
+
+    def failing(*_args: Any, **_kwargs: Any) -> Any:
+        raise OperationalError("INSERT", {}, Exception("connection lost"))
+
+    with monkeypatch.context() as patched:
+        # The provider accepts; recording its outcome fails, and so does the lookup.
+        patched.setattr(payment_submission, "_record_outcome", failing)
+        _lookups_fail(patched)
+        outcome = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+
+    assert (outcome.category, outcome.submission_status) == (
+        "delivery_uncertain",
+        "outcome_unrecorded",
+    )
+    assert outcome.dispatch_status == "unknown"
+    assert outcome.provider_call_attempted is True
+    assert outcome.operator_intervention_required is True
+    _never_settled(outcome)
+    assert len(daraja.calls) == 1
+
+    again = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+    assert (again.category, again.dispatch_status) == (
+        "provider_call_attempted",
+        "dispatch_started",
+    )
+    assert again.provider_call_attempted is False
+    assert len(daraja.calls) == 1
+
+
+def test_in_process_dispatch_evidence_wins_over_a_missing_record(
+    handoff: ControlledExecutionHandoff,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Inconsistent evidence: submission reports a provider call, but no dispatch record
+    # exists. That is never reported as a definite negative.
+    approval_id = _approved(session_factory)
+
+    def claimed_dispatch(self: Any, *_args: Any, **_kwargs: Any) -> Any:
+        return payment_submission.SubmissionResult(
+            status="acknowledged",
+            reason="",
+            dispatched=True,
+            provider_call_may_have_occurred=True,
+        )
+
+    monkeypatch.setattr(PaymentSubmissionService, "submit", claimed_dispatch)
+
+    outcome = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+
+    assert outcome.category == "delivery_uncertain"
+    assert outcome.dispatch_status == "none"  # looked up: no record, yet contact reported
+    assert outcome.operator_intervention_required is True
+
+
+def test_acknowledged_payment_with_failed_dispatch_lookup_is_never_reported_undispatched(
+    handoff: ControlledExecutionHandoff,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval_id = _approved(session_factory)
+    first = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+    assert first.category == "provider_acknowledged"
+
+    with monkeypatch.context() as patched:
+        _lookups_fail(patched)
+        again = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+
+    assert (again.category, again.preparation_status) == ("storage_unavailable", "already_prepared")
+    assert again.dispatch_status == "unknown"
+    assert again.operator_intervention_required is True
+    assert again.provider_call_attempted is False
+    assert len(daraja.calls) == 1
+
+
+def test_failed_preparation_lookup_on_repeat_returns_a_structured_outcome(
+    handoff: ControlledExecutionHandoff,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    approval_id = _approved(session_factory)
+    first = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+    assert first.category == "provider_acknowledged"
+
+    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise InfrastructureUnavailableError("secret-internal-detail")
+
+    with monkeypatch.context() as patched, caplog.at_level(logging.DEBUG):
+        patched.setattr(PaymentExecutionOrchestrator, "get_preparation", unavailable)
+        again = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+
+    assert (again.category, again.preparation_status) == ("storage_unavailable", "already_prepared")
+    assert again.dispatch_status == "unknown"
+    assert again.operator_intervention_required is True
+    assert again.provider_call_attempted is False
+    assert "secret-internal-detail" not in caplog.text
+    assert "secret-internal" not in repr(again)
+    assert len(daraja.calls) == 1
+
+
+def test_already_prepared_without_a_preparation_record_is_not_undispatched(
+    handoff: ControlledExecutionHandoff,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval_id = _approved(session_factory)
+    first = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+    assert first.category == "provider_acknowledged"
+
+    with monkeypatch.context() as patched:
+        patched.setattr(PaymentExecutionOrchestrator, "get_preparation", lambda *_a, **_k: None)
+        again = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+
+    assert again.category != "prepared_not_dispatched"
+    assert again.dispatch_status == "unknown"
+    assert again.operator_intervention_required is True
+    assert len(daraja.calls) == 1
+
+
+def test_confirmed_absence_after_a_storage_refusal_is_not_dispatched(
+    handoff: ControlledExecutionHandoff,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Submission reports no provider contact and the lookup confirms there is no
+    # dispatch record: only then is "prepared_not_dispatched" reported.
+    approval_id = _approved(session_factory)
+
+    def failing(*_args: Any, **_kwargs: Any) -> Any:
+        raise OperationalError("INSERT", {}, Exception("connection lost"))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(PaymentSubmissionService, "_reserve", failing)
+        outcome = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+
+    assert (outcome.category, outcome.dispatch_status) == ("prepared_not_dispatched", "none")
+    assert outcome.provider_call_attempted is False
+
+
+def test_no_contact_but_unknown_record_is_storage_unavailable(
+    handoff: ControlledExecutionHandoff,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # This call made no provider contact, but whether a dispatch record exists is unknown.
+    approval_id = _approved(session_factory)
+
+    def failing(*_args: Any, **_kwargs: Any) -> Any:
+        raise OperationalError("INSERT", {}, Exception("connection lost"))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(PaymentSubmissionService, "_reserve", failing)
+        _lookups_fail(patched)
+        outcome = handoff.execute(approval_id, executor=_executor(), submission_key=_key())
+
+    assert (outcome.category, outcome.dispatch_status) == ("storage_unavailable", "unknown")
+    assert outcome.provider_call_attempted is False
+    assert outcome.operator_intervention_required is True
+    assert daraja.calls == []
