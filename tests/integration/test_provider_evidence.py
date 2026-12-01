@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 from app.daraja.client import DarajaProviderError, StkPushResponse
+from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments import provider_evidence
 from app.payments.execution_evidence import PostgresExecutionEvidenceRepository, StkQueryEvidence
 from app.payments.provider_evidence import (
@@ -318,7 +319,9 @@ def test_same_callback_key_with_different_content_never_rewrites_evidence(
     altered = recorder.record(_callback(description="A different description"))
 
     assert altered.status == "conflicting_duplicate"
-    assert _evidence(engine, approval_id) == rows  # the earlier row is unchanged
+    after = _evidence(engine, approval_id)
+    assert after[: len(rows)] == rows  # the earlier rows are unchanged
+    assert [row["evidence_id"] for row in after[len(rows) :]] == [altered.evidence_id]
 
 
 def test_success_and_failure_callbacks_both_stay_visible_as_a_conflict(
@@ -590,3 +593,385 @@ def test_module_is_inactive_and_imports_no_dispatch_path() -> None:
         for name in imported
     ), imported
     assert called.isdisjoint({"submit", "initiate_payment", "initiate_stk_push", "query_stk_push"})
+
+
+# --- PR #26 review: rejected dispatches never hide a customer outcome ----------------------------
+
+
+def _rejected_with_checkout() -> StkPushResponse:
+    """A request-level rejection that still carries a well-formed CheckoutRequestID."""
+
+    return StkPushResponse(
+        checkout_request_id=CURRENT["checkout"],
+        merchant_request_id=MERCHANT_ID,
+        response_code="1",
+        response_description="Rejected",
+        raw_response={
+            "ResponseCode": "1",
+            "CheckoutRequestID": CURRENT["checkout"],
+            "MerchantRequestID": MERCHANT_ID,
+        },
+    )
+
+
+def _rejected_dispatch(session_factory: sessionmaker[Session], daraja: FakeDaraja) -> str:
+    approval_id = _dispatched(session_factory, daraja, behavior=_rejected_with_checkout)
+    assert _dispatch_state_status(session_factory, approval_id) == (
+        "provider_rejected",
+        CURRENT["checkout"],
+    )
+    return approval_id
+
+
+def _dispatch_state_status(
+    session_factory: sessionmaker[Session], approval_id: str
+) -> tuple[Any, ...]:
+    with session_factory() as session:
+        return tuple(
+            session.execute(
+                text(
+                    "SELECT status, checkout_request_id FROM payment_dispatch_operations"
+                    " WHERE approval_id = :id"
+                ),
+                {"id": approval_id},
+            ).one()
+        )
+
+
+def _assert_conflicting(assessment: DispatchVerification) -> None:
+    assert assessment.category == "conflicting_evidence"
+    assert assessment.investigation_required is True
+    assert assessment.conflict_reasons
+    assert assessment.reported_outcome is None
+    _never_settled(assessment)
+
+
+def test_rejected_dispatch_without_customer_outcome_stays_rejected(
+    session_factory: sessionmaker[Session], daraja: FakeDaraja
+) -> None:
+    approval_id = _rejected_dispatch(session_factory, daraja)
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert (assessment.category, assessment.dispatch_status) == (
+        "provider_rejected_request",
+        "provider_rejected",
+    )
+    assert assessment.reported_outcome is None
+    _never_settled(assessment)
+
+
+def test_rejected_dispatch_followed_by_success_callback_is_conflicting(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _rejected_dispatch(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    _assert_conflicting(assessment)
+    assert assessment.dispatch_status == "provider_rejected"
+    assert "customer_outcome_contradicts_dispatch_status" in assessment.conflict_reasons
+
+
+def test_rejected_dispatch_followed_by_failure_callback_is_conflicting(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _rejected_dispatch(session_factory, daraja)
+    assert recorder.record(_failure()).status == "recorded"
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    # A rejected request has no customer prompt; any customer outcome is inconsistent.
+    _assert_conflicting(assessment)
+    assert "customer_outcome_contradicts_dispatch_status" in assessment.conflict_reasons
+
+
+def test_rejected_dispatch_with_query_success_requires_investigation(
+    session_factory: sessionmaker[Session], daraja: FakeDaraja
+) -> None:
+    approval_id = _rejected_dispatch(session_factory, daraja)
+    _query(session_factory, approval_id, "0")
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    _assert_conflicting(assessment)
+    assert "customer_outcome_contradicts_dispatch_status" in assessment.conflict_reasons
+
+
+def test_rejected_dispatch_with_contradictory_callback_and_query_is_conflicting(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _rejected_dispatch(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    _query(session_factory, approval_id, "1032")
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    _assert_conflicting(assessment)
+    assert len(assessment.conflict_reasons) >= 2
+
+
+# --- PR #26 review: a conflicting replay is preserved, append-only --------------------------------
+
+
+def _rows(engine: Engine, approval_id: str) -> list[dict[str, Any]]:
+    with engine.connect() as connection:
+        return [
+            dict(row)
+            for row in connection.execute(
+                text(
+                    "SELECT evidence_id, sequence, evidence_source, observation_key,"
+                    " result_code, result_description, merchant_request_id,"
+                    " provider_transaction_id, evidence_hash, recorded_at"
+                    " FROM payment_execution_evidence"
+                    " WHERE approval_id = :id AND evidence_source = 'provider_callback'"
+                    " ORDER BY sequence"
+                ),
+                {"id": approval_id},
+            ).mappings()
+        ]
+
+
+def _conflict_rows(engine: Engine, approval_id: str) -> list[dict[str, Any]]:
+    return [
+        row
+        for row in _rows(engine, approval_id)
+        if row["observation_key"].startswith("provider_callback:callback_conflict:")
+    ]
+
+
+def test_conflicting_replay_is_persisted_without_touching_the_original(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    first = recorder.record(_callback())
+    assert first.status == "recorded"
+    original = _rows(engine, approval_id)
+    assert len(original) == 1
+
+    result = recorder.record(_callback(merchant="other-merchant-request"))
+
+    assert (result.status, result.approval_id, result.created) == (
+        "conflicting_duplicate",
+        approval_id,
+        True,
+    )
+    rows = _rows(engine, approval_id)
+    assert rows[0] == original[0]  # the original observation is unchanged
+    conflicts = _conflict_rows(engine, approval_id)
+    assert len(conflicts) == 1
+    assert conflicts[0]["evidence_id"] == result.evidence_id
+    assert conflicts[0]["merchant_request_id"] == "other-merchant-request"
+    assert conflicts[0]["sequence"] > original[0]["sequence"]
+    assert conflicts[0]["observation_key"] != original[0]["observation_key"]
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+    _assert_conflicting(assessment)
+    assert "callback_replay_conflict" in assessment.conflict_reasons
+
+
+def test_replay_conflict_survives_restart_and_an_agreeing_query(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    postgres_url: str,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    _query(session_factory, approval_id, "0")
+    assert assess_dispatch_verification(session_factory, approval_id).category == (
+        "provider_outcome_corroborated"
+    )
+    assert recorder.record(_callback(merchant="other-merchant-request")).status == (
+        "conflicting_duplicate"
+    )
+
+    fresh = create_engine(postgres_url)
+    try:
+        after = assess_dispatch_verification(
+            sessionmaker(bind=fresh, expire_on_commit=False), approval_id
+        )
+    finally:
+        fresh.dispose()
+
+    _assert_conflicting(after)
+    assert "callback_replay_conflict" in after.conflict_reasons
+
+
+def test_description_only_replay_conflict_is_still_conflicting(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    _query(session_factory, approval_id, "0")
+
+    result = recorder.record(_callback(description="A different description."))
+
+    assert result.status == "conflicting_duplicate"
+    assert len(_conflict_rows(engine, approval_id)) == 1
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+    _assert_conflicting(assessment)
+    assert "callback_replay_conflict" in assessment.conflict_reasons
+
+
+def test_identical_repeated_conflict_is_idempotent(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    first = recorder.record(_callback(merchant="other-merchant-request"))
+    rows = _rows(engine, approval_id)
+
+    again = recorder.record(_callback(merchant="other-merchant-request"))
+
+    assert (again.status, again.created, again.evidence_id) == (
+        "conflicting_duplicate",
+        False,
+        first.evidence_id,
+    )
+    assert _rows(engine, approval_id) == rows
+
+
+def test_materially_different_conflicts_remain_distinguishable(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+
+    one = recorder.record(_callback(merchant="other-merchant-one"))
+    two = recorder.record(_callback(merchant="other-merchant-two"))
+    three = recorder.record(_callback(description="Changed description."))
+
+    assert {one.status, two.status, three.status} == {"conflicting_duplicate"}
+    conflicts = _conflict_rows(engine, approval_id)
+    assert len(conflicts) == 3
+    assert len({row["observation_key"] for row in conflicts}) == 3
+    assert {row["merchant_request_id"] for row in conflicts} == {
+        "other-merchant-one",
+        "other-merchant-two",
+        MERCHANT_ID,
+    }
+
+
+def test_concurrent_identical_conflicts_record_one_conflict(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    postgres_url: str,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    engines = [create_engine(postgres_url, pool_size=2) for _ in range(6)]
+    recorders = [
+        GovernedCallbackEvidence(sessionmaker(bind=e, expire_on_commit=False)) for e in engines
+    ]
+    barrier = threading.Barrier(len(recorders))
+    results: list[Any] = [None] * len(recorders)
+    conflicting = _callback(merchant="other-merchant-request")
+
+    def run(index: int) -> None:
+        barrier.wait()
+        results[index] = recorders[index].record(conflicting)
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(recorders))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for database_engine in engines:
+        database_engine.dispose()
+
+    assert {result.status for result in results} == {"conflicting_duplicate"}
+    assert sorted(result.created for result in results) == [False] * 5 + [True]
+    assert len({result.evidence_id for result in results}) == 1
+    assert len(_conflict_rows(engine, approval_id)) == 1
+
+
+def test_conflict_is_bound_only_to_its_own_attempt(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    other = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    other_rows = _rows(engine, other)
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+
+    result = recorder.record(_callback(merchant="other-merchant-request"))
+
+    assert result.approval_id == approval_id
+    assert len(_conflict_rows(engine, approval_id)) == 1
+    assert _rows(engine, other) == other_rows
+    assert assess_dispatch_verification(session_factory, other).category == (
+        "callback_observed_unverified"
+    )
+
+
+def test_storage_failure_while_recording_a_conflict_is_refused(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    real = recorder._evidence.record_provider_observation
+    calls: list[str] = []
+
+    def failing_conflict_write(attempt_id: str, **kwargs: Any) -> Any:
+        calls.append(kwargs["observation_key"])
+        if kwargs["observation_key"].startswith("callback_conflict:"):
+            raise InfrastructureUnavailableError("database is down")
+        return real(attempt_id, **kwargs)
+
+    monkeypatch.setattr(recorder._evidence, "record_provider_observation", failing_conflict_write)
+
+    result = recorder.record(_callback(merchant="other-merchant-request"))
+
+    assert (result.status, result.evidence_id, result.created) == (
+        "storage_unavailable",
+        None,
+        False,
+    )
+    assert len(calls) == 2  # the original key conflicted, then the conflict write failed
+    assert _conflict_rows(engine, approval_id) == []
+
+
+def test_merchant_mismatch_cannot_be_corroborated_by_an_agreeing_query(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback(merchant="other-merchant-request")).status == (
+        "recorded_conflicting"
+    )
+    _query(session_factory, approval_id, "0")
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    _assert_conflicting(assessment)
+    assert assessment.category != "provider_outcome_corroborated"

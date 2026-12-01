@@ -17,7 +17,8 @@ one dispatch operation recorded that identifier. Zero matches is ``unmatched`` (
 observation stays unattached and unresolved); more than one is ``ambiguous`` (attached
 to nothing). Phone number, amount, timestamps and ``correlation_id`` are never used to
 correlate. A ``MerchantRequestID`` that differs from the dispatch's is recorded but
-reported (``recorded_conflicting``) and makes the assessment conflicting.
+reported (``recorded_conflicting``, or ``conflicting_duplicate`` on a replay) and makes
+the assessment conflicting; it never contributes to clean corroboration.
 
 **Trust boundary.** An STK callback is an *unauthenticated observation*: the optional
 shared secret and the source verifier authenticate the immediate sender (for example a
@@ -27,12 +28,19 @@ corroboration; its structure proves nothing.
 
 **Evidence.** Observations are appended through the existing E2.1 evidence repository
 under the attempt row lock, with the existing callback replay key as the observation
-key: an identical duplicate is idempotent, a different body under the same key is
-refused (``conflicting_duplicate``) and never rewrites the earlier row, and a different
-result is a separate row that stays visible.
+key: an identical duplicate is idempotent and a different result is a separate row that
+stays visible. A different body under an already-recorded key (``conflicting_duplicate``)
+never rewrites the earlier row; it is appended as its own observation under a derived
+``callback_conflict:`` key (a digest of the replay key and every observed field), so the
+contradiction is durable, an identical conflict is idempotent and a materially
+different one stays distinguishable.
 
 **Verification assessment.** ``assess_dispatch_verification`` reads the dispatch and the
-E2.3b cross-source assessment of its evidence and maps them to explicit categories. A
+E2.3b cross-source assessment of its evidence and maps them to explicit categories.
+Evidence is always assessed before the dispatch status, so no status hides an
+observation: a preserved replay conflict, or any reported customer outcome on a
+dispatch that never prompted a customer (``reserved``, ``refused`` or
+``provider_rejected``), is ``conflicting_evidence`` with investigation required. A
 provider acknowledgement is ``awaiting_customer_outcome``, never success. A result is
 ``provider_outcome_corroborated`` only when a correlated callback *and* an independent,
 correlated STK Push Query (our own authenticated request) report the same outcome with
@@ -43,6 +51,8 @@ authority in this integration, so ``verified``, ``completion_established`` and
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -55,10 +65,12 @@ from app.callbacks.replay import build_callback_replay_key
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments.execution_evidence import (
     ConflictingEvidenceError,
+    EvidenceOutcome,
     ExecutionEvidenceError,
+    ExecutionEvidenceRecord,
     PostgresExecutionEvidenceRepository,
 )
-from app.payments.outcome_policy import assess_financial_outcome
+from app.payments.outcome_policy import RESULT_REPORTING_SOURCES, assess_financial_outcome
 from app.payments.provider_verification import CALLBACK_SOURCE, STK_PUSH_QUERY_SOURCE
 from app.storage.database import SessionFactory
 from app.storage.models import PaymentDispatchOperationModel
@@ -69,6 +81,12 @@ PROVIDER_IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
 """Shape of a Daraja CheckoutRequestID / MerchantRequestID / receipt (as in E3.2)."""
 MAX_RESULT_DESCRIPTION = 255
 MAX_RESULT_CODE = 32
+CALLBACK_CONFLICT_PREFIX = "callback_conflict:"
+"""Observation-key prefix of a preserved conflicting callback replay (never a replay key)."""
+REPLAY_CONFLICT_REASON = "callback_replay_conflict"
+DISPATCH_STATUS_CONFLICT_REASON = "customer_outcome_contradicts_dispatch_status"
+UNDISPATCHED_STATUSES = frozenset({"reserved", "refused", "provider_rejected"})
+"""Dispatch statuses under which no customer was prompted, so no outcome can exist."""
 
 CallbackStatus = Literal[
     "recorded",
@@ -213,21 +231,11 @@ class GovernedCallbackEvidence:
             and operation.merchant_request_id is not None
             and observation.merchant_request_id != operation.merchant_request_id
         )
+        replay_key = build_callback_replay_key(payload)
         try:
-            outcome = self._evidence.record_provider_observation(
-                operation.attempt_id,
-                source=CALLBACK_SOURCE,
-                observation_key=build_callback_replay_key(payload),
-                result_code=observation.result_code,
-                result_description=observation.result_description,
-                checkout_request_id=observation.checkout_request_id,
-                merchant_request_id=observation.merchant_request_id,
-                provider_transaction_id=observation.receipt,
-            )
+            outcome = self._observe(operation.attempt_id, replay_key, observation)
         except ConflictingEvidenceError:
-            return self._log(
-                CallbackEvidenceResult("conflicting_duplicate", approval_id=operation.approval_id)
-            )
+            return self._record_conflict(operation, replay_key, observation)
         except ExecutionEvidenceError:
             return self._log(CallbackEvidenceResult("invalid_payload"))
         except InfrastructureUnavailableError:
@@ -239,6 +247,51 @@ class GovernedCallbackEvidence:
         return self._log(
             CallbackEvidenceResult(
                 status,
+                approval_id=operation.approval_id,
+                evidence_id=outcome.evidence.evidence_id,
+                created=outcome.created,
+            )
+        )
+
+    def _observe(
+        self, attempt_id: str, observation_key: str, observation: CallbackObservation
+    ) -> EvidenceOutcome:
+        return self._evidence.record_provider_observation(
+            attempt_id,
+            source=CALLBACK_SOURCE,
+            observation_key=observation_key,
+            result_code=observation.result_code,
+            result_description=observation.result_description,
+            checkout_request_id=observation.checkout_request_id,
+            merchant_request_id=observation.merchant_request_id,
+            provider_transaction_id=observation.receipt,
+        )
+
+    def _record_conflict(
+        self,
+        operation: PaymentDispatchOperationModel,
+        replay_key: str,
+        observation: CallbackObservation,
+    ) -> CallbackEvidenceResult:
+        """Append a replay that contradicts the original under its own derived key.
+
+        The original observation is never touched. The derived key is a digest of the
+        replay key and every observed field, so an identical conflict is idempotent
+        (same key, same content), a materially different one gets its own row, and
+        concurrent writers are serialized by the attempt row lock.
+        """
+
+        key = conflict_observation_key(replay_key, observation)
+        try:
+            outcome = self._observe(operation.attempt_id, key, observation)
+        except ExecutionEvidenceError:
+            # Unreachable for a content-derived key; never report a conflict as stored.
+            return self._log(CallbackEvidenceResult("invalid_payload"))
+        except InfrastructureUnavailableError:
+            return self._log(CallbackEvidenceResult("storage_unavailable"))
+        return self._log(
+            CallbackEvidenceResult(
+                "conflicting_duplicate",
                 approval_id=operation.approval_id,
                 evidence_id=outcome.evidence.evidence_id,
                 created=outcome.created,
@@ -279,22 +332,28 @@ def assess_dispatch_verification(
         return _verification(approval_id, "assessment_unavailable", None, investigate=True)
 
     status = operation.status
-    if status in {"reserved", "refused"}:
-        return _verification(approval_id, "not_dispatched", status)
-    if status == "provider_rejected":
-        return _verification(approval_id, "provider_rejected_request", status)
     if attempt is None:  # pragma: no cover - a dispatch always has its attempt
+        if status in {"reserved", "refused"}:
+            return _verification(approval_id, "not_dispatched", status)
         return _verification(approval_id, "verification_required", status, investigate=True)
 
+    # Evidence is always assessed first: no dispatch status can hide an observation.
     assessed = assess_financial_outcome(attempt, evidence)
     sources = tuple(sorted({result.source for result in assessed.reported_results}))
+    conflicts = list(assessed.conflict_reasons)
+    if any(_is_replay_conflict(record) for record in evidence):
+        conflicts.append(REPLAY_CONFLICT_REASON)
+    if status in UNDISPATCHED_STATUSES and assessed.reported_results:
+        # No customer was prompted, so any reported customer outcome (success or
+        # failure) is inconsistent, never a confirmation of the rejection.
+        conflicts.append(DISPATCH_STATUS_CONFLICT_REASON)
     common = {
         "dispatch_status": status,
         "reporting_sources": sources,
-        "conflict_reasons": assessed.conflict_reasons,
+        "conflict_reasons": tuple(dict.fromkeys(conflicts)),
         "uncertainty_reasons": assessed.uncertainty_reasons,
     }
-    if assessed.outcome == "conflicting_provider_evidence":
+    if conflicts or assessed.outcome == "conflicting_provider_evidence":
         return DispatchVerification(
             approval_id=approval_id,
             category="conflicting_evidence",
@@ -302,6 +361,21 @@ def assess_dispatch_verification(
             investigation_required=True,
             **common,  # type: ignore[arg-type]
         )
+    if status in UNDISPATCHED_STATUSES:
+        # Without any callback or query observation the dispatch-side fact stands;
+        # any such observation, even an unresolved one, needs investigation.
+        if any(record.evidence_source in RESULT_REPORTING_SOURCES for record in evidence):
+            return DispatchVerification(
+                approval_id=approval_id,
+                category="verification_required",
+                reported_outcome=None,
+                investigation_required=True,
+                **common,  # type: ignore[arg-type]
+            )
+        status_category: VerificationCategory = (
+            "provider_rejected_request" if status == "provider_rejected" else "not_dispatched"
+        )
+        return _verification(approval_id, status_category, status)
     if assessed.outcome in {
         "provider_reported_success_unverified",
         "provider_reported_failure_unverified",
@@ -364,6 +438,29 @@ def _verification(
         conflict_reasons=(),
         uncertainty_reasons=(),
         investigation_required=investigate,
+    )
+
+
+def conflict_observation_key(replay_key: str, observation: CallbackObservation) -> str:
+    """Deterministic key for a replay that conflicts with ``replay_key``'s observation."""
+
+    canonical = json.dumps(
+        [
+            replay_key,
+            observation.checkout_request_id,
+            observation.merchant_request_id,
+            observation.result_code,
+            observation.result_description,
+            observation.receipt,
+        ],
+        separators=(",", ":"),
+    )
+    return CALLBACK_CONFLICT_PREFIX + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _is_replay_conflict(record: ExecutionEvidenceRecord) -> bool:
+    return record.evidence_source == CALLBACK_SOURCE and record.observation_key.startswith(
+        f"{CALLBACK_SOURCE}:{CALLBACK_CONFLICT_PREFIX}"
     )
 
 
