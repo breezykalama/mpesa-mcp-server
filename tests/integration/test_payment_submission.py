@@ -1791,8 +1791,10 @@ def test_submission_is_not_wired_and_production_gates_are_unchanged() -> None:
     )
     issues = collect_config_issues(Settings(app_env="production"))
     assert APPROVAL_PERSISTENCE_ISSUE in {issue.setting for issue in issues}
+    # E3.4b.2: only the inactive handoff uses submission, and nothing wires the handoff
+    # (see tests/unit/test_provider_entry_points.py).
     for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
-        if path.name == "payment_submission.py":
+        if path.name in {"payment_submission.py", "execution_handoff.py"}:
             continue
         source = path.read_text(encoding="utf-8")
         assert "PaymentSubmissionService" not in source, path

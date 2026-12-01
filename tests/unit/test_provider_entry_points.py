@@ -66,6 +66,12 @@ EXPECTED_CALL_SITES = frozenset(
             "PaymentSubmissionService._dispatch",
             "_call_provider",
         ),
+        # E3.4b.2 inactive handoff -> controlled submission (built and called by nothing).
+        (
+            "app/payments/execution_handoff.py",
+            "ControlledExecutionHandoff.execute",
+            "submit",
+        ),
     }
 )
 
@@ -137,7 +143,10 @@ def test_submission_service_is_not_reachable_from_wiring_routes_or_tools() -> No
     for directory in SCANNED:
         for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
             relative = path.relative_to(REPOSITORY_ROOT).as_posix()
-            if relative == "app/payments/payment_submission.py":
+            if relative in {
+                "app/payments/payment_submission.py",
+                "app/payments/execution_handoff.py",  # E3.4b.2: its only (unwired) user
+            }:
                 continue
             source = path.read_text(encoding="utf-8")
             assert "PaymentSubmissionService" not in source, relative
@@ -204,6 +213,7 @@ def test_execution_identity_boundary_is_not_wired_to_any_entry_point() -> None:
         "app/payments/payment_submission.py",
         "app/payments/execution_orchestration.py",
         "app/payments/execution_worker.py",
+        "app/payments/execution_handoff.py",
     }
     for directory in SCANNED:
         for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
@@ -235,7 +245,8 @@ def test_execution_orchestrator_is_internal_and_never_dispatches() -> None:
             relative = path.relative_to(REPOSITORY_ROOT).as_posix()
             if relative in {
                 "app/payments/execution_orchestration.py",
-                "app/payments/execution_worker.py",  # E3.4b.1: its only (unwired) user
+                "app/payments/execution_worker.py",  # E3.4b.1: read-only user
+                "app/payments/execution_handoff.py",  # E3.4b.2: inactive user
             }:
                 continue
             source = path.read_text(encoding="utf-8")
@@ -305,3 +316,44 @@ def test_the_preparation_harness_is_test_only() -> None:
             assert "postgres_target" not in source, relative
             assert "DisposablePreparationHarness" not in source, relative
             assert "from tests" not in source and "import tests" not in source, relative
+
+
+def test_execution_handoff_is_internal_and_inactive() -> None:
+    """E3.4b.2: the handoff is built and called by nothing in the application."""
+
+    for directory in SCANNED:
+        for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            if relative == "app/payments/execution_handoff.py":
+                continue
+            source = path.read_text(encoding="utf-8")
+            assert "ControlledExecutionHandoff" not in source, relative
+            assert "execution_handoff" not in source, relative
+
+    source = (REPOSITORY_ROOT / "app/payments/execution_handoff.py").read_text(encoding="utf-8")
+    called = {
+        node.func.attr
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert called.isdisjoint({"initiate_payment", "initiate_stk_push", "_call_provider"})
+    assert "os.environ" not in source and "getenv" not in source  # no activation switch
+
+    from app.bootstrap.container import AppContainer
+    from app.payments.execution_handoff import ControlledExecutionHandoff
+    from app.payments.execution_worker import ExecutionWorker
+
+    container = AppContainer.mock()
+    assert not any(
+        isinstance(value, ControlledExecutionHandoff) for value in vars(container).values()
+    )
+    for route in app.routes:
+        for call in _dependency_calls(getattr(route, "dependant", None)) | {
+            getattr(route, "endpoint", None)
+        }:
+            assert getattr(call, "__module__", "") != "app.payments.execution_handoff"
+    # The runtime worker stays inspection-only.
+    assert {name for name in dir(ExecutionWorker) if not name.startswith("_")} == {
+        "authenticate",
+        "inspect",
+    }
