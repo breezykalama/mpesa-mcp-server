@@ -17,6 +17,8 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from app.approvals.durable_decisions import DurableApprovalDecisionService
+from app.approvals.postgres_repository import PostgresApprovalRepository
 from app.auth.security import require_approver
 from app.bootstrap.container import AppContainer
 from app.callbacks.governed import GovernedCallbackIntake
@@ -31,14 +33,28 @@ from app.callbacks.routes import get_app_container
 from app.config import Settings
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.main import app
+from app.payments.execution_handoff import ControlledExecutionHandoff
 from app.payments.provider_evidence import assess_dispatch_verification
+from app.payments.providers import DarajaPaymentProvider
 from app.storage.repositories import PostgresTransactionRepository
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
-from tests.identity_fixtures import VERIFIED_TEST_ISSUER, application_principal, verified_human
-from tests.integration.test_execution_handoff import FakeDaraja
+from tests.identity_fixtures import (
+    VERIFIED_TEST_ISSUER,
+    application_principal,
+    static_token_identity,
+    verified_human,
+)
+from tests.integration.test_execution_handoff import (
+    AUTHENTICATOR,
+    FakeDaraja,
+    _accepted,
+    _admit,
+    _executor,
+    _key,
+)
 from tests.integration.test_provider_evidence import (
     CURRENT,
     RECEIPT,
@@ -54,6 +70,11 @@ API = "/api/v1/operator/callback-intake"
 PHONE = "254700000036"
 RESTRICT_VIOLATION = "23001"
 NEVER_ESTABLISHED = ("verified", "completion_established", "settlement_established")
+ISSUER_B = "https://login.example.test/issuer-b/v2.0"
+ISSUER_C = "https://login.example.test/issuer-c/v2.0"
+TRUSTED = frozenset({VERIFIED_TEST_ISSUER, ISSUER_B, ISSUER_C})
+BEFORE_STRICT = "0019_provider_callback_intake"
+STRICT = "0020_full_correlation_check"
 
 
 @pytest.fixture
@@ -85,7 +106,7 @@ def _container(
         ),
         callback_intake=ProviderCallbackIntakeRepository(intake_factory or session_factory),
         callback_correlations=CallbackCorrelationService(
-            session_factory, trusted_operator_issuers={VERIFIED_TEST_ISSUER}
+            session_factory, trusted_operator_issuers=TRUSTED
         ),
     )
 
@@ -142,11 +163,64 @@ def _correlations(engine: Engine, intake_id: str) -> list[dict[str, Any]]:
 
 
 def _correlate(client: TestClient, intake_id: str) -> Any:
-    return client.post(f"{API}/{intake_id}/correlations")
+    return client.post(f"{API}/{intake_id}/attributions")
 
 
-def _operator() -> Any:
-    return verified_human("intake-operator")
+def _operator(issuer: str = VERIFIED_TEST_ISSUER) -> Any:
+    return verified_human(f"operator-{issuer[-12:]}", issuer=issuer)
+
+
+def _dispatched_by(
+    session_factory: sessionmaker[Session], daraja: FakeDaraja, issuer: str, checkout: str
+) -> str:
+    """A governed dispatch whose payment only a verified human of ``issuer`` approved."""
+
+    approval_id = _admit(session_factory)
+    DurableApprovalDecisionService(
+        PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED)
+    ).approve(approval_id, reviewer=verified_human(f"approver-{uuid4().hex[:8]}", issuer=issuer))
+    CURRENT["checkout"] = checkout
+    daraja.behavior = lambda: _accepted(checkout)
+    ControlledExecutionHandoff(
+        session_factory,
+        execution_authenticator=AUTHENTICATOR,
+        trusted_reviewer_issuers=TRUSTED,
+        provider=DarajaPaymentProvider(daraja),
+    ).execute(approval_id, executor=_executor(), submission_key=_key())
+    daraja.behavior = _accepted
+    with session_factory() as session:
+        recorded = session.execute(
+            text(
+                "SELECT checkout_request_id FROM payment_dispatch_operations WHERE approval_id = :a"
+            ),
+            {"a": approval_id},
+        ).scalar_one()
+    assert recorded == checkout  # the dispatch really owns the identifier
+    return approval_id
+
+
+def _as(client: TestClient, issuer: str) -> TestClient:
+    app.dependency_overrides[require_approver] = lambda: _operator(issuer)
+    return client
+
+
+def _listed_ids(client: TestClient, *, limit: int = 100) -> list[str]:
+    """Every intake id the current operator can see, traversing all pages."""
+
+    seen: list[str] = []
+    cursor: str | None = None
+    for _ in range(1000):
+        params: dict[str, Any] = {"limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = client.get(API, params=params)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        seen.extend(item["intake_id"] for item in body["retained"])
+        cursor = body["next_cursor"]
+        if cursor is None:
+            return seen
+    raise AssertionError("listing never ended")
 
 
 def _sqlstate(engine: Engine, statement: str, **params: object) -> str | None:
@@ -347,7 +421,7 @@ def test_governed_evidence_outage_is_retained_and_correlated_later(
         monkeypatch.undo()
         (row,) = _intake_rows(engine, CURRENT["checkout"])
         assert row["intake_reason"] == "evidence_unavailable"
-        correlated = TestClient(app).post(f"{API}/{row['intake_id']}/correlations")
+        correlated = TestClient(app).post(f"{API}/{row['intake_id']}/attributions")
     finally:
         app.dependency_overrides.clear()
 
@@ -419,12 +493,10 @@ def test_early_callback_is_correlated_once_ownership_is_registered(
     assert early.json()["status"] == "unknown_transaction"
     (row,) = _intake_rows(engine, checkout)
 
-    # Before the dispatch records the identifier nothing can be attributed.
+    # Before the dispatch records the identifier it belongs to no payment: not found.
     pending = _correlate(client, row["intake_id"])
-    assert (pending.json()["outcome"], pending.json()["reason"]) == (
-        "unresolved",
-        "unregistered_identifier",
-    )
+    assert pending.status_code == 404
+    assert row["intake_id"] not in _listed_ids(client)
 
     approval_id = _dispatched(session_factory, daraja, checkout=checkout)
     calls = len(daraja.calls)
@@ -444,10 +516,7 @@ def test_early_callback_is_correlated_once_ownership_is_registered(
     assessment = assess_dispatch_verification(session_factory, approval_id)
     assert assessment.category == "callback_observed_unverified"
     assert assessment.settlement_established is False
-    assert [entry["outcome"] for entry in _correlations(engine, row["intake_id"])] == [
-        "unresolved",
-        "correlated",
-    ]
+    assert [entry["outcome"] for entry in _correlations(engine, row["intake_id"])] == ["correlated"]
     # A live redelivery after correlation is the same observation, not a second one.
     redelivered = _post(client, _callback(checkout=checkout))
     assert redelivered.json()["status"] == "governed_evidence_duplicate"
@@ -472,7 +541,7 @@ def test_correlation_is_idempotent_and_survives_a_restart(
     try:
         fresh = CallbackCorrelationService(
             sessionmaker(bind=fresh_engine, expire_on_commit=False),
-            trusted_operator_issuers={VERIFIED_TEST_ISSUER},
+            trusted_operator_issuers=TRUSTED,
         )
         again = fresh.correlate(row["intake_id"], operator=_operator())
     finally:
@@ -497,9 +566,7 @@ def test_concurrent_correlation_attempts_correlate_once(
     _post(client, _callback(checkout=checkout))
     approval_id = _dispatched(session_factory, daraja, checkout=checkout)
     (row,) = _intake_rows(engine, checkout)
-    service = CallbackCorrelationService(
-        session_factory, trusted_operator_issuers={VERIFIED_TEST_ISSUER}
-    )
+    service = CallbackCorrelationService(session_factory, trusted_operator_issuers=TRUSTED)
     results: list[Any] = []
     lock = threading.Lock()
     barrier = threading.Barrier(4)
@@ -579,10 +646,9 @@ def test_identifier_later_owned_by_a_legacy_transaction_is_never_applied(
 
     response = _correlate(client, row["intake_id"])
 
-    assert (response.json()["outcome"], response.json()["reason"]) == (
-        "unresolved",
-        "legacy_owner",
-    )
+    assert response.status_code == 404  # a legacy owner has no approving issuer scope
+    assert row["intake_id"] not in _listed_ids(client)
+    assert _correlations(engine, row["intake_id"]) == []
     transaction = container.transaction_repository.find_by_checkout_request_id(checkout)
     assert transaction is not None and transaction.status == "pending"
 
@@ -613,10 +679,8 @@ def test_other_provider_identifier_never_reaches_the_mpesa_registry(
 
     response = _correlate(client, retained.intake_id)
 
-    assert (response.json()["outcome"], response.json()["reason"]) == (
-        "unresolved",
-        "unsupported_provider",
-    )
+    assert response.status_code == 404
+    assert retained.intake_id not in _listed_ids(client)
     assert _rows(engine, approval_id) == []
     # Even a forged correlation row is refused by the database.
     evidence_id = _any_evidence_id(engine, approval_id)
@@ -734,26 +798,32 @@ def test_missing_or_unverifiable_records_fail_closed(
     assert service is not None
     with pytest.raises(IntakeNotFoundError):
         service.correlate(str(uuid4()), operator=_operator())
-    real_get = service.intake.get
+    real_get = service.intake.get_in_scope
 
-    def corrupted(intake_id: str) -> Any:
-        model = real_get(intake_id)
+    def corrupted(intake_id: str, *, issuer: str) -> Any:
+        model = real_get(intake_id, issuer=issuer)
         assert model is not None
         model.result_code = "1032"  # a read that no longer reproduces the fingerprint
         return model
 
-    monkeypatch.setattr(service.intake, "get", corrupted)
+    monkeypatch.setattr(service.intake, "get_in_scope", corrupted)
     result = service.correlate(row["intake_id"], operator=_operator())
 
     assert (result.outcome, result.reason) == ("unresolved", "integrity_failure")
     assert _rows(engine, approval_id) == []
 
 
-def test_retained_rows_are_append_only(client: TestClient, engine: Engine) -> None:
+def test_retained_rows_are_append_only(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
     checkout = _checkout()
     _post(client, _callback(checkout=checkout))
+    _dispatched(session_factory, daraja, checkout=checkout)
     (row,) = _intake_rows(engine, checkout)
-    client.post(f"{API}/{row['intake_id']}/correlations")
+    assert client.post(f"{API}/{row['intake_id']}/attributions").status_code == 201
 
     for statement in (
         "UPDATE provider_callback_intake SET result_code = '1' WHERE intake_id = :id",
@@ -778,19 +848,23 @@ def test_only_verified_human_operators_may_list_or_correlate(
     try:
         TestClient(app).post(ROUTE, json=_callback(checkout=checkout))
         (row,) = _intake_rows(engine, checkout)
-        unauthenticated = TestClient(app).post(f"{API}/{row['intake_id']}/correlations")
+        unauthenticated = TestClient(app).post(f"{API}/{row['intake_id']}/attributions")
         app.dependency_overrides[require_approver] = lambda: application_principal()
-        machine = TestClient(app).post(f"{API}/{row['intake_id']}/correlations")
+        machine = TestClient(app).post(f"{API}/{row['intake_id']}/attributions")
         listed = TestClient(app).get(API)
+        app.dependency_overrides[require_approver] = lambda: static_token_identity()
+        static = TestClient(app).post(f"{API}/{row['intake_id']}/attributions")
+        static_list = TestClient(app).get(API)
         app.dependency_overrides[require_approver] = lambda: verified_human(
             "outsider", issuer="https://untrusted.example.test/"
         )
-        untrusted = TestClient(app).post(f"{API}/{row['intake_id']}/correlations")
+        untrusted = TestClient(app).post(f"{API}/{row['intake_id']}/attributions")
     finally:
         app.dependency_overrides.clear()
 
     assert unauthenticated.status_code == 401
     assert machine.status_code == 403 and listed.status_code == 403
+    assert static.status_code == 403 and static_list.status_code == 403
     assert untrusted.status_code == 403
     assert _correlations(engine, row["intake_id"]) == []
 
@@ -798,18 +872,21 @@ def test_only_verified_human_operators_may_list_or_correlate(
 def test_sensitive_payment_data_never_leaves_the_intake_row(
     client: TestClient,
     container: AppContainer,
+    session_factory: sessionmaker[Session],
     engine: Engine,
+    daraja: FakeDaraja,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     checkout = _checkout()
     with caplog.at_level(logging.DEBUG):
         response = _post(client, _callback(checkout=checkout))
-        listed = client.get(API, params={"limit": 100})
+        _dispatched_by(session_factory, daraja, VERIFIED_TEST_ISSUER, checkout)
         (row,) = _intake_rows(engine, checkout)
+        listed_ids = _listed_ids(client)
+        listed = client.get(API, params={"limit": 1})
         correlated = _correlate(client, row["intake_id"])
 
-    assert listed.status_code == 200
-    assert any(item["intake_id"] == row["intake_id"] for item in listed.json()["retained"])
+    assert row["intake_id"] in listed_ids
     for text_out in (
         response.text,
         listed.text,
@@ -861,3 +938,223 @@ def test_intake_is_built_only_for_postgres_storage() -> None:
     )
     assert isinstance(postgres.callback_intake, ProviderCallbackIntakeRepository)
     assert isinstance(postgres.callback_correlations, CallbackCorrelationService)
+
+
+# --- Issuer scope (Codex P1 on PR #28) -------------------------------------------------------
+
+
+def test_another_issuers_callback_is_invisible_and_not_attributable(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex reproduction: a payment approved only by issuer B; its callback is retained
+    # during an evidence outage, so it already has an authoritative owner.
+    checkout = _checkout()
+    approval_id = _dispatched_by(session_factory, daraja, ISSUER_B, checkout)
+    container = _container(session_factory)
+    governed = container.governed_callbacks
+    assert governed is not None
+    monkeypatch.setattr(governed._recorder._evidence, "write_locked", _unavailable_write)
+    app.dependency_overrides[get_app_container] = lambda: container
+    retained = TestClient(app).post(ROUTE, json=_callback(checkout=checkout))
+    assert retained.json()["status"] == "callback_retained_pending_evidence"
+    monkeypatch.undo()
+    (row,) = _intake_rows(engine, checkout)
+    unknown = _correlate(_as(client, VERIFIED_TEST_ISSUER), str(uuid4()))
+
+    assert row["intake_id"] not in _listed_ids(_as(client, VERIFIED_TEST_ISSUER))
+    guessed = _correlate(_as(client, VERIFIED_TEST_ISSUER), row["intake_id"])
+    assert guessed.status_code == 404
+    assert guessed.json() == unknown.json()  # indistinguishable from an unknown id
+    assert _rows(engine, approval_id) == [] and _correlations(engine, row["intake_id"]) == []
+    with pytest.raises(IntakeNotFoundError):
+        CallbackCorrelationService(session_factory, trusted_operator_issuers=TRUSTED).correlate(
+            row["intake_id"], operator=_operator(ISSUER_C)
+        )
+
+    assert row["intake_id"] in _listed_ids(_as(client, ISSUER_B))
+    attributed = _correlate(_as(client, ISSUER_B), row["intake_id"])
+    assert attributed.status_code == 201 and attributed.json()["outcome"] == "correlated"
+    assert len(_rows(engine, approval_id)) == 1
+    (entry,) = _correlations(engine, row["intake_id"])
+    assert entry["actor_issuer"] == ISSUER_B  # the actor and the scope it acted in
+
+
+def test_ownerless_callbacks_are_hidden_until_an_owner_is_registered(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    checkout = _checkout()
+    _post(client, _callback(checkout=checkout))
+    (row,) = _intake_rows(engine, checkout)
+
+    for issuer in (VERIFIED_TEST_ISSUER, ISSUER_B):
+        assert row["intake_id"] not in _listed_ids(_as(client, issuer))
+        assert _correlate(_as(client, issuer), row["intake_id"]).status_code == 404
+    assert _correlations(engine, row["intake_id"]) == []
+
+    _dispatched_by(session_factory, daraja, ISSUER_B, checkout)
+
+    assert row["intake_id"] not in _listed_ids(_as(client, VERIFIED_TEST_ISSUER))
+    assert row["intake_id"] in _listed_ids(_as(client, ISSUER_B))
+    assert _correlate(_as(client, VERIFIED_TEST_ISSUER), row["intake_id"]).status_code == 404
+    assert _correlate(_as(client, ISSUER_B), row["intake_id"]).status_code == 201
+
+
+def test_authority_is_rechecked_against_the_owner_the_evidence_write_locks(
+    client: TestClient,
+    container: AppContainer,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = _checkout()
+    _post(client, _callback(checkout=checkout))
+    approval_id = _dispatched(session_factory, daraja, checkout=checkout)
+    other = _dispatched(session_factory, daraja)  # same issuer, another payment
+    (row,) = _intake_rows(engine, checkout)
+    service = container.callback_correlations
+    assert service is not None
+    # Simulate the identifier resolving to a different payment after the scope check.
+    monkeypatch.setattr(
+        service._ownership,
+        "registered_owner",
+        lambda _identifier: ("governed_dispatch", _operation_id(engine, other)),
+    )
+
+    with pytest.raises(IntakeNotFoundError):
+        service.correlate(row["intake_id"], operator=_operator())
+
+    assert _rows(engine, approval_id) == [] and _rows(engine, other) == []
+    assert _correlations(engine, row["intake_id"]) == []
+
+
+# --- Pagination (Codex P2 on PR #28) ---------------------------------------------------------
+
+
+def _retain_variant(session_factory: sessionmaker[Session], checkout: str, n: int) -> str:
+    event = MpesaStkCallbackAdapter().parse(
+        _callback(checkout=checkout, description=f"Variant {n:04d}")
+    )
+    assert event is not None
+    return (
+        ProviderCallbackIntakeRepository(session_factory)
+        .retain(event, reason="unregistered_identifier", source_verification="development")
+        .intake_id
+    )
+
+
+def _retain_same_instant(engine: Engine, checkout: str, count: int) -> list[str]:
+    """Rows sharing one ``received_at`` (one transaction), to exercise the id tie-break."""
+
+    ids: list[str] = []
+    with engine.begin() as connection:
+        for n in range(count):
+            event = MpesaStkCallbackAdapter().parse(
+                _callback(checkout=checkout, description=f"Tied {n:04d}")
+            )
+            assert event is not None
+            intake_id = str(uuid4())
+            connection.execute(
+                text(
+                    "INSERT INTO provider_callback_intake (intake_id, provider, event_type,"
+                    " provider_reference, secondary_reference, result_code, result_description,"
+                    " provider_transaction_id, fingerprint, source_verification, intake_reason)"
+                    " VALUES (:id, :provider, :event_type, :reference, :secondary, :code,"
+                    " :description, :receipt, :fingerprint, 'development',"
+                    " 'unregistered_identifier')"
+                ),
+                {
+                    "id": intake_id,
+                    "provider": event.provider,
+                    "event_type": event.event_type,
+                    "reference": event.correlation_reference,
+                    "secondary": event.secondary_reference,
+                    "code": event.result_code,
+                    "description": event.result_description,
+                    "receipt": event.provider_transaction_id,
+                    "fingerprint": event.fingerprint,
+                },
+            )
+            ids.append(intake_id)
+    return ids
+
+
+def test_listing_pages_through_every_in_scope_row_exactly_once(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    # Issuer B: 110 retained callbacks for its payment (more than one maximum page),
+    # 30 of them committed in one transaction so they share a received_at.
+    b_checkout = _checkout()
+    b_ids = [_retain_variant(session_factory, b_checkout, n) for n in range(80)]
+    b_ids += _retain_same_instant(engine, b_checkout, 30)
+    _dispatched_by(session_factory, daraja, ISSUER_B, b_checkout)
+    # Issuer A's callbacks and ownerless callbacks are interleaved and must stay hidden.
+    a_checkout = _checkout()
+    a_ids = [_retain_variant(session_factory, a_checkout, n) for n in range(5)]
+    _dispatched_by(session_factory, daraja, VERIFIED_TEST_ISSUER, a_checkout)
+    ownerless = [_retain_variant(session_factory, _checkout(), n) for n in range(5)]
+
+    as_b = _as(client, ISSUER_B)
+    first = as_b.get(API, params={"limit": 25}).json()
+    assert len(first["retained"]) == 25 and first["next_cursor"]
+    # A callback arriving between page requests never causes an existing row to be skipped.
+    late = _retain_variant(session_factory, b_checkout, 999)
+    seen = [item["intake_id"] for item in first["retained"]]
+    cursor = first["next_cursor"]
+    while cursor is not None:
+        page = as_b.get(API, params={"limit": 25, "cursor": cursor}).json()
+        assert len(page["retained"]) <= 25
+        seen.extend(item["intake_id"] for item in page["retained"])
+        cursor = page["next_cursor"]
+
+    assert len(seen) == len(set(seen))  # no duplicates
+    assert set(b_ids) | {late} <= set(seen)  # nothing missing
+    assert not (set(a_ids) | set(ownerless)) & set(seen)  # nothing out of scope
+    for item_page in (first,):
+        assert not {"count", "total"} & set(item_page)
+        assert all(
+            set(item)
+            == {
+                "intake_id",
+                "provider",
+                "event_type",
+                "provider_reference",
+                "result_code",
+                "intake_reason",
+                "source_verification",
+                "received_at",
+                "correlated",
+            }
+            for item in item_page["retained"]
+        )
+    assert set(a_ids) <= set(_listed_ids(_as(client, VERIFIED_TEST_ISSUER)))
+
+
+def test_listing_handles_empty_results_bounds_and_malformed_cursors(
+    client: TestClient,
+) -> None:
+    as_c = _as(client, ISSUER_C)  # trusted, but approved nothing
+    empty = as_c.get(API)
+    assert empty.status_code == 200
+    assert (empty.json()["retained"], empty.json()["next_cursor"]) == ([], None)
+    for limit in (0, 101):
+        assert as_c.get(API, params={"limit": limit}).status_code == 422
+    for cursor in (
+        "not-base64!",
+        "Zm9v",  # "foo"
+        "MjAyNi0xMi0wMVQwMDowMDowMHxub3QtYS11dWlk",  # valid time, invalid id
+        "x" * 129,
+    ):
+        response = as_c.get(API, params={"cursor": cursor})
+        assert response.status_code in (400, 422), cursor
+        assert "Traceback" not in response.text

@@ -28,10 +28,12 @@ never submits or resubmits anything and never establishes completion or settleme
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments.provider_evidence import (
@@ -98,10 +100,18 @@ class GovernedCallbackIntake:
             ) from exc
         return registered
 
-    def record_observation(self, observation: CallbackObservation) -> CallbackEvidenceResult:
-        """Append an already-parsed (for example retained) callback; same rules as ``record``."""
+    def record_observation(
+        self,
+        observation: CallbackObservation,
+        *,
+        authorize: Callable[[Session, str], None] | None = None,
+    ) -> CallbackEvidenceResult:
+        """Append an already-parsed (for example retained) callback; same rules as ``record``.
 
-        return self._recorder.record_observation(observation)
+        ``authorize`` runs inside the evidence transaction once the owner is verified.
+        """
+
+        return self._recorder.record_observation(observation, authorize=authorize)
 
     def record(self, payload: dict[str, Any]) -> CallbackEvidenceResult:
         """Append a governed callback as unverified evidence (E3.5a semantics).
