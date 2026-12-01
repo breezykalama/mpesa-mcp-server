@@ -381,17 +381,18 @@ CI uses no repository secrets beyond the default `GITHUB_TOKEN` and never contac
 - Controlled provider submission (E3.2). Since E3.4a it also requires its worker ID to be the claim owner derived from the authenticated executor (`execution_owner_id`).
 - Authenticated execution orchestration (E3.4a): `PaymentExecutionOrchestrator` lets an authenticated execution identity prepare an admitted, human-approved payment by calling E3.1 preparation with the owner derived from that identity. It never dispatches, returns the claim token once in a redacting wrapper, and never reissues it. It is not connected to any runtime worker, route or tool.
 - Execution worker inspection (E3.4b.1): `ExecutionWorker` authenticates as the execution service and inspects one named approval at a time, **read-only**: every eligibility check runs in a `READ ONLY` transaction without row locks, and nothing is reserved or written. It has no operation that prepares, claims, submits or dispatches, and no setting can add one. Durable preparation is exercised only by the test suite, through a test-only harness that verifies it is running against the disposable test database; it is not an application feature.
+- Controlled-submission handoff (E3.4b.2): `ControlledExecutionHandoff` prepares one approved payment and passes its one-time claim token straight to `PaymentSubmissionService` under the same verified execution identity and claim owner. It re-verifies that identity before the irreversible step and reports outcomes from the persisted dispatch record. A provider acknowledgement is not settlement, and uncertain deliveries are never resent. It is **inactive**: nothing in the application builds or calls it, and no setting turns it on. It is exercised only by tests with a fake provider on the disposable test database.
 
 ### Known gaps in the current increment
 
-- The execution-service identity can be configured (deny-by-default), but nothing builds the authenticator, the orchestrator or controlled submission, or wires them to a worker or entry point.
+- The execution-service identity can be configured (deny-by-default), but nothing builds the authenticator, the orchestrator, the handoff or controlled submission, or wires them to a worker or entry point.
 - An uncertain dispatch without a `CheckoutRequestID` opens a recovery case, but it cannot be investigated with STK Push Query. That query requires an identifier recorded by the claim owner, and none is ever invented.
 - Callbacks are not linked to durable attempts or dispatch operations.
 
 ### Planned or blocked
 
 - Connecting payment requests to governed admission: an authenticated requester identity for MCP callers, and a requester role and permission model for an HTTP admission route.
-- A worker that authenticates as the execution service, runs the orchestrator and hands the claim token to controlled submission.
+- Runtime activation of the handoff: a production execution credential, a decided trigger for which approvals run, operations for lost tokens and in-doubt dispatches, and live provider validation.
 - A verification authority for financial outcomes. Today, nothing establishes completion or settlement.
 - Scheduled approval expiry and recovery-case opening.
 - Tenant or organization scope.
