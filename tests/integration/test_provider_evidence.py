@@ -1,0 +1,592 @@
+"""PostgreSQL tests for governed callback correlation and verification assessment (E3.5a).
+
+Real dispatches are produced by the inactive E3.4b.2 handoff with a fake Daraja client.
+Callbacks are controlled fixtures; STK Push Query results are recorded through the
+existing E2.3a evidence API. Nothing reaches a network, and nothing is ever resent.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from app.daraja.client import DarajaProviderError, StkPushResponse
+from app.payments import provider_evidence
+from app.payments.execution_evidence import PostgresExecutionEvidenceRepository, StkQueryEvidence
+from app.payments.provider_evidence import (
+    DispatchVerification,
+    GovernedCallbackEvidence,
+    assess_dispatch_verification,
+    parse_stk_callback,
+)
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
+from tests.integration.test_execution_handoff import (
+    CHECKOUT_ID,
+    MERCHANT_ID,
+    FakeDaraja,
+    _accepted,
+    _approved,
+    _executor,
+    _handoff,
+    _key,
+)
+
+RECEIPT = "SEQ7HY61AB"
+CURRENT: dict[str, str] = {"checkout": CHECKOUT_ID}
+"""CheckoutRequestID of the most recent test dispatch (each test gets a unique one)."""
+SUCCESS_DESC = "The service request is processed successfully."
+
+
+@pytest.fixture
+def daraja() -> FakeDaraja:
+    return FakeDaraja()
+
+
+@pytest.fixture
+def recorder(session_factory: sessionmaker[Session]) -> GovernedCallbackEvidence:
+    return GovernedCallbackEvidence(session_factory)
+
+
+def _dispatched(
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    *,
+    behavior: Callable[[], StkPushResponse] | None = None,
+    checkout: str | None = None,
+) -> str:
+    approval_id = _approved(session_factory)
+    CURRENT["checkout"] = checkout or f"ws_CO_{uuid4().hex}"
+    daraja.behavior = behavior or (lambda: _accepted(CURRENT["checkout"]))
+    _handoff(session_factory, daraja).execute(
+        approval_id, executor=_executor(), submission_key=_key()
+    )
+    daraja.behavior = _accepted
+    return approval_id
+
+
+def _callback(
+    *,
+    checkout: object = "current",
+    merchant: object = MERCHANT_ID,
+    code: object = 0,
+    description: object = SUCCESS_DESC,
+    receipt: str | None = RECEIPT,
+) -> dict[str, Any]:
+    if checkout == "current":
+        checkout = CURRENT["checkout"]
+    callback: dict[str, Any] = {"ResultCode": code, "ResultDesc": description}
+    if checkout is not None:
+        callback["CheckoutRequestID"] = checkout
+    if merchant is not None:
+        callback["MerchantRequestID"] = merchant
+    if code == 0:
+        items: list[dict[str, Any]] = [{"Name": "Amount", "Value": 4500}]
+        if receipt is not None:
+            items.append({"Name": "MpesaReceiptNumber", "Value": receipt})
+        items.append({"Name": "PhoneNumber", "Value": 254700000036})
+        callback["CallbackMetadata"] = {"Item": items}
+    return {"Body": {"stkCallback": callback}}
+
+
+def _failure(code: int = 1032) -> dict[str, Any]:
+    return _callback(code=code, description="Request cancelled by user", receipt=None)
+
+
+def _evidence(engine: Engine, approval_id: str) -> list[dict[str, Any]]:
+    with engine.connect() as connection:
+        return [
+            dict(row)
+            for row in connection.execute(
+                text(
+                    "SELECT evidence_id, sequence, evidence_type, evidence_source,"
+                    " verification_level, result_code, checkout_request_id,"
+                    " merchant_request_id, provider_transaction_id, evidence_hash"
+                    " FROM payment_execution_evidence WHERE approval_id = :id ORDER BY sequence"
+                ),
+                {"id": approval_id},
+            ).mappings()
+        ]
+
+
+def _dispatch_state(engine: Engine, approval_id: str) -> tuple[Any, ...]:
+    with engine.connect() as connection:
+        return tuple(
+            connection.execute(
+                text(
+                    "SELECT status, checkout_request_id, finished_at"
+                    " FROM payment_dispatch_operations WHERE approval_id = :id"
+                ),
+                {"id": approval_id},
+            ).one()
+        )
+
+
+def _query(session_factory: sessionmaker[Session], approval_id: str, code: str) -> None:
+    repository = PostgresExecutionEvidenceRepository(session_factory)
+    with session_factory() as session:
+        attempt_id = session.execute(
+            text("SELECT attempt_id FROM payment_dispatch_operations WHERE approval_id = :id"),
+            {"id": approval_id},
+        ).scalar_one()
+    repository.record_stk_query_evidence(
+        attempt_id,
+        query_key=f"query-{code}",
+        requested_checkout_request_id=CURRENT["checkout"],
+        evidence=StkQueryEvidence(
+            evidence_type="provider_response_observed",
+            diagnostics={"source": "test"},
+            result_code=code,
+            result_description="query result",
+            checkout_request_id=CURRENT["checkout"],
+            merchant_request_id=MERCHANT_ID,
+        ),
+    )
+
+
+def _never_settled(assessment: DispatchVerification) -> None:
+    assert assessment.completion_established is False
+    assert assessment.settlement_established is False
+    assert assessment.verified is False
+    assert assessment.resubmission_safe is False
+
+
+# --- Parsing ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"Body": {}},
+        {"Body": {"stkCallback": "x"}},
+        _callback(checkout=None),
+        _callback(checkout=""),
+        _callback(checkout="has spaces"),
+        _callback(checkout="x" * 129),
+        _callback(checkout=12345),
+        _callback(merchant="bad id!"),
+        _callback(code="0"),
+        _callback(code=None),
+        _callback(code=True),
+        _callback(description=None),
+        _callback(description="d" * 256),
+        _callback(receipt=None),  # success without a receipt
+    ],
+    ids=[
+        "empty",
+        "no-callback",
+        "callback-not-object",
+        "missing-checkout",
+        "empty-checkout",
+        "malformed-checkout",
+        "oversized-checkout",
+        "numeric-checkout",
+        "malformed-merchant",
+        "string-result-code",
+        "missing-result-code",
+        "boolean-result-code",
+        "missing-description",
+        "oversized-description",
+        "success-without-receipt",
+    ],
+)
+def test_malformed_callbacks_are_never_recorded(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    payload: dict[str, Any],
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    before = _evidence(engine, approval_id)
+
+    assert parse_stk_callback(payload) is None
+    assert recorder.record(payload).status == "invalid_payload"
+    assert _evidence(engine, approval_id) == before
+
+
+# --- Correlation and recording ------------------------------------------------------------------
+
+
+def test_matching_callback_is_recorded_as_unverified_evidence_on_its_dispatch(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    before = assess_dispatch_verification(session_factory, approval_id)
+    assert (before.category, before.reported_outcome) == ("awaiting_customer_outcome", None)
+
+    result = recorder.record(_callback())
+
+    assert (result.status, result.approval_id, result.created) == ("recorded", approval_id, True)
+    rows = _evidence(engine, approval_id)
+    callback = rows[-1]
+    assert (callback["evidence_source"], callback["verification_level"]) == (
+        "provider_callback",
+        "unverified",
+    )
+    assert (callback["result_code"], callback["checkout_request_id"]) == ("0", CURRENT["checkout"])
+    assert callback["provider_transaction_id"] == RECEIPT
+    after = assess_dispatch_verification(session_factory, approval_id)
+    assert (after.category, after.reported_outcome) == ("callback_observed_unverified", "success")
+    assert after.reporting_sources == ("provider_callback",)
+    _never_settled(after)
+
+
+def test_unknown_checkout_is_unmatched_and_attached_to_nothing(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    before = _evidence(engine, approval_id)
+
+    result = recorder.record(_callback(checkout="ws_CO_not_ours"))
+
+    assert (result.status, result.approval_id, result.evidence_id) == ("unmatched", None, None)
+    assert _evidence(engine, approval_id) == before
+
+
+def test_checkout_shared_by_two_dispatches_is_ambiguous(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    shared = f"ws_CO_{uuid4().hex}"
+    first = _dispatched(session_factory, daraja, checkout=shared)
+    second = _dispatched(session_factory, daraja, checkout=shared)  # same CheckoutRequestID
+    before = (_evidence(engine, first), _evidence(engine, second))
+
+    result = recorder.record(_callback())
+
+    assert (result.status, result.approval_id) == ("ambiguous", None)
+    assert (_evidence(engine, first), _evidence(engine, second)) == before
+
+
+def test_conflicting_merchant_request_id_is_recorded_and_assessed_as_conflict(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+
+    result = recorder.record(_callback(merchant="other-merchant-request"))
+
+    assert result.status == "recorded_conflicting"
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+    assert assessment.category == "conflicting_evidence"
+    assert assessment.investigation_required is True
+    _never_settled(assessment)
+
+
+def test_duplicate_callback_is_idempotent(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    rows = _evidence(engine, approval_id)
+
+    again = recorder.record(_callback())
+
+    assert (again.status, again.created) == ("duplicate", False)
+    assert again.evidence_id == rows[-1]["evidence_id"]
+    assert _evidence(engine, approval_id) == rows
+
+
+def test_same_callback_key_with_different_content_never_rewrites_evidence(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    rows = _evidence(engine, approval_id)
+
+    altered = recorder.record(_callback(description="A different description"))
+
+    assert altered.status == "conflicting_duplicate"
+    assert _evidence(engine, approval_id) == rows  # the earlier row is unchanged
+
+
+def test_success_and_failure_callbacks_both_stay_visible_as_a_conflict(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    assert recorder.record(_failure()).status == "recorded"
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert assessment.category == "conflicting_evidence"
+    assert assessment.reported_outcome is None
+    assert assessment.investigation_required is True
+    assert [row["result_code"] for row in _evidence(engine, approval_id)][-2:] == ["0", "1032"]
+    _never_settled(assessment)
+
+
+def test_failure_callback_is_a_reported_failure_never_a_rejection_of_settlement(
+    recorder: GovernedCallbackEvidence, session_factory: sessionmaker[Session], daraja: FakeDaraja
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_failure()).status == "recorded"
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert (assessment.category, assessment.reported_outcome) == (
+        "callback_observed_unverified",
+        "failure",
+    )
+    _never_settled(assessment)
+
+
+def test_callback_after_uncertain_dispatch_without_identifier_stays_unmatched(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    def timeout() -> StkPushResponse:
+        raise DarajaProviderError("timed out", error_category="timeout")
+
+    approval_id = _dispatched(session_factory, daraja, behavior=timeout)
+    before = _evidence(engine, approval_id)
+
+    # The dispatch never learned a CheckoutRequestID, so nothing can be attached to it.
+    result = recorder.record(_callback())
+
+    assert result.status == "unmatched"
+    assert _evidence(engine, approval_id) == before
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+    assert assessment.category == "delivery_uncertain"
+    assert assessment.investigation_required is True
+    _never_settled(assessment)
+
+
+# --- Provider query corroboration -----------------------------------------------------------
+
+
+def test_query_alone_is_observed_but_not_corroborated(
+    session_factory: sessionmaker[Session], daraja: FakeDaraja
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    _query(session_factory, approval_id, "0")
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert (assessment.category, assessment.reported_outcome) == (
+        "provider_query_observed",
+        "success",
+    )
+    _never_settled(assessment)
+
+
+def test_callback_confirmed_by_an_independent_query_is_corroborated_not_settled(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    _query(session_factory, approval_id, "0")
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert (assessment.category, assessment.reported_outcome) == (
+        "provider_outcome_corroborated",
+        "success",
+    )
+    assert set(assessment.reporting_sources) == {"provider_callback", "provider_stk_push_query"}
+    assert assessment.investigation_required is False
+    _never_settled(assessment)
+
+
+def test_query_contradicting_a_callback_is_a_conflict(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    _query(session_factory, approval_id, "1032")
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert assessment.category == "conflicting_evidence"
+    assert assessment.investigation_required is True
+    _never_settled(assessment)
+
+
+# --- Other dispatch states ------------------------------------------------------------------------
+
+
+def test_payment_without_dispatch_has_no_provider_evidence(
+    session_factory: sessionmaker[Session],
+) -> None:
+    approval_id = _approved(session_factory)
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert (assessment.category, assessment.dispatch_status) == ("no_dispatch", None)
+    _never_settled(assessment)
+
+
+def test_provider_rejected_request_is_reported_as_such(
+    session_factory: sessionmaker[Session], daraja: FakeDaraja
+) -> None:
+    def rejected() -> StkPushResponse:
+        return StkPushResponse(
+            checkout_request_id="",
+            merchant_request_id=MERCHANT_ID,
+            response_code="1",
+            response_description="Rejected",
+            raw_response={"ResponseCode": "1", "MerchantRequestID": MERCHANT_ID},
+        )
+
+    approval_id = _dispatched(session_factory, daraja, behavior=rejected)
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert (assessment.category, assessment.dispatch_status) == (
+        "provider_rejected_request",
+        "provider_rejected",
+    )
+    _never_settled(assessment)
+
+
+# --- Concurrency, outages, restart and safety -----------------------------------------------------
+
+
+def test_concurrent_duplicate_callbacks_record_one_observation(
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    postgres_url: str,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    engines = [create_engine(postgres_url, pool_size=2) for _ in range(6)]
+    recorders = [
+        GovernedCallbackEvidence(sessionmaker(bind=e, expire_on_commit=False)) for e in engines
+    ]
+    barrier = threading.Barrier(len(recorders))
+    results: list[Any] = [None] * len(recorders)
+
+    def run(index: int) -> None:
+        barrier.wait()
+        results[index] = recorders[index].record(_callback())
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(recorders))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for database_engine in engines:
+        database_engine.dispose()
+
+    assert sorted(result.status for result in results) == ["duplicate"] * 5 + ["recorded"]
+    assert (
+        sum(row["evidence_source"] == "provider_callback" for row in _evidence(engine, approval_id))
+        == 1
+    )
+
+
+def test_storage_outage_fails_closed(daraja: FakeDaraja) -> None:
+    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise OperationalError("SELECT 1", {}, Exception("database is down"))
+
+    assert GovernedCallbackEvidence(unavailable).record(_callback()).status == (
+        "storage_unavailable"
+    )
+    assessment = assess_dispatch_verification(unavailable, "any-approval")
+    assert assessment.category == "assessment_unavailable"
+    _never_settled(assessment)
+
+
+def test_assessment_survives_a_restart(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    postgres_url: str,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    before = assess_dispatch_verification(session_factory, approval_id)
+
+    fresh = create_engine(postgres_url)
+    try:
+        after = assess_dispatch_verification(
+            sessionmaker(bind=fresh, expire_on_commit=False), approval_id
+        )
+    finally:
+        fresh.dispose()
+
+    assert after == before
+
+
+def test_evidence_handling_never_resends_or_changes_the_dispatch(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    dispatch_before = _dispatch_state(engine, approval_id)
+    hashes_before = [
+        (row["evidence_id"], row["evidence_hash"]) for row in _evidence(engine, approval_id)
+    ]
+
+    for payload in (_callback(), _failure(), _callback(), _callback(merchant="x-other")):
+        recorder.record(payload)
+    _query(session_factory, approval_id, "0")
+    assess_dispatch_verification(session_factory, approval_id)
+
+    assert len(daraja.calls) == 1
+    assert _dispatch_state(engine, approval_id) == dispatch_before
+    hashes_after = [
+        (row["evidence_id"], row["evidence_hash"]) for row in _evidence(engine, approval_id)
+    ]
+    assert hashes_after[: len(hashes_before)] == hashes_before  # prior evidence untouched
+
+
+def test_module_is_inactive_and_imports_no_dispatch_path() -> None:
+    import ast
+    from pathlib import Path
+
+    source = Path(provider_evidence.__file__ or "").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported = {
+        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module
+    }
+    called = {
+        node.func.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert not any(
+        name.startswith(
+            (
+                "app.payments.payment_submission",
+                "app.payments.execution_handoff",
+                "app.payments.providers",
+                "app.daraja",
+                "app.services",
+            )
+        )
+        for name in imported
+    ), imported
+    assert called.isdisjoint({"submit", "initiate_payment", "initiate_stk_push", "query_stk_push"})
