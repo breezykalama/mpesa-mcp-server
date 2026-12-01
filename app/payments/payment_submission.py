@@ -33,6 +33,13 @@ Safety rules:
 * A provider timeout or transport failure is ``uncertain``, never a rejection and never
   retry eligibility. A ``CheckoutRequestID`` is recorded only when the provider returned
   one; none is ever manufactured.
+* Since E3.5b a recorded ``CheckoutRequestID`` is registered in
+  ``payment_checkout_ownership`` by the database in the same transaction. If the
+  provider returns one that another payment already owns, ownership is never
+  transferred: the operation becomes ``uncertain`` (``provider_identifier_collision``)
+  with the provider's response kept as evidence *without* the colliding identifier, so
+  nothing correlates or queries this payment by another payment's identifier. It is not
+  treated as a failure, and nothing is retried.
 * No result establishes completion, settlement or safe resubmission. Claims are never
   released, taken over or reassigned. Nothing is scheduled or retried.
 * Nothing in the application container, HTTP routes or MCP tools builds or calls this
@@ -78,6 +85,7 @@ from app.payments.execution_claims import (
 )
 from app.payments.execution_evidence import (
     ClaimOwnershipError,
+    EvidenceOutcome,
     PostgresExecutionEvidenceRepository,
     ProviderObservationSource,
     UncertaintyReason,
@@ -98,6 +106,8 @@ from app.storage.models import (
 EXECUTION_PRINCIPAL_TYPE = "application"
 EXECUTION_AUTHENTICATION_METHOD = "oidc_jwks"
 ACCEPTED_RESPONSE_CODE = "0"
+CHECKOUT_COLLISION = "provider_identifier_collision"
+OWNERSHIP_CONSTRAINT = "pk_payment_checkout_ownership"
 INITIATION_SOURCE: ProviderObservationSource = "provider_initiation_response"
 SUBMISSION_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
 RESPONSE_CODE_PATTERN = re.compile(r"^[0-9]{1,32}$")
@@ -193,8 +203,9 @@ class SubmissionResult:
 
     ``dispatched`` is true only when *this call* invoked the provider.
     ``provider_call_may_have_occurred`` is true once any call crossed the boundary.
-    ``provider_checkout_request_id`` is set only for ``outcome_unrecorded``: the value
-    the provider returned but that could not be stored.
+    ``provider_checkout_request_id`` is set only for ``outcome_unrecorded`` and for an
+    identifier collision: the value the provider returned but that could not be stored
+    on this payment.
     """
 
     status: SubmissionStatus
@@ -386,7 +397,7 @@ class PaymentSubmissionService:
         try:
             with self._session_factory() as session, session.begin():
                 _begin_locked_transaction(session)
-                record = _record_outcome(
+                record, collided = _record_outcome(
                     session,
                     self._attempts,
                     operation_id=operation_id,
@@ -400,6 +411,15 @@ class PaymentSubmissionService:
                 reason=REASONS["outcome_unrecorded"],
                 dispatched=True,
                 provider_call_may_have_occurred=True,
+                provider_checkout_request_id=outcome.checkout_request_id,
+            )
+        if collided:
+            return SubmissionResult(
+                status="uncertain",
+                reason=REASONS["uncertain"],
+                dispatched=True,
+                provider_call_may_have_occurred=True,
+                operation=record,
                 provider_checkout_request_id=outcome.checkout_request_id,
             )
         return SubmissionResult(
@@ -601,8 +621,12 @@ def _record_outcome(
     attempt_id: str,
     claim_token: str,
     outcome: _ProviderOutcome,
-) -> DispatchOperationRecord:
-    """Append the observation as evidence and finish the operation, atomically."""
+) -> tuple[DispatchOperationRecord, bool]:
+    """Append the observation as evidence and finish the operation, atomically.
+
+    Returns the finished operation and whether the provider's ``CheckoutRequestID`` was
+    already owned by another payment (an identifier collision).
+    """
 
     operation = session.scalars(
         select(PaymentDispatchOperationModel)
@@ -620,19 +644,67 @@ def _record_outcome(
             claim_token=claim_token,
             reason=outcome.uncertainty_reason,
         )
-    else:
-        assert outcome.response_code is not None
-        evidence = attempts.record_provider_observation_within(
-            session,
-            attempt_id,
-            source=INITIATION_SOURCE,
-            observation_key=operation_id,
-            result_code=outcome.response_code,
-            result_description=outcome.response_description,
-            checkout_request_id=outcome.checkout_request_id,
-            merchant_request_id=outcome.merchant_request_id,
-            claim_token=claim_token,
-        )
+        return _finish(session, operation, outcome, evidence), False
+    try:
+        # A savepoint: the database registers the identifier's owner when the operation
+        # is flushed, and a collision must leave this transaction usable.
+        with session.begin_nested():
+            evidence = _observe_initiation(
+                session, attempts, operation_id, attempt_id, claim_token, outcome
+            )
+            return _finish(session, operation, outcome, evidence), False
+    except IntegrityError as exc:
+        if not _is_ownership_collision(exc):
+            raise
+    # Another payment owns this identifier. Never transfer it, never attach this
+    # response to that payment and never treat it as a failure: keep the response
+    # without the identifier and leave the outcome uncertain for investigation.
+    collision = _ProviderOutcome(
+        status="uncertain",
+        response_code=outcome.response_code,
+        response_description=outcome.response_description,
+        merchant_request_id=outcome.merchant_request_id,
+        failure_classification=CHECKOUT_COLLISION,
+    )
+    evidence = _observe_initiation(
+        session, attempts, operation_id, attempt_id, claim_token, collision
+    )
+    return _finish(session, operation, collision, evidence), True
+
+
+def _observe_initiation(
+    session: Session,
+    attempts: PostgresExecutionEvidenceRepository,
+    operation_id: str,
+    attempt_id: str,
+    claim_token: str,
+    outcome: _ProviderOutcome,
+) -> EvidenceOutcome:
+    assert outcome.response_code is not None
+    return attempts.record_provider_observation_within(
+        session,
+        attempt_id,
+        source=INITIATION_SOURCE,
+        observation_key=operation_id,
+        result_code=outcome.response_code,
+        result_description=outcome.response_description,
+        checkout_request_id=outcome.checkout_request_id,
+        merchant_request_id=outcome.merchant_request_id,
+        claim_token=claim_token,
+    )
+
+
+def _is_ownership_collision(exc: IntegrityError) -> bool:
+    diag = getattr(exc.orig, "diag", None)
+    return getattr(diag, "constraint_name", None) == OWNERSHIP_CONSTRAINT
+
+
+def _finish(
+    session: Session,
+    operation: PaymentDispatchOperationModel,
+    outcome: _ProviderOutcome,
+    evidence: EvidenceOutcome,
+) -> DispatchOperationRecord:
     operation.status = outcome.status
     operation.finished_at = func.clock_timestamp()
     operation.outcome_evidence_id = evidence.evidence.evidence_id

@@ -737,3 +737,34 @@ class PaymentIntentAdmissionModel(Base):
     admitted_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
     )
+
+
+class PaymentCheckoutOwnershipModel(Base):
+    """The one owner of each persisted ``CheckoutRequestID`` (E3.5b).
+
+    ``owner_type`` is ``legacy_transaction`` (``owner_id`` = ``transactions.transaction_id``)
+    or ``governed_dispatch`` (``owner_id`` = ``payment_dispatch_operations.operation_id``).
+    Rows are written only by the PostgreSQL triggers that migration
+    ``0017_payment_checkout_ownership`` installs on the owning tables, in the same
+    statement that persists the identifier; they are append-only and never reassigned.
+    """
+
+    __tablename__ = "payment_checkout_ownership"
+    __table_args__ = (
+        UniqueConstraint("owner_type", "owner_id", name="uq_payment_checkout_ownership_owner"),
+        CheckConstraint(
+            "owner_type IN ('legacy_transaction', 'governed_dispatch')",
+            name="ck_payment_checkout_ownership_owner_type",
+        ),
+        CheckConstraint(
+            "length(checkout_request_id) > 0 AND length(owner_id) > 0",
+            name="ck_payment_checkout_ownership_not_empty",
+        ),
+    )
+
+    checkout_request_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    owner_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    owner_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )

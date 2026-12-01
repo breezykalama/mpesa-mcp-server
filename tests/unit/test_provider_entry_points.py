@@ -359,9 +359,17 @@ def test_execution_handoff_is_internal_and_inactive() -> None:
     }
 
 
-def test_governed_provider_evidence_is_internal_and_inactive() -> None:
-    """E3.5a: callback correlation and verification assessment are built by nothing."""
+def test_governed_callback_evidence_is_reached_only_through_the_callback_intake() -> None:
+    """E3.5b: the E3.5a recorder is reachable only via the STK callback intake.
 
+    ``GovernedCallbackEvidence`` is built only by ``GovernedCallbackIntake``, which only
+    the container (``postgres`` storage) and ``POST /callbacks/mpesa/stk`` use. The
+    read-only ``assess_dispatch_verification`` is still referenced by nothing, and the
+    intake reaches no submission, handoff, provider or Daraja code.
+    """
+
+    module_users = {"app/callbacks/governed.py", "app/callbacks/routes.py"}
+    intake_users = module_users | {"app/bootstrap/container.py"}
     for directory in SCANNED:
         for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
             relative = path.relative_to(REPOSITORY_ROOT).as_posix()
@@ -369,20 +377,63 @@ def test_governed_provider_evidence_is_internal_and_inactive() -> None:
                 continue
             source = path.read_text(encoding="utf-8")
             # Match the module path: "unresolved_provider_evidence" is an existing status.
-            assert "payments.provider_evidence" not in source, relative
+            if relative not in module_users:
+                assert "payments.provider_evidence" not in source, relative
             assert "import provider_evidence" not in source, relative
-            assert "GovernedCallbackEvidence" not in source, relative
+            if relative != "app/callbacks/governed.py":
+                assert "GovernedCallbackEvidence" not in source, relative
+            if relative not in intake_users:
+                assert "GovernedCallbackIntake" not in source, relative
             assert "assess_dispatch_verification" not in source, relative
 
+    intake_tree = ast.parse(
+        (REPOSITORY_ROOT / "app/callbacks/governed.py").read_text(encoding="utf-8")
+    )
+    imported = {
+        node.module
+        for node in ast.walk(intake_tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+    }
+    assert not any(
+        name.startswith(
+            (
+                "app.payments.payment_submission",
+                "app.payments.execution_handoff",
+                "app.payments.execution_orchestration",
+                "app.payments.providers",
+                "app.daraja",
+                "app.services",
+            )
+        )
+        for name in imported
+    ), imported
+    called = {
+        node.func.attr
+        for node in ast.walk(intake_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert called.isdisjoint(PROVIDER_REACHING_CALLS | {"query_stk_push", "prepare", "execute"})
+
     from app.bootstrap.container import AppContainer
+    from app.callbacks.governed import GovernedCallbackIntake
+    from app.config import Settings
     from app.payments.provider_evidence import GovernedCallbackEvidence
 
-    container = AppContainer.mock()
-    assert not any(
-        isinstance(value, GovernedCallbackEvidence) for value in vars(container).values()
+    memory = AppContainer.mock()
+    assert memory.governed_callbacks is None
+    postgres = AppContainer.mock(
+        settings=Settings(database_url="sqlite+pysqlite:///:memory:", storage_mode="postgres")
     )
+    assert isinstance(postgres.governed_callbacks, GovernedCallbackIntake)
+    for container in (memory, postgres):
+        assert not any(
+            isinstance(value, GovernedCallbackEvidence) for value in vars(container).values()
+        )
     for route in app.routes:
         for call in _dependency_calls(getattr(route, "dependant", None)) | {
             getattr(route, "endpoint", None)
         }:
-            assert getattr(call, "__module__", "") != "app.payments.provider_evidence"
+            assert getattr(call, "__module__", "") not in {
+                "app.payments.provider_evidence",
+                "app.callbacks.governed",
+            }

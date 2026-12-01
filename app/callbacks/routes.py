@@ -11,10 +11,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from app.bootstrap.container import AppContainer, create_app_container
+from app.callbacks.governed import GovernedCallbackIntake
 from app.callbacks.handlers import CallbackProcessingResult, StkCallbackHandler
 from app.callbacks.replay import build_callback_replay_key
 from app.config_validation import StartupConfigValidationError
 from app.infrastructure.health import InfrastructureUnavailableError
+from app.payments.provider_evidence import CallbackEvidenceResult, CallbackStatus
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -134,6 +136,12 @@ def handle_stk_callback(
     if source_response is not None:
         return source_response
 
+    # Ownership is decided before route replay protection so a governed redelivery or
+    # contradiction reaches durable evidence instead of being discarded as a duplicate.
+    governed_response = route_governed_callback_if_needed(payload, container)
+    if governed_response is not None:
+        return governed_response
+
     replay_response = reject_duplicate_callback_if_needed(payload, container)
     if replay_response is not None:
         return replay_response
@@ -161,6 +169,133 @@ def handle_stk_callback(
                 "reason": str(exc),
             },
         )
+
+
+_GOVERNED_OUTCOMES: dict[CallbackStatus, tuple[int, str, str, bool]] = {
+    "recorded": (
+        status.HTTP_200_OK,
+        "governed_evidence_recorded",
+        "Callback recorded as unverified provider evidence.",
+        True,
+    ),
+    "recorded_conflicting": (
+        status.HTTP_200_OK,
+        "governed_evidence_recorded_conflicting",
+        "Callback recorded as unverified, conflicting provider evidence.",
+        True,
+    ),
+    "duplicate": (
+        status.HTTP_200_OK,
+        "governed_evidence_duplicate",
+        "Callback was already recorded.",
+        True,
+    ),
+    "conflicting_duplicate": (
+        status.HTTP_200_OK,
+        "governed_evidence_conflict_recorded",
+        "Callback contradicts an earlier one; the contradiction was recorded.",
+        True,
+    ),
+    "invalid_payload": (
+        status.HTTP_400_BAD_REQUEST,
+        "invalid_callback",
+        "Malformed callback payload.",
+        False,
+    ),
+    "unmatched": (
+        status.HTTP_409_CONFLICT,
+        "unmatched_governed_callback",
+        "Callback no longer matches a governed dispatch.",
+        False,
+    ),
+    "ambiguous": (
+        status.HTTP_409_CONFLICT,
+        "ambiguous_callback_owner",
+        "Callback ownership is inconsistent; nothing was recorded.",
+        False,
+    ),
+    "storage_unavailable": (
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "governed_evidence_unavailable",
+        "Callback evidence could not be recorded.",
+        False,
+    ),
+}
+"""HTTP outcome per governed status: 200 only once the observation is durably held,
+4xx for permanent refusals (retrying cannot help), 503 when a retry may succeed."""
+
+
+def route_governed_callback_if_needed(
+    payload: dict[str, Any],
+    container: AppContainer,
+) -> JSONResponse | None:
+    """Record a governed callback as evidence; ``None`` sends it down the legacy path.
+
+    Only a callback whose exact ``CheckoutRequestID`` is registered to a governed dispatch
+    in ``payment_checkout_ownership`` is recorded; the database guarantees one immutable
+    owner per identifier across legacy and governed records, and the recorder re-checks
+    it in the transaction that writes the evidence. Governed evidence is always
+    ``unverified``: the response never reports a payment as successful, completed or
+    settled.
+    """
+
+    intake: GovernedCallbackIntake | None = container.governed_callbacks
+    if intake is None:
+        return None
+    try:
+        ownership = intake.resolve(payload)
+    except InfrastructureUnavailableError:
+        container.audit_logger.log_event(
+            "stk_callback_ownership_unavailable",
+            {"reason": "Callback ownership could not be determined."},
+            actor="mpesa_callback",
+        )
+        logger.warning(
+            "Callback ownership unavailable; callback refused for retry.",
+            extra={"event_type": "callback_ownership_unavailable", "status": "unavailable"},
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "callback_ownership_unavailable",
+                "success": False,
+                "reason": "Callback ownership could not be determined.",
+            },
+        )
+    if ownership.owner == "legacy":
+        return None
+    return _governed_response(intake.record(payload), ownership.checkout_request_id, container)
+
+
+def _governed_response(
+    result: CallbackEvidenceResult,
+    checkout_request_id: str | None,
+    container: AppContainer,
+) -> JSONResponse:
+    http_status, outcome, reason, recorded = _GOVERNED_OUTCOMES[result.status]
+    container.audit_logger.log_event(
+        "stk_callback_governed_evidence",
+        {
+            "status": result.status,
+            "approval_id": result.approval_id,
+            "evidence_id": result.evidence_id,
+            "checkout_request_id": checkout_request_id,
+        },
+        actor="mpesa_callback",
+    )
+    return JSONResponse(
+        status_code=http_status,
+        content={
+            "status": outcome,
+            "success": False,
+            "reason": reason,
+            "checkout_request_id": checkout_request_id,
+            "evidence_recorded": recorded,
+            "verified": False,
+            "completion_established": False,
+            "settlement_established": False,
+        },
+    )
 
 
 def reject_untrusted_callback_source_if_needed(

@@ -256,7 +256,7 @@ def test_unknown_checkout_is_unmatched_and_attached_to_nothing(
     assert _evidence(engine, approval_id) == before
 
 
-def test_checkout_shared_by_two_dispatches_is_ambiguous(
+def test_identifier_repeated_for_a_second_dispatch_stays_with_its_first_owner(
     recorder: GovernedCallbackEvidence,
     session_factory: sessionmaker[Session],
     engine: Engine,
@@ -264,13 +264,24 @@ def test_checkout_shared_by_two_dispatches_is_ambiguous(
 ) -> None:
     shared = f"ws_CO_{uuid4().hex}"
     first = _dispatched(session_factory, daraja, checkout=shared)
-    second = _dispatched(session_factory, daraja, checkout=shared)  # same CheckoutRequestID
-    before = (_evidence(engine, first), _evidence(engine, second))
+    second = _dispatched(session_factory, daraja, checkout=shared)  # provider repeats it
 
-    result = recorder.record(_callback())
+    # The second dispatch never takes the identifier: it is uncertain, for investigation,
+    # with the provider's response kept but without the colliding identifier.
+    assert _dispatch_state(engine, first)[:2] == ("acknowledged", shared)
+    assert _dispatch_state(engine, second)[:2] == ("uncertain", None)
+    second_evidence = _evidence(engine, second)
+    assert [row["checkout_request_id"] for row in second_evidence] == [None, None]
+    assert second_evidence[-1]["result_code"] == "0"
 
-    assert (result.status, result.approval_id) == ("ambiguous", None)
-    assert (_evidence(engine, first), _evidence(engine, second)) == before
+    result = recorder.record(_callback(checkout=shared))
+
+    assert (result.status, result.approval_id) == ("recorded", first)
+    assert _evidence(engine, second) == second_evidence
+    assessment = assess_dispatch_verification(session_factory, second)
+    assert assessment.category == "delivery_uncertain"
+    assert assessment.investigation_required is True
+    _never_settled(assessment)
 
 
 def test_conflicting_merchant_request_id_is_recorded_and_assessed_as_conflict(
@@ -938,16 +949,18 @@ def test_storage_failure_while_recording_a_conflict_is_refused(
 ) -> None:
     approval_id = _dispatched(session_factory, daraja)
     assert recorder.record(_callback()).status == "recorded"
-    real = recorder._evidence.record_provider_observation
+    real = recorder._evidence.record_provider_observation_within
     calls: list[str] = []
 
-    def failing_conflict_write(attempt_id: str, **kwargs: Any) -> Any:
+    def failing_conflict_write(session: Session, attempt_id: str, **kwargs: Any) -> Any:
         calls.append(kwargs["observation_key"])
         if kwargs["observation_key"].startswith("callback_conflict:"):
             raise InfrastructureUnavailableError("database is down")
-        return real(attempt_id, **kwargs)
+        return real(session, attempt_id, **kwargs)
 
-    monkeypatch.setattr(recorder._evidence, "record_provider_observation", failing_conflict_write)
+    monkeypatch.setattr(
+        recorder._evidence, "record_provider_observation_within", failing_conflict_write
+    )
 
     result = recorder.record(_callback(merchant="other-merchant-request"))
 

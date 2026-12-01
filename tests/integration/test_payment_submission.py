@@ -99,8 +99,24 @@ POLICY_SNAPSHOT: dict[str, Any] = {
     "decision_authority": "verified_human_oidc",
     "minimum_reviewer_role": "approver",
 }
-CHECKOUT_ID = "ws_CO_e32_checkout"
+CHECKOUT_PREFIX = "ws_CO_e32_"
+CHECKOUT_ID = f"{CHECKOUT_PREFIX}checkout"
 MERCHANT_ID = "e32-merchant-request"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_checkout_id() -> Iterator[None]:
+    """Give each test its own ``CHECKOUT_ID``, as Daraja issues each identifier once.
+
+    Since migration 0017 the database refuses a second owner for an identifier, and the
+    module shares one schema, so a constant would make every later dispatch a collision.
+    A private patcher, so a test's own ``monkeypatch.undo()`` keeps the identifier.
+    """
+
+    patcher = pytest.MonkeyPatch()
+    patcher.setitem(globals(), "CHECKOUT_ID", f"{CHECKOUT_PREFIX}{uuid4().hex}")
+    yield
+    patcher.undo()
 
 
 class _Crash(BaseException):
@@ -132,7 +148,8 @@ def _forged_operator_executor(**overrides: Any) -> OperatorIdentity:
     return OperatorIdentity(**values)
 
 
-def _accepted(checkout: str | None = CHECKOUT_ID) -> StkPushResponse:
+def _accepted(checkout: str | None = "current") -> StkPushResponse:
+    checkout = CHECKOUT_ID if checkout == "current" else checkout
     return StkPushResponse(
         checkout_request_id=checkout or "",
         merchant_request_id=MERCHANT_ID,
@@ -1248,9 +1265,9 @@ def _no_fabricated_text(engine: Engine, result: SubmissionResult, attempt_id: st
 @pytest.mark.parametrize(
     ("fields", "status", "checkout", "code", "classification"),
     [
-        ({}, "acknowledged", CHECKOUT_ID, "0", None),
-        ({"ResponseCode": 0}, "acknowledged", CHECKOUT_ID, "0", None),
-        ({"MerchantRequestID": None}, "acknowledged", CHECKOUT_ID, "0", None),
+        ({}, "acknowledged", "current", "0", None),
+        ({"ResponseCode": 0}, "acknowledged", "current", "0", None),
+        ({"MerchantRequestID": None}, "acknowledged", "current", "0", None),
         ({"CheckoutRequestID": None}, "uncertain", None, "0", UNCORRELATED),
         ({"CheckoutRequestID": _ABSENT}, "uncertain", None, "0", UNCORRELATED),
         ({"CheckoutRequestID": ""}, "uncertain", None, "0", UNCORRELATED),
@@ -1260,7 +1277,7 @@ def _no_fabricated_text(engine: Engine, result: SubmissionResult, attempt_id: st
         ({"ResponseCode": "abc"}, "uncertain", None, None, "malformed_provider_response"),
         ({"ResponseCode": True}, "uncertain", None, None, "malformed_provider_response"),
         ({"ResponseCode": "1", "CheckoutRequestID": None}, "provider_rejected", None, "1", None),
-        ({"ResponseCode": 1}, "provider_rejected", CHECKOUT_ID, "1", None),
+        ({"ResponseCode": 1}, "provider_rejected", "current", "1", None),
     ],
     ids=[
         "acknowledged",
@@ -1298,7 +1315,8 @@ def test_real_client_responses_are_classified_without_coercion(
     _never_complete(result)
     operation = result.operation
     assert operation is not None
-    assert (operation.checkout_request_id, operation.response_code) == (checkout, code)
+    expected = CHECKOUT_ID if checkout == "current" else checkout
+    assert (operation.checkout_request_id, operation.response_code) == (expected, code)
     assert operation.failure_classification == classification
     if fields.get("MerchantRequestID", MERCHANT_ID) is None:
         assert operation.merchant_request_id is None
