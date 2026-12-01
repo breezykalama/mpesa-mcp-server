@@ -118,10 +118,24 @@ def build_callback_replay_key(payload: dict[str, Any]) -> str:
 
     callback = _extract_callback(payload)
     metadata = _extract_metadata(callback)
+    return callback_replay_key(
+        checkout_request_id=_string_or_empty(callback.get("CheckoutRequestID")),
+        result_code=_string_or_empty(callback.get("ResultCode")),
+        receipt=_string_or_empty(metadata.get("MpesaReceiptNumber")),
+    )
+
+
+def callback_replay_key(*, checkout_request_id: str, result_code: str, receipt: str) -> str:
+    """The replay key of already-extracted callback fields (``""`` for an absent value).
+
+    ``build_callback_replay_key`` delegates here, so a callback retained by the durable
+    intake (E3.5c) and correlated later gets exactly the key of a direct delivery.
+    """
+
     fingerprint_payload = {
-        "CheckoutRequestID": _string_or_empty(callback.get("CheckoutRequestID")),
-        "ResultCode": _string_or_empty(callback.get("ResultCode")),
-        "MpesaReceiptNumber": _string_or_empty(metadata.get("MpesaReceiptNumber")),
+        "CheckoutRequestID": checkout_request_id,
+        "ResultCode": result_code,
+        "MpesaReceiptNumber": receipt,
     }
     canonical_payload = json.dumps(
         fingerprint_payload,

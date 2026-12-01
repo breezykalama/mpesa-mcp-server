@@ -69,7 +69,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.callbacks.replay import build_callback_replay_key
+from app.callbacks.replay import callback_replay_key
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments.execution_evidence import (
     ConflictingEvidenceError,
@@ -234,7 +234,21 @@ class GovernedCallbackEvidence:
         observation = parse_stk_callback(payload)
         if observation is None:
             return self._log(CallbackEvidenceResult("invalid_payload"))
-        replay_key = build_callback_replay_key(payload)
+        return self.record_observation(observation)
+
+    def record_observation(self, observation: CallbackObservation) -> CallbackEvidenceResult:
+        """Record an already-parsed callback (a live delivery or a retained one, E3.5c).
+
+        The observation key is the callback replay key of its fields, identical to the
+        key of a direct delivery, so a retained callback correlated later and a
+        redelivery of the same callback are one observation.
+        """
+
+        replay_key = callback_replay_key(
+            checkout_request_id=observation.checkout_request_id,
+            result_code=observation.result_code,
+            receipt=observation.receipt or "",
+        )
         try:
             owned = self._observe(replay_key, observation)
         except _NotOwned as refused:
