@@ -806,7 +806,7 @@ class ProviderCallbackCorrelationModel(Base):
 
     Append-only; at most one ``correlated`` row per intake row. On PostgreSQL a
     ``correlated`` row must match the registered governed owner and the evidence written
-    for it (migration ``0019_provider_callback_intake``).
+    for it (migrations ``0019_provider_callback_intake`` and ``0020_full_correlation_check``).
     """
 
     __tablename__ = "provider_callback_correlations"
@@ -831,6 +831,13 @@ class ProviderCallbackCorrelationModel(Base):
             sqlite_where=text("outcome = 'correlated'"),
         ),
         Index("ix_provider_callback_correlations_intake", "intake_id"),
+        Index(
+            "uq_provider_callback_correlations_evidence",
+            "evidence_id",
+            unique=True,
+            postgresql_where=text("outcome = 'correlated'"),
+            sqlite_where=text("outcome = 'correlated'"),
+        ),
     )
 
     correlation_id: Mapped[str] = mapped_column(String(36), primary_key=True)

@@ -17,6 +17,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from alembic import command
 from app.approvals.durable_decisions import DurableApprovalDecisionService
 from app.approvals.postgres_repository import PostgresApprovalRepository
 from app.auth.security import require_approver
@@ -47,6 +48,8 @@ from tests.identity_fixtures import (
     static_token_identity,
     verified_human,
 )
+from tests.integration.postgres_support import alembic_config, reset_disposable_schema
+from tests.integration.postgres_target import verified_connection
 from tests.integration.test_execution_handoff import (
     AUTHENTICATOR,
     FakeDaraja,
@@ -1158,3 +1161,180 @@ def test_listing_handles_empty_results_bounds_and_malformed_cursors(
         response = as_c.get(API, params={"cursor": cursor})
         assert response.status_code in (400, 422), cursor
         assert "Traceback" not in response.text
+
+
+# --- Complete correlation validation (Codex P2 on PR #28, migration 0020) ---------------------
+
+
+def _retain(session_factory: sessionmaker[Session], event: ProviderEvent | None) -> str:
+    assert event is not None
+    return (
+        ProviderCallbackIntakeRepository(session_factory)
+        .retain(event, reason="unregistered_identifier", source_verification="development")
+        .intake_id
+    )
+
+
+def _callback_evidence_id(engine: Engine, approval_id: str) -> str:
+    with engine.connect() as connection:
+        return str(
+            connection.execute(
+                text(
+                    "SELECT evidence_id FROM payment_execution_evidence WHERE approval_id = :a"
+                    " AND evidence_source = 'provider_callback' ORDER BY sequence LIMIT 1"
+                ),
+                {"a": approval_id},
+            ).scalar_one()
+        )
+
+
+def test_direct_sql_cannot_link_a_different_observation_to_existing_evidence(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    checkout = _checkout()
+    approval_id = _dispatched(session_factory, daraja, checkout=checkout)
+    other = _dispatched(session_factory, daraja)
+    owner = _operation_id(engine, approval_id)
+    base = _callback(checkout=checkout)
+    assert _post(client, base).json()["status"] == "governed_evidence_recorded"
+    evidence_id = _callback_evidence_id(engine, approval_id)
+    adapter = MpesaStkCallbackAdapter()
+    base_event = adapter.parse(base)
+    assert base_event is not None
+
+    variants = {
+        "merchant": adapter.parse(_callback(checkout=checkout, merchant="other-merchant")),
+        "description": adapter.parse(_callback(checkout=checkout, description="Different.")),
+        "receipt": adapter.parse(_callback(checkout=checkout, receipt="SEQ7HY61QQ")),
+        "result_code": adapter.parse(_callback(checkout=checkout, code=1032)),
+        "checkout": adapter.parse(_callback(checkout=CURRENT["checkout"])),
+        "provider": dataclasses.replace(base_event, provider="test_provider"),
+        "event_type": dataclasses.replace(base_event, event_type="other_event"),
+    }
+    for field, event in variants.items():
+        intake_id = _retain(session_factory, event)
+        assert _forge_correlation(engine, intake_id, owner, evidence_id) == RESTRICT_VIOLATION, (
+            field
+        )
+
+    exact = _retain(session_factory, base_event)
+    # The right observation, but another payment as owner, or another attempt's evidence.
+    assert _forge_correlation(engine, exact, _operation_id(engine, other), evidence_id) == (
+        RESTRICT_VIOLATION
+    )
+    assert (
+        _forge_correlation(engine, exact, owner, _any_evidence_id(engine, approval_id))
+        == RESTRICT_VIOLATION
+    )
+    # The complete, matching link is admitted; the evidence then backs nothing else.
+    assert _forge_correlation(engine, exact, owner, evidence_id) is None
+    twin = _retain(session_factory, dataclasses.replace(base_event, result_description="Twin."))
+    assert _forge_correlation(engine, twin, owner, evidence_id) is not None
+
+
+@pytest.fixture
+def at_lenient_revision(postgres_url: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Downgrade to 0019; yield a migrate callable; always restore a fresh head."""
+
+    def migrate(target: str) -> None:
+        with verified_connection(postgres_url) as connection:
+            config = alembic_config(postgres_url, monkeypatch, connection=connection)
+            if target == BEFORE_STRICT:
+                command.downgrade(config, target)
+            else:
+                command.upgrade(config, target)
+
+    migrate(BEFORE_STRICT)
+    try:
+        yield migrate
+    finally:
+        reset_disposable_schema(postgres_url, monkeypatch)
+
+
+def _revision(engine: Engine) -> str:
+    with engine.connect() as connection:
+        return str(connection.execute(text("SELECT version_num FROM alembic_version")).scalar())
+
+
+def _forge_lenient_conflict(
+    session_factory: sessionmaker[Session], engine: Engine, daraja: FakeDaraja, client: TestClient
+) -> tuple[str, str]:
+    """Codex reproduction under 0019: a different description linked to other evidence."""
+
+    checkout = _checkout()
+    approval_id = _dispatched(session_factory, daraja, checkout=checkout)
+    assert _post(client, _callback(checkout=checkout)).status_code == 200
+    variant = MpesaStkCallbackAdapter().parse(
+        _callback(checkout=checkout, description="Never recorded.")
+    )
+    intake_id = _retain(session_factory, variant)
+    owner = _operation_id(engine, approval_id)
+    assert (
+        _forge_correlation(engine, intake_id, owner, _callback_evidence_id(engine, approval_id))
+        is None
+    )
+    return intake_id, approval_id
+
+
+def test_upgrade_keeps_valid_correlations_and_refuses_forged_ones(
+    at_lenient_revision: Any,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    container = _container(session_factory)
+    app.dependency_overrides[get_app_container] = lambda: container
+    app.dependency_overrides[require_approver] = _operator
+    client = TestClient(app)
+    try:
+        checkout = _checkout()
+        _post(client, _callback(checkout=checkout))
+        approval_id = _dispatched(session_factory, daraja, checkout=checkout)
+        (row,) = _intake_rows(engine, checkout)
+        assert _correlate(client, row["intake_id"]).status_code == 201
+
+        at_lenient_revision(STRICT)  # a legitimate correlation passes the stricter rule
+        assert _revision(engine) == STRICT
+        assert len(_rows(engine, approval_id)) == 1
+
+        at_lenient_revision(BEFORE_STRICT)  # disposable environment only
+        forged, _ = _forge_lenient_conflict(session_factory, engine, daraja, client)
+        with pytest.raises(Exception, match="correlations are inconsistent") as refused:
+            at_lenient_revision(STRICT)
+    finally:
+        app.dependency_overrides.clear()
+
+    assert "1 successful correlations whose evidence does not match" in str(refused.value)
+    assert "Nothing is repaired automatically" in str(refused.value)
+    assert _revision(engine) == BEFORE_STRICT
+    assert [entry["outcome"] for entry in _correlations(engine, forged)] == ["correlated"]
+
+
+def test_downgrade_restores_the_previous_rule_and_index(
+    at_lenient_revision: Any,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    at_lenient_revision(STRICT)
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT to_regclass('uq_provider_callback_correlations_evidence') IS NOT NULL")
+        ).scalar()
+
+    at_lenient_revision(BEFORE_STRICT)
+
+    with engine.connect() as connection:
+        assert not connection.execute(
+            text("SELECT to_regclass('uq_provider_callback_correlations_evidence') IS NOT NULL")
+        ).scalar()
+    container = _container(session_factory)
+    app.dependency_overrides[get_app_container] = lambda: container
+    try:
+        # The 0019 rule is back: the lenient forgery commits again (disposable DB only).
+        _forge_lenient_conflict(session_factory, engine, daraja, TestClient(app))
+    finally:
+        app.dependency_overrides.clear()
