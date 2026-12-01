@@ -233,29 +233,24 @@ def test_unknown_checkout_keeps_the_legacy_unknown_transaction_result(
     assert _evidence_for_checkout(engine, checkout) == 0
 
 
-def test_duplicate_governed_checkout_is_ambiguous_and_mutates_nothing(
+def test_identifier_repeated_for_a_second_dispatch_is_attributed_to_its_first_owner(
     client: TestClient,
-    container: AppContainer,
     session_factory: sessionmaker[Session],
     engine: Engine,
     daraja: FakeDaraja,
 ) -> None:
     shared = f"ws_CO_{uuid4().hex}"
     first = _dispatched(session_factory, daraja, checkout=shared)
-    second = _dispatched(session_factory, daraja, checkout=shared)
-    before = (_evidence(engine, first), _evidence(engine, second))
+    second = _dispatched(session_factory, daraja, checkout=shared)  # provider repeats it
+    second_before = (_evidence(engine, second), _dispatch_state(engine, second))
+    assert second_before[1][:2] == ("uncertain", None)  # never took the identifier
 
     response = _post(client, _callback(checkout=shared))
 
-    assert response.status_code == 409
-    assert (response.json()["status"], response.json()["success"]) == (
-        "ambiguous_callback_owner",
-        False,
-    )
-    assert (_evidence(engine, first), _evidence(engine, second)) == before
-    event = container.audit_logger.events[-1]
-    assert event.event_type == "stk_callback_ambiguous_owner"
-    assert event.payload["reason"] == "multiple_governed_dispatches"
+    assert response.status_code == 200
+    _assert_governed(response.json(), "governed_evidence_recorded", recorded=True)
+    assert len(_rows(engine, first)) == 1
+    assert (_evidence(engine, second), _dispatch_state(engine, second)) == second_before
 
 
 def test_identifier_shared_by_legacy_and_governed_records_is_ambiguous(

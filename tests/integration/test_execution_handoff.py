@@ -59,7 +59,8 @@ AUTHENTICATOR = make_execution_authenticator(
     execution_allowed_subjects=f"{EXECUTOR},{SECOND_EXECUTOR}"
 )
 OWNER = execution_owner_id(ExecutionPrincipal(issuer=EXECUTION_ISSUER, subject=EXECUTOR))
-CHECKOUT_ID = "ws_CO_e34b2_checkout"
+CHECKOUT_PREFIX = "ws_CO_e34b2_"
+CHECKOUT_ID = f"{CHECKOUT_PREFIX}checkout"
 MERCHANT_ID = "e34b2-merchant-request"
 HIGH_RISK_THRESHOLD = 50_000
 
@@ -68,7 +69,8 @@ class _Crash(BaseException):
     """Simulates the process dying (not an ordinary, catchable error)."""
 
 
-def _accepted(checkout: str = CHECKOUT_ID) -> StkPushResponse:
+def _accepted(checkout: str = "current") -> StkPushResponse:
+    checkout = CHECKOUT_ID if checkout == "current" else checkout
     return StkPushResponse(
         checkout_request_id=checkout,
         merchant_request_id=MERCHANT_ID,
@@ -80,6 +82,21 @@ def _accepted(checkout: str = CHECKOUT_ID) -> StkPushResponse:
             "ResponseCode": "0",
         },
     )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_checkout_id() -> Iterator[None]:
+    """Give each test its own ``CHECKOUT_ID``, as Daraja issues each identifier once.
+
+    Since migration 0017 the database refuses a second owner for an identifier, and the
+    module shares one schema, so a constant would make every later dispatch a collision.
+    A private patcher, so a test's own ``monkeypatch.undo()`` keeps the identifier.
+    """
+
+    patcher = pytest.MonkeyPatch()
+    patcher.setitem(globals(), "CHECKOUT_ID", f"{CHECKOUT_PREFIX}{uuid4().hex}")
+    yield
+    patcher.undo()
 
 
 class FakeDaraja:
