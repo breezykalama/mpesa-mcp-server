@@ -732,36 +732,44 @@ class FinancialOutcomeAuthorityService:
         return assess_interpretation(facts, interpreter.capabilities, interpretation)
 
     def _in_scope(self, approval_id: str, issuer: str) -> _ScopedPayment | None:
-        """Existence and issuer scope in one statement (as ``get_case_in_scope``)."""
+        """Existence and issuer scope decided by one statement (as ``get_case_in_scope``).
 
-        statement = (
-            select(
-                ApprovalRequestModel.approval_id,
-                ApprovalRequestModel.status,
-                ApprovalRequestModel.payload_hash,
-                PaymentDispatchOperationModel.operation_id,
-                PaymentDispatchOperationModel.payload_hash,
-                PaymentExecutionAttemptModel.provider,
-                PaymentExecutionAttemptModel.rail,
-            )
-            .outerjoin(
-                PaymentDispatchOperationModel,
-                PaymentDispatchOperationModel.approval_id == ApprovalRequestModel.approval_id,
-            )
-            .outerjoin(
-                PaymentExecutionAttemptModel,
-                PaymentExecutionAttemptModel.attempt_id == PaymentDispatchOperationModel.attempt_id,
-            )
-            .where(
-                ApprovalRequestModel.approval_id == approval_id,
-                approved_by_issuer(
-                    ApprovalRequestModel.approval_id, ApprovalRequestModel.payload_hash, issuer
-                ),
-            )
-        )
+        Unknown and out-of-scope payments both stop at the first statement with no other
+        lookup. Only an in-scope payment's dispatch and attempt are read afterwards.
+        """
+
         try:
             with self.session_factory() as session:
-                row = session.execute(statement).one_or_none()
+                approval = session.scalars(
+                    select(ApprovalRequestModel).where(
+                        ApprovalRequestModel.approval_id == approval_id,
+                        approved_by_issuer(
+                            ApprovalRequestModel.approval_id,
+                            ApprovalRequestModel.payload_hash,
+                            issuer,
+                        ),
+                    )
+                ).one_or_none()
+                if approval is None:
+                    return None
+                operation = session.scalars(
+                    select(PaymentDispatchOperationModel).where(
+                        PaymentDispatchOperationModel.approval_id == approval.approval_id
+                    )
+                ).one_or_none()
+                attempt = (
+                    session.get(PaymentExecutionAttemptModel, operation.attempt_id)
+                    if operation is not None
+                    else None
+                )
         except SQLAlchemyError as exc:
             raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE) from exc
-        return None if row is None else _ScopedPayment(*row)
+        return _ScopedPayment(
+            approval_id=approval.approval_id,
+            approval_status=approval.status,
+            payload_hash=approval.payload_hash,
+            operation_id=operation.operation_id if operation is not None else None,
+            dispatch_payload_hash=operation.payload_hash if operation is not None else None,
+            provider=attempt.provider if attempt is not None else None,
+            rail=attempt.rail if attempt is not None else None,
+        )
