@@ -357,3 +357,32 @@ def test_execution_handoff_is_internal_and_inactive() -> None:
         "authenticate",
         "inspect",
     }
+
+
+def test_governed_provider_evidence_is_internal_and_inactive() -> None:
+    """E3.5a: callback correlation and verification assessment are built by nothing."""
+
+    for directory in SCANNED:
+        for path in (REPOSITORY_ROOT / directory).rglob("*.py"):
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            if relative == "app/payments/provider_evidence.py":
+                continue
+            source = path.read_text(encoding="utf-8")
+            # Match the module path: "unresolved_provider_evidence" is an existing status.
+            assert "payments.provider_evidence" not in source, relative
+            assert "import provider_evidence" not in source, relative
+            assert "GovernedCallbackEvidence" not in source, relative
+            assert "assess_dispatch_verification" not in source, relative
+
+    from app.bootstrap.container import AppContainer
+    from app.payments.provider_evidence import GovernedCallbackEvidence
+
+    container = AppContainer.mock()
+    assert not any(
+        isinstance(value, GovernedCallbackEvidence) for value in vars(container).values()
+    )
+    for route in app.routes:
+        for call in _dependency_calls(getattr(route, "dependant", None)) | {
+            getattr(route, "endpoint", None)
+        }:
+            assert getattr(call, "__module__", "") != "app.payments.provider_evidence"
