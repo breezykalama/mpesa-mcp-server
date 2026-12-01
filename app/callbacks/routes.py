@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import dataclass
 from secrets import compare_digest
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
 from app.bootstrap.container import AppContainer, create_app_container
 from app.callbacks.governed import GovernedCallbackIntake
 from app.callbacks.handlers import CallbackProcessingResult, StkCallbackHandler
+from app.callbacks.intake import IntakeReason, IntakeResult
+from app.callbacks.mpesa_adapter import MpesaStkCallbackAdapter
 from app.callbacks.replay import build_callback_replay_key
 from app.config_validation import StartupConfigValidationError
 from app.infrastructure.health import InfrastructureUnavailableError
@@ -138,16 +142,16 @@ def handle_stk_callback(
 
     # Ownership is decided before route replay protection so a governed redelivery or
     # contradiction reaches durable evidence instead of being discarded as a duplicate.
-    governed_response = route_governed_callback_if_needed(payload, container)
-    if governed_response is not None:
-        return governed_response
+    routing = route_governed_callback_if_needed(payload, container)
+    if routing.response is not None:
+        return routing.response
 
     replay_response = reject_duplicate_callback_if_needed(payload, container)
     if replay_response is not None:
         return replay_response
 
     try:
-        return handler.process(payload)
+        result = handler.process(payload)
     except InfrastructureUnavailableError as exc:
         container.audit_logger.log_event(
             "stk_callback_infrastructure_unavailable",
@@ -169,6 +173,27 @@ def handle_stk_callback(
                 "reason": str(exc),
             },
         )
+    if routing.retained is not None and result.status == "unknown_transaction":
+        # Unchanged legacy result; the observation is also durably retained (E3.5c).
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={**jsonable_encoder(result), **_intake_fields(routing.retained)},
+        )
+    return result
+
+
+@dataclass(frozen=True)
+class GovernedRouting:
+    """``response`` ends the request; otherwise the legacy path continues.
+
+    ``retained`` is set when the callback was durably retained before the legacy path.
+    """
+
+    response: JSONResponse | None
+    retained: IntakeResult | None = None
+
+
+_INTAKE_UNAVAILABLE = "unavailable"
 
 
 _GOVERNED_OUTCOMES: dict[CallbackStatus, tuple[int, str, str, bool]] = {
@@ -228,7 +253,7 @@ _GOVERNED_OUTCOMES: dict[CallbackStatus, tuple[int, str, str, bool]] = {
 def route_governed_callback_if_needed(
     payload: dict[str, Any],
     container: AppContainer,
-) -> JSONResponse | None:
+) -> GovernedRouting:
     """Record a governed callback as evidence; ``None`` sends it down the legacy path.
 
     Only a callback whose exact ``CheckoutRequestID`` is registered to a governed dispatch
@@ -241,10 +266,15 @@ def route_governed_callback_if_needed(
 
     intake: GovernedCallbackIntake | None = container.governed_callbacks
     if intake is None:
-        return None
+        return GovernedRouting(None)
     try:
         ownership = intake.resolve(payload)
     except InfrastructureUnavailableError:
+        retained = _retain(payload, container, "ownership_unavailable")
+        if isinstance(retained, IntakeResult):
+            return GovernedRouting(
+                _retained_response(retained, "callback_retained_unresolved", None, container)
+            )
         container.audit_logger.log_event(
             "stk_callback_ownership_unavailable",
             {"reason": "Callback ownership could not be determined."},
@@ -254,17 +284,137 @@ def route_governed_callback_if_needed(
             "Callback ownership unavailable; callback refused for retry.",
             extra={"event_type": "callback_ownership_unavailable", "status": "unavailable"},
         )
-        return JSONResponse(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={
-                "status": "callback_ownership_unavailable",
-                "success": False,
-                "reason": "Callback ownership could not be determined.",
-            },
+        return GovernedRouting(
+            JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "status": "callback_ownership_unavailable",
+                    "success": False,
+                    "reason": "Callback ownership could not be determined.",
+                },
+            )
         )
+    checkout_request_id = ownership.checkout_request_id
     if ownership.owner == "legacy":
+        if ownership.reason != "unregistered":
+            return GovernedRouting(None)
+        # Nothing owns the identifier yet (an early or unknown callback): retain it before
+        # the legacy path, whose replay protection would refuse a redelivery.
+        retained = _retain(payload, container, "unregistered_identifier")
+        if retained == _INTAKE_UNAVAILABLE:
+            return GovernedRouting(_intake_unavailable_response(checkout_request_id))
+        return GovernedRouting(None, retained if isinstance(retained, IntakeResult) else None)
+
+    result = intake.record(payload)
+    if result.status in ("unmatched", "ambiguous", "storage_unavailable"):
+        reason: IntakeReason = (
+            "evidence_unavailable"
+            if result.status == "storage_unavailable"
+            else "ownership_inconsistent"
+        )
+        retained = _retain(payload, container, reason)
+        if isinstance(retained, IntakeResult):
+            outcome = (
+                "callback_retained_pending_evidence"
+                if result.status == "storage_unavailable"
+                else "callback_retained_unresolved"
+            )
+            return GovernedRouting(
+                _retained_response(retained, outcome, checkout_request_id, container)
+            )
+        if retained == _INTAKE_UNAVAILABLE and result.status != "storage_unavailable":
+            return GovernedRouting(_intake_unavailable_response(checkout_request_id))
+    return GovernedRouting(_governed_response(result, checkout_request_id, container))
+
+
+def _source_verification(container: AppContainer) -> str:
+    """The transport checks this delivery passed (never provider authenticity)."""
+
+    mode = container.settings.callback_source_verification_mode
+    return f"{mode}+shared_secret" if container.settings.callback_shared_secret else mode
+
+
+def _retain(
+    payload: dict[str, Any], container: AppContainer, reason: IntakeReason
+) -> IntakeResult | str | None:
+    """Retain a structurally valid callback; ``None`` if there is no intake or it is
+    malformed (never retained), ``"unavailable"`` if storage failed."""
+
+    repository = container.callback_intake
+    if repository is None:
         return None
-    return _governed_response(intake.record(payload), ownership.checkout_request_id, container)
+    event = MpesaStkCallbackAdapter().parse(payload)
+    if event is None:
+        return None
+    try:
+        retained = repository.retain(
+            event, reason=reason, source_verification=_source_verification(container)
+        )
+    except InfrastructureUnavailableError:
+        container.audit_logger.log_event(
+            "stk_callback_intake_unavailable",
+            {"reason": reason, "checkout_request_id": event.correlation_reference},
+            actor="mpesa_callback",
+        )
+        logger.warning(
+            "Callback intake unavailable; callback refused for retry.",
+            extra={"event_type": "callback_intake_unavailable", "status": "unavailable"},
+        )
+        return _INTAKE_UNAVAILABLE
+    container.audit_logger.log_event(
+        "stk_callback_retained",
+        {
+            "status": retained.status,
+            "intake_id": retained.intake_id,
+            "reason": reason,
+            "provider": event.provider,
+            "checkout_request_id": event.correlation_reference,
+        },
+        actor="mpesa_callback",
+    )
+    return retained
+
+
+def _intake_fields(retained: IntakeResult) -> dict[str, Any]:
+    return {"intake_recorded": True, "intake_duplicate": retained.status == "duplicate"}
+
+
+def _retained_response(
+    retained: IntakeResult,
+    outcome: str,
+    checkout_request_id: str | None,
+    container: AppContainer,
+) -> JSONResponse:
+    """200 only because the observation is durably retained; it is not evidence yet."""
+
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "status": outcome,
+            "success": False,
+            "reason": "Callback retained for correlation; it is not yet payment evidence.",
+            "checkout_request_id": checkout_request_id,
+            "evidence_recorded": False,
+            **_intake_fields(retained),
+            "verified": False,
+            "completion_established": False,
+            "settlement_established": False,
+        },
+    )
+
+
+def _intake_unavailable_response(checkout_request_id: str | None) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={
+            "status": "callback_intake_unavailable",
+            "success": False,
+            "reason": "Callback could not be retained.",
+            "checkout_request_id": checkout_request_id,
+            "evidence_recorded": False,
+            "intake_recorded": False,
+        },
+    )
 
 
 def _governed_response(

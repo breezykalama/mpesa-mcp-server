@@ -19,6 +19,7 @@ from app.audit.repository import (
     PostgresAuditRepository,
 )
 from app.callbacks.governed import GovernedCallbackIntake
+from app.callbacks.intake import CallbackCorrelationService, ProviderCallbackIntakeRepository
 from app.callbacks.replay import (
     InMemoryReplayProtection,
     RedisReplayProtection,
@@ -117,6 +118,10 @@ class AppContainer:
     is registered to a governed dispatch as ``unverified`` evidence. It never calls a
     provider, never submits, queries or retries, and never completes a payment.
     """
+    callback_intake: ProviderCallbackIntakeRepository | None = None
+    """Durable retention of callbacks that cannot be attributed yet (E3.5c, ``postgres``)."""
+    callback_correlations: CallbackCorrelationService | None = None
+    """Operator-triggered correlation of retained callbacks (E3.5c, ``postgres``)."""
 
     @classmethod
     def mock(cls, settings: Settings | None = None) -> AppContainer:
@@ -216,6 +221,21 @@ class AppContainer:
             ),
             governed_callbacks=(
                 GovernedCallbackIntake(session_factory=session_factory)
+                if session_factory is not None
+                else None
+            ),
+            callback_intake=(
+                ProviderCallbackIntakeRepository(session_factory)
+                if session_factory is not None
+                else None
+            ),
+            callback_correlations=(
+                CallbackCorrelationService(
+                    session_factory,
+                    trusted_operator_issuers=trusted_reviewer_issuers_from_settings(
+                        resolved_settings
+                    ),
+                )
                 if session_factory is not None
                 else None
             ),
