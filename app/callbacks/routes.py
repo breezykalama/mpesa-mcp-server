@@ -211,7 +211,7 @@ _GOVERNED_OUTCOMES: dict[CallbackStatus, tuple[int, str, str, bool]] = {
     "ambiguous": (
         status.HTTP_409_CONFLICT,
         "ambiguous_callback_owner",
-        "Callback identifier matches more than one payment record.",
+        "Callback ownership is inconsistent; nothing was recorded.",
         False,
     ),
     "storage_unavailable": (
@@ -231,10 +231,12 @@ def route_governed_callback_if_needed(
 ) -> JSONResponse | None:
     """Record a governed callback as evidence; ``None`` sends it down the legacy path.
 
-    Only a callback whose exact ``CheckoutRequestID`` belongs to one governed dispatch
-    (and to no legacy transaction) is recorded. An identifier shared by several records
-    is refused without mutating any of them. Governed evidence is always ``unverified``:
-    the response never reports a payment as successful, completed or settled.
+    Only a callback whose exact ``CheckoutRequestID`` is registered to a governed dispatch
+    in ``payment_checkout_ownership`` is recorded; the database guarantees one immutable
+    owner per identifier across legacy and governed records, and the recorder re-checks
+    it in the transaction that writes the evidence. Governed evidence is always
+    ``unverified``: the response never reports a payment as successful, completed or
+    settled.
     """
 
     intake: GovernedCallbackIntake | None = container.governed_callbacks
@@ -262,27 +264,6 @@ def route_governed_callback_if_needed(
         )
     if ownership.owner == "legacy":
         return None
-    if ownership.owner == "ambiguous":
-        container.audit_logger.log_event(
-            "stk_callback_ambiguous_owner",
-            {
-                "reason": ownership.reason,
-                "checkout_request_id": ownership.checkout_request_id,
-            },
-            actor="mpesa_callback",
-        )
-        logger.warning(
-            "Callback identifier has more than one owner; nothing processed.",
-            extra={"event_type": "callback_ambiguous_owner", "status": "ambiguous"},
-        )
-        return JSONResponse(
-            status_code=status.HTTP_409_CONFLICT,
-            content={
-                "status": "ambiguous_callback_owner",
-                "success": False,
-                "reason": "Callback identifier matches more than one payment record.",
-            },
-        )
     return _governed_response(intake.record(payload), ownership.checkout_request_id, container)
 
 

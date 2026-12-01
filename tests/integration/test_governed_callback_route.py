@@ -1,9 +1,15 @@
 """PostgreSQL tests for governed callback integration on POST /callbacks/mpesa/stk (E3.5b).
 
 Governed dispatches are produced by the inactive E3.4b.2 handoff with a fake Daraja
-client. The route is driven with controlled callback fixtures through FastAPI's test
-client. Nothing reaches a network and nothing is ever submitted, queried or resent by
-the callback path.
+client, and legacy transactions by the PostgreSQL transaction repository, as in
+``STORAGE_MODE=postgres``. The route is driven with controlled callback fixtures through
+FastAPI's test client. Nothing reaches a network and nothing is ever submitted, queried
+or resent by the callback path.
+
+The ownership race tests pause the request right after ownership was resolved (or
+inside the evidence transaction) and let a competing writer try to give the same
+``CheckoutRequestID`` to another payment. Before migration 0017 that write committed and
+the callback was attributed while two records held the identifier.
 """
 
 from __future__ import annotations
@@ -18,13 +24,18 @@ from uuid import uuid4
 
 import pytest
 from app.bootstrap.container import AppContainer
-from app.callbacks.governed import GovernedCallbackIntake
+from app.callbacks.governed import CallbackOwnership, GovernedCallbackIntake
 from app.callbacks.routes import get_app_container
 from app.config import Settings
 from app.daraja.client import DarajaProviderError, StkPushResponse
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.main import app
 from app.payments.provider_evidence import DispatchVerification, assess_dispatch_verification
+from app.storage.repositories import (
+    DuplicateTransactionIntegrityError,
+    PostgresTransactionRepository,
+    TransactionRepositoryProtocol,
+)
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import OperationalError
@@ -92,10 +103,8 @@ def _container(
     )
     container = dataclasses.replace(
         container,
-        governed_callbacks=GovernedCallbackIntake(
-            transaction_repository=container.transaction_repository,
-            session_factory=session_factory,
-        ),
+        transaction_repository=PostgresTransactionRepository(session_factory),
+        governed_callbacks=GovernedCallbackIntake(session_factory=session_factory),
     )
     if replay_protection is not None:
         container = dataclasses.replace(container, replay_protection=replay_protection)
@@ -120,8 +129,8 @@ def _post(client: TestClient, payload: dict[str, Any], **headers: str) -> Any:
     return client.post(ROUTE, json=payload, headers=headers)
 
 
-def _seed_legacy(container: AppContainer, checkout: str) -> None:
-    container.transaction_repository.save_pending_transaction(
+def _seed_legacy(repository: TransactionRepositoryProtocol, checkout: str) -> None:
+    repository.save_pending_transaction(
         phone_number="254700000036",
         amount=4_500,
         account_reference="INV-LEGACY",
@@ -195,7 +204,7 @@ def test_governed_callback_is_recorded_as_unverified_evidence(
     rows = _rows(engine, approval_id)
     assert len(rows) == 1 and rows[0]["result_code"] == "0"
     assert _dispatch_state(engine, approval_id) == dispatch_before
-    assert container.transaction_repository.list_transactions() == []
+    assert container.transaction_repository.find_by_checkout_request_id(CURRENT["checkout"]) is None
     assessment = assess_dispatch_verification(session_factory, approval_id)
     assert assessment.category == "callback_observed_unverified"
     _never_settled(assessment)
@@ -209,7 +218,7 @@ def test_legacy_callback_keeps_legacy_behavior_and_creates_no_governed_evidence(
     client: TestClient, container: AppContainer, engine: Engine
 ) -> None:
     checkout = f"ws_CO_legacy_{uuid4().hex}"
-    _seed_legacy(container, checkout)
+    _seed_legacy(container.transaction_repository, checkout)
 
     response = _post(client, _callback(checkout=checkout))
 
@@ -253,7 +262,7 @@ def test_identifier_repeated_for_a_second_dispatch_is_attributed_to_its_first_ow
     assert (_evidence(engine, second), _dispatch_state(engine, second)) == second_before
 
 
-def test_identifier_shared_by_legacy_and_governed_records_is_ambiguous(
+def test_legacy_transaction_cannot_take_a_governed_identifier(
     client: TestClient,
     container: AppContainer,
     session_factory: sessionmaker[Session],
@@ -261,16 +270,168 @@ def test_identifier_shared_by_legacy_and_governed_records_is_ambiguous(
     daraja: FakeDaraja,
 ) -> None:
     approval_id = _dispatched(session_factory, daraja)
-    _seed_legacy(container, CURRENT["checkout"])
-    before = _evidence(engine, approval_id)
+
+    with pytest.raises(DuplicateTransactionIntegrityError):
+        _seed_legacy(container.transaction_repository, CURRENT["checkout"])
 
     response = _post(client, _callback())
 
-    assert response.status_code == 409
-    assert response.json()["status"] == "ambiguous_callback_owner"
-    assert _legacy_status(container, CURRENT["checkout"]) == "pending"
-    assert _evidence(engine, approval_id) == before
-    assert container.audit_logger.events[-1].payload["reason"] == "legacy_and_governed"
+    assert response.status_code == 200
+    _assert_governed(response.json(), "governed_evidence_recorded", recorded=True)
+    assert container.transaction_repository.find_by_checkout_request_id(CURRENT["checkout"]) is None
+    assert len(_rows(engine, approval_id)) == 1
+
+
+# --- Ownership races (Codex P1 on PR #27) -----------------------------------------------------
+
+
+def _pause_after_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    container: AppContainer,
+    expected: str,
+    competing_write: Any,
+) -> list[str]:
+    """Run ``competing_write`` after ownership is resolved and before it is acted on."""
+
+    intake = container.governed_callbacks
+    assert intake is not None
+    resolve = intake.resolve
+    outcomes: list[str] = []
+
+    def resolve_then_compete(payload: dict[str, Any]) -> CallbackOwnership:
+        ownership = resolve(payload)
+        assert ownership.owner == expected
+        outcomes.append(competing_write())
+        return ownership
+
+    monkeypatch.setattr(intake, "resolve", resolve_then_compete)
+    return outcomes
+
+
+def test_legacy_insert_racing_a_governed_callback_cannot_commit(
+    client: TestClient,
+    container: AppContainer,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    checkout = CURRENT["checkout"]
+    other_connection = PostgresTransactionRepository(session_factory)
+
+    def legacy_insert() -> str:
+        try:
+            _seed_legacy(other_connection, checkout)
+        except DuplicateTransactionIntegrityError:
+            return "refused"
+        return "committed"
+
+    outcomes = _pause_after_resolution(monkeypatch, container, "governed", legacy_insert)
+
+    response = _post(client, _callback())
+
+    assert outcomes == ["refused"]
+    assert response.status_code == 200
+    _assert_governed(response.json(), "governed_evidence_recorded", recorded=True)
+    assert other_connection.find_by_checkout_request_id(checkout) is None
+    assert len(_rows(engine, approval_id)) == 1
+
+
+def test_governed_dispatch_racing_the_evidence_write_cannot_take_the_identifier(
+    client: TestClient,
+    container: AppContainer,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = _dispatched(session_factory, daraja)
+    checkout = CURRENT["checkout"]
+    intake = container.governed_callbacks
+    assert intake is not None
+    evidence = intake._recorder._evidence
+    append = evidence.record_provider_observation_within
+    competitors: list[str] = []
+
+    def compete_inside_the_evidence_transaction(
+        session: Session, attempt_id: str, **kw: Any
+    ) -> Any:
+        # The owner was verified in this transaction; another dispatch now receives the
+        # same identifier from the provider and commits on its own connection.
+        competitors.append(_dispatched(session_factory, daraja, checkout=checkout))
+        return append(session, attempt_id, **kw)
+
+    monkeypatch.setattr(
+        evidence, "record_provider_observation_within", compete_inside_the_evidence_transaction
+    )
+
+    response = _post(client, _callback(checkout=checkout))
+
+    assert response.status_code == 200
+    _assert_governed(response.json(), "governed_evidence_recorded", recorded=True)
+    assert len(_rows(engine, first)) == 1
+    (second,) = competitors
+    assert _dispatch_state(engine, second)[:2] == ("uncertain", None)
+    assert _rows(engine, second) == []
+
+
+def test_governed_assignment_racing_a_legacy_callback_cannot_commit(
+    client: TestClient,
+    container: AppContainer,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = f"ws_CO_legacy_{uuid4().hex}"
+    _seed_legacy(container.transaction_repository, checkout)
+    competitors: list[str] = []
+
+    def governed_assignment() -> str:
+        competitors.append(_dispatched(session_factory, daraja, checkout=checkout))
+        return "attempted"
+
+    _pause_after_resolution(monkeypatch, container, "legacy", governed_assignment)
+
+    response = _post(client, _callback(checkout=checkout))
+
+    assert response.status_code == 200
+    assert (response.json()["status"], response.json()["success"]) == ("completed", True)
+    assert _legacy_status(container, checkout) == "completed"
+    (governed,) = competitors
+    assert _dispatch_state(engine, governed)[:2] == ("uncertain", None)
+    assert _evidence_for_checkout(engine, checkout) == 0
+
+
+def test_identifier_registered_after_an_unowned_resolution_is_never_misattributed(
+    client: TestClient,
+    container: AppContainer,
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = f"ws_CO_{uuid4().hex}"
+    governed: list[str] = []
+
+    def governed_assignment() -> str:
+        governed.append(_dispatched(session_factory, daraja, checkout=checkout))
+        return "committed"
+
+    _pause_after_resolution(monkeypatch, container, "legacy", governed_assignment)
+
+    early = _post(client, _callback(checkout=checkout))
+
+    # Resolved before anything owned it: the legacy path finds no legacy owner (none can
+    # exist now) and attributes nothing. The redelivery reaches the governed owner.
+    assert early.json()["status"] == "unknown_transaction"
+    assert container.transaction_repository.find_by_checkout_request_id(checkout) is None
+    assert _evidence_for_checkout(engine, checkout) == 0
+    monkeypatch.undo()
+    redelivered = _post(client, _callback(checkout=checkout))
+    _assert_governed(redelivered.json(), "governed_evidence_recorded", recorded=True)
+    assert len(_rows(engine, governed[0])) == 1
 
 
 def test_merchant_request_id_mismatch_is_recorded_as_conflicting(
@@ -651,7 +812,7 @@ def test_evidence_write_outage_is_retryable_and_claims_nothing(
     def unavailable(*_args: Any, **_kwargs: Any) -> Any:
         raise InfrastructureUnavailableError("evidence store down: secret-detail")
 
-    monkeypatch.setattr(intake._recorder._evidence, "record_provider_observation", unavailable)
+    monkeypatch.setattr(intake._recorder._evidence, "write_locked", unavailable)
 
     response = _post(client, _callback())
 
@@ -677,7 +838,7 @@ def test_governed_callbacks_never_dispatch_query_or_claim(
 ) -> None:
     approval_id = _dispatched(session_factory, daraja)
     other = f"ws_CO_legacy_{uuid4().hex}"
-    _seed_legacy(container, other)
+    _seed_legacy(container.transaction_repository, other)
     claims_before = _claims(engine)
     dispatch_before = _dispatch_state(engine, approval_id)
 

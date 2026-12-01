@@ -949,16 +949,18 @@ def test_storage_failure_while_recording_a_conflict_is_refused(
 ) -> None:
     approval_id = _dispatched(session_factory, daraja)
     assert recorder.record(_callback()).status == "recorded"
-    real = recorder._evidence.record_provider_observation
+    real = recorder._evidence.record_provider_observation_within
     calls: list[str] = []
 
-    def failing_conflict_write(attempt_id: str, **kwargs: Any) -> Any:
+    def failing_conflict_write(session: Session, attempt_id: str, **kwargs: Any) -> Any:
         calls.append(kwargs["observation_key"])
         if kwargs["observation_key"].startswith("callback_conflict:"):
             raise InfrastructureUnavailableError("database is down")
-        return real(attempt_id, **kwargs)
+        return real(session, attempt_id, **kwargs)
 
-    monkeypatch.setattr(recorder._evidence, "record_provider_observation", failing_conflict_write)
+    monkeypatch.setattr(
+        recorder._evidence, "record_provider_observation_within", failing_conflict_write
+    )
 
     result = recorder.record(_callback(merchant="other-merchant-request"))
 

@@ -109,14 +109,14 @@ class AppContainer:
     or completes a payment.
     """
     recovery_status_queries_available: bool = False
+    """``True`` only when the configured Daraja client can send an STK Push Query."""
     governed_callbacks: GovernedCallbackIntake | None = None
     """Governed STK callback ownership and evidence intake (E3.5b, ``postgres`` only).
 
-    Used only by ``POST /callbacks/mpesa/stk``: it records a callback that belongs to
-    exactly one governed dispatch as ``unverified`` evidence. It never calls a
+    Used only by ``POST /callbacks/mpesa/stk``: it records a callback whose identifier
+    is registered to a governed dispatch as ``unverified`` evidence. It never calls a
     provider, never submits, queries or retries, and never completes a payment.
     """
-    """``True`` only when the configured Daraja client can send an STK Push Query."""
 
     @classmethod
     def mock(cls, settings: Settings | None = None) -> AppContainer:
@@ -215,10 +215,7 @@ class AppContainer:
                 recovery_investigations is not None and isinstance(daraja_client, RealDarajaClient)
             ),
             governed_callbacks=(
-                GovernedCallbackIntake(
-                    transaction_repository=transaction_repository,
-                    session_factory=session_factory,
-                )
+                GovernedCallbackIntake(session_factory=session_factory)
                 if session_factory is not None
                 else None
             ),

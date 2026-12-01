@@ -547,6 +547,16 @@ class PostgresExecutionEvidenceRepository:
             raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
         return assess_attempt(attempt_recorded=attempt is not None, evidence=evidence)
 
+    def write_locked(self, operation: Callable[[Session], _T]) -> _T:
+        """Run ``operation`` in one READ COMMITTED evidence transaction (E3.5b).
+
+        For a caller that must check a precondition in the same transaction as an
+        append made with a ``*_within`` method. Errors map exactly as for every other
+        write here; any exception from ``operation`` rolls the whole transaction back.
+        """
+
+        return self._write(operation)
+
     # --- Internals ----------------------------------------------------------------------
 
     def _write(self, operation: Callable[[Session], _T]) -> _T:

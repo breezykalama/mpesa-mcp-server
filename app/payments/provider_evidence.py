@@ -14,13 +14,18 @@ identifiers the system itself persisted:
 * that row's ``checkout_request_id`` and ``merchant_request_id``, recorded by the claim
   owner from the provider's initiation response (and only when well formed).
 
-An STK callback is correlated by its ``CheckoutRequestID`` alone, and only when exactly
-one dispatch operation recorded that identifier. Zero matches is ``unmatched`` (the
-observation stays unattached and unresolved); more than one is ``ambiguous`` (attached
-to nothing). Phone number, amount, timestamps and ``correlation_id`` are never used to
-correlate. A ``MerchantRequestID`` that differs from the dispatch's is recorded but
-reported (``recorded_conflicting``, or ``conflicting_duplicate`` on a replay) and makes
-the assessment conflicting; it never contributes to clean corroboration.
+An STK callback is correlated by its ``CheckoutRequestID`` alone, through the
+``payment_checkout_ownership`` registry (migration 0017): the database registers one
+immutable owner per identifier, across legacy transactions and governed dispatches, in
+the same statement that persists it. The registration is read *inside* the transaction
+that appends the evidence, so the owner cannot change between the check and the write.
+No registration is ``unmatched`` (the observation stays unattached and unresolved); a
+registration to anything but a governed dispatch carrying the identifier is
+``ambiguous`` (attached to nothing). Phone number, amount, timestamps and
+``correlation_id`` are never used to correlate. A ``MerchantRequestID`` that differs
+from the dispatch's is recorded but reported (``recorded_conflicting``, or
+``conflicting_duplicate`` on a replay) and makes the assessment conflicting; it never
+contributes to clean corroboration.
 
 **Trust boundary.** An STK callback is an *unauthenticated observation*: the optional
 shared secret and the source verifier authenticate the immediate sender (for example a
@@ -62,6 +67,7 @@ from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.callbacks.replay import build_callback_replay_key
 from app.infrastructure.health import InfrastructureUnavailableError
@@ -75,7 +81,7 @@ from app.payments.execution_evidence import (
 from app.payments.outcome_policy import RESULT_REPORTING_SOURCES, assess_financial_outcome
 from app.payments.provider_verification import CALLBACK_SOURCE, STK_PUSH_QUERY_SOURCE
 from app.storage.database import SessionFactory
-from app.storage.models import PaymentDispatchOperationModel
+from app.storage.models import PaymentCheckoutOwnershipModel, PaymentDispatchOperationModel
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +95,8 @@ REPLAY_CONFLICT_REASON = "callback_replay_conflict"
 DISPATCH_STATUS_CONFLICT_REASON = "customer_outcome_contradicts_dispatch_status"
 UNDISPATCHED_STATUSES = frozenset({"reserved", "refused", "provider_rejected"})
 """Dispatch statuses under which no customer was prompted, so no outcome can exist."""
+GOVERNED_OWNER = "governed_dispatch"
+"""``payment_checkout_ownership.owner_type`` of a governed dispatch operation."""
 
 CallbackStatus = Literal[
     "recorded",
@@ -135,6 +143,21 @@ class CallbackEvidenceResult:
     approval_id: str | None = None
     evidence_id: str | None = None
     created: bool = False
+
+
+@dataclass(frozen=True)
+class _Owned:
+    """An evidence append made under the identifier's verified governed owner."""
+
+    approval_id: str
+    merchant_request_id: str | None
+    outcome: EvidenceOutcome
+
+
+class _NotOwned(Exception):  # noqa: N818 - internal control flow, never escapes
+    def __init__(self, status: CallbackStatus) -> None:
+        super().__init__(status)
+        self.status: CallbackStatus = status
 
 
 @dataclass(frozen=True)
@@ -211,67 +234,76 @@ class GovernedCallbackEvidence:
         observation = parse_stk_callback(payload)
         if observation is None:
             return self._log(CallbackEvidenceResult("invalid_payload"))
-        try:
-            with self._session_factory() as session:
-                matches = session.scalars(
-                    select(PaymentDispatchOperationModel)
-                    .where(
-                        PaymentDispatchOperationModel.checkout_request_id
-                        == observation.checkout_request_id
-                    )
-                    .limit(2)
-                ).all()
-        except SQLAlchemyError:
-            return self._log(CallbackEvidenceResult("storage_unavailable"))
-        if not matches:
-            return self._log(CallbackEvidenceResult("unmatched"))
-        if len(matches) > 1:
-            return self._log(CallbackEvidenceResult("ambiguous"))
-        operation = matches[0]
-        conflicting = (
-            observation.merchant_request_id is not None
-            and operation.merchant_request_id is not None
-            and observation.merchant_request_id != operation.merchant_request_id
-        )
         replay_key = build_callback_replay_key(payload)
         try:
-            outcome = self._observe(operation.attempt_id, replay_key, observation)
+            owned = self._observe(replay_key, observation)
+        except _NotOwned as refused:
+            return self._log(CallbackEvidenceResult(refused.status))
         except ConflictingEvidenceError:
-            return self._record_conflict(operation, replay_key, observation)
+            return self._record_conflict(replay_key, observation)
         except ExecutionEvidenceError:
             return self._log(CallbackEvidenceResult("invalid_payload"))
         except InfrastructureUnavailableError:
             return self._log(CallbackEvidenceResult("storage_unavailable"))
-        if not outcome.created:
+        conflicting = (
+            observation.merchant_request_id is not None
+            and owned.merchant_request_id is not None
+            and observation.merchant_request_id != owned.merchant_request_id
+        )
+        if not owned.outcome.created:
             status: CallbackStatus = "duplicate"
         else:
             status = "recorded_conflicting" if conflicting else "recorded"
         return self._log(
             CallbackEvidenceResult(
                 status,
-                approval_id=operation.approval_id,
-                evidence_id=outcome.evidence.evidence_id,
-                created=outcome.created,
+                approval_id=owned.approval_id,
+                evidence_id=owned.outcome.evidence.evidence_id,
+                created=owned.outcome.created,
             )
         )
 
-    def _observe(
-        self, attempt_id: str, observation_key: str, observation: CallbackObservation
-    ) -> EvidenceOutcome:
-        return self._evidence.record_provider_observation(
-            attempt_id,
-            source=CALLBACK_SOURCE,
-            observation_key=observation_key,
-            result_code=observation.result_code,
-            result_description=observation.result_description,
-            checkout_request_id=observation.checkout_request_id,
-            merchant_request_id=observation.merchant_request_id,
-            provider_transaction_id=observation.receipt,
-        )
+    def _observe(self, observation_key: str, observation: CallbackObservation) -> _Owned:
+        """Verify the registered owner and append, in one transaction.
+
+        The registration row is share-locked and is immutable anyway, so the owner seen
+        here is the owner when the evidence commits. Raises ``_NotOwned`` (nothing is
+        written) unless the identifier belongs to a governed dispatch carrying it.
+        """
+
+        identifier = observation.checkout_request_id
+
+        def append(session: Session) -> _Owned:
+            owner = session.scalars(
+                select(PaymentCheckoutOwnershipModel)
+                .where(PaymentCheckoutOwnershipModel.checkout_request_id == identifier)
+                .with_for_update(key_share=True)
+            ).one_or_none()
+            if owner is None:
+                raise _NotOwned("unmatched")
+            if owner.owner_type != GOVERNED_OWNER:
+                raise _NotOwned("ambiguous")
+            operation = session.get(PaymentDispatchOperationModel, owner.owner_id)
+            if operation is None or operation.checkout_request_id != identifier:
+                # Unreachable while the 0017 triggers hold; fail closed regardless.
+                raise _NotOwned("ambiguous")
+            outcome = self._evidence.record_provider_observation_within(
+                session,
+                operation.attempt_id,
+                source=CALLBACK_SOURCE,
+                observation_key=observation_key,
+                result_code=observation.result_code,
+                result_description=observation.result_description,
+                checkout_request_id=identifier,
+                merchant_request_id=observation.merchant_request_id,
+                provider_transaction_id=observation.receipt,
+            )
+            return _Owned(operation.approval_id, operation.merchant_request_id, outcome)
+
+        return self._evidence.write_locked(append)
 
     def _record_conflict(
         self,
-        operation: PaymentDispatchOperationModel,
         replay_key: str,
         observation: CallbackObservation,
     ) -> CallbackEvidenceResult:
@@ -285,7 +317,9 @@ class GovernedCallbackEvidence:
 
         key = conflict_observation_key(replay_key, observation)
         try:
-            outcome = self._observe(operation.attempt_id, key, observation)
+            owned = self._observe(key, observation)
+        except _NotOwned as refused:
+            return self._log(CallbackEvidenceResult(refused.status))
         except ExecutionEvidenceError:
             # Unreachable for a content-derived key; never report a conflict as stored.
             return self._log(CallbackEvidenceResult("invalid_payload"))
@@ -294,9 +328,9 @@ class GovernedCallbackEvidence:
         return self._log(
             CallbackEvidenceResult(
                 "conflicting_duplicate",
-                approval_id=operation.approval_id,
-                evidence_id=outcome.evidence.evidence_id,
-                created=outcome.created,
+                approval_id=owned.approval_id,
+                evidence_id=owned.outcome.evidence.evidence_id,
+                created=owned.outcome.created,
             )
         )
 
