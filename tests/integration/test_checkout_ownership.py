@@ -1,4 +1,4 @@
-"""PostgreSQL tests for the CheckoutRequestID ownership registry (migration 0017, E3.5b).
+"""PostgreSQL tests for the CheckoutRequestID ownership registry (migrations 0017-0018, E3.5b).
 
 ``payment_checkout_ownership`` gives every persisted ``CheckoutRequestID`` exactly one
 immutable owner across legacy ``transactions`` and governed
@@ -18,6 +18,8 @@ from uuid import uuid4
 
 import pytest
 from alembic import command
+from app.callbacks.governed import GovernedCallbackIntake
+from app.storage.models import TransactionModel
 from app.storage.repositories import (
     DuplicateTransactionIntegrityError,
     PostgresTransactionRepository,
@@ -37,7 +39,8 @@ from tests.integration.test_execution_handoff import (
 )
 from tests.integration.test_provider_evidence import _dispatched
 
-HEAD = "0017_payment_checkout_ownership"
+OWNERSHIP = "0017_payment_checkout_ownership"
+RETENTION = "0018_retain_legacy_owners"
 PREVIOUS = "0016_payment_intent_admissions"
 RESTRICT_VIOLATION = "23001"
 UNIQUE_VIOLATION = "23505"
@@ -427,7 +430,7 @@ def at_previous_revision(
 
     migrate(PREVIOUS, down=True)
     try:
-        yield lambda: migrate(HEAD)
+        yield lambda: migrate(OWNERSHIP)
     finally:
         reset_disposable_schema(postgres_url, monkeypatch)
 
@@ -469,7 +472,7 @@ def test_backfill_registers_valid_historical_records(
 
     at_previous_revision()
 
-    assert _revision(engine) == HEAD
+    assert _revision(engine) == OWNERSHIP
     assert _owner(engine, legacy_checkout) == ("legacy_transaction", transaction_id)
     assert _owner(engine, governed_checkout) == (
         "governed_dispatch",
@@ -555,4 +558,280 @@ def test_duplicate_legacy_identifiers_were_already_impossible(
 
     at_previous_revision()
 
-    assert _revision(engine) == HEAD
+    assert _revision(engine) == OWNERSHIP
+
+
+# --- Retention of registered legacy owners (migration 0018, Codex P2 on PR #27) -----------
+
+DANGLING = (
+    "SELECT count(*) FROM payment_checkout_ownership AS o WHERE NOT EXISTS ("
+    " SELECT 1 FROM transactions AS t WHERE o.owner_type = 'legacy_transaction'"
+    " AND t.transaction_id = o.owner_id AND t.checkout_request_id = o.checkout_request_id)"
+    " AND NOT EXISTS (SELECT 1 FROM payment_dispatch_operations AS d"
+    " WHERE o.owner_type = 'governed_dispatch' AND d.operation_id = o.owner_id"
+    " AND d.checkout_request_id = o.checkout_request_id)"
+)
+UNREGISTERED_LEGACY = (
+    "SELECT count(*) FROM transactions AS t WHERE NOT EXISTS ("
+    " SELECT 1 FROM payment_checkout_ownership AS o"
+    " WHERE o.owner_type = 'legacy_transaction' AND o.owner_id = t.transaction_id)"
+)
+RETENTION_TRIGGERS = {
+    "trg_transactions_retain_registered_owner",
+    "trg_transactions_no_truncate_registered_owners",
+}
+
+
+def _count(engine: Engine, query: str) -> int:
+    with engine.connect() as connection:
+        return int(connection.execute(text(query)).scalar_one())
+
+
+def _transaction_exists(engine: Engine, transaction_id: str) -> bool:
+    with engine.connect() as connection:
+        return (
+            connection.execute(
+                text("SELECT 1 FROM transactions WHERE transaction_id = :id"),
+                {"id": transaction_id},
+            ).scalar()
+            is not None
+        )
+
+
+def test_direct_delete_of_a_registered_legacy_owner_is_refused(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    checkout = _checkout()
+    transaction_id = _legacy(session_factory, checkout)
+
+    for statement in (
+        "DELETE FROM transactions WHERE transaction_id = :id",
+        "DELETE FROM transactions WHERE checkout_request_id = :checkout AND :id = :id",
+    ):
+        assert _sqlstate(engine, statement, id=transaction_id, checkout=checkout) == (
+            RESTRICT_VIOLATION
+        )
+
+    assert _transaction_exists(engine, transaction_id)
+    assert _owner(engine, checkout) == ("legacy_transaction", transaction_id)
+    assert _count(engine, DANGLING) == 0
+
+
+def test_orm_delete_of_a_registered_legacy_owner_is_refused(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    checkout = _checkout()
+    transaction_id = _legacy(session_factory, checkout)
+
+    with session_factory() as session:
+        model = session.get(TransactionModel, transaction_id)
+        assert model is not None
+        session.delete(model)
+        with pytest.raises(DBAPIError) as refused:
+            session.commit()
+        session.rollback()
+    assert getattr(refused.value.orig, "sqlstate", None) == RESTRICT_VIOLATION
+
+    assert _transaction_exists(engine, transaction_id)
+    assert _owner(engine, checkout) == ("legacy_transaction", transaction_id)
+
+
+def test_truncate_is_refused_while_any_legacy_owner_is_registered(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    checkout = _checkout()
+    transaction_id = _legacy(session_factory, checkout)
+    before = _count(engine, "SELECT count(*) FROM transactions")
+
+    assert _sqlstate(engine, "TRUNCATE transactions") == RESTRICT_VIOLATION
+    assert _sqlstate(engine, "TRUNCATE transactions CASCADE") == RESTRICT_VIOLATION
+    assert _sqlstate(engine, "TRUNCATE transactions, audit_events") == RESTRICT_VIOLATION
+
+    assert _count(engine, "SELECT count(*) FROM transactions") == before
+    assert _owner(engine, checkout) == ("legacy_transaction", transaction_id)
+
+
+def test_no_foreign_key_can_cascade_a_delete_into_transactions(engine: Engine) -> None:
+    # The row trigger fires for deletes issued by foreign-key actions too; today no
+    # constraint references transactions, so no cascade path exists at all.
+    with engine.connect() as connection:
+        referencing = connection.execute(
+            text(
+                "SELECT conname FROM pg_constraint"
+                " WHERE contype = 'f' AND confrelid = 'transactions'::regclass"
+            )
+        ).all()
+    assert referencing == []
+
+
+def test_refused_delete_rolls_back_its_transaction_and_ownership_still_resolves(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    checkout = _checkout()
+    transaction_id = _legacy(session_factory, checkout)
+    added_checkout = _checkout()
+    added_id = str(uuid4())
+
+    with pytest.raises(DBAPIError), engine.begin() as connection:
+        connection.execute(text(LEGACY_INSERT), {"id": added_id, "checkout": added_checkout})
+        connection.execute(
+            text("DELETE FROM transactions WHERE transaction_id = :id"), {"id": transaction_id}
+        )
+
+    # The whole transaction rolled back: the new record and its registration are gone,
+    # the protected record and its registration are untouched.
+    assert not _transaction_exists(engine, added_id)
+    assert _owner(engine, added_checkout) is None
+    assert _owner(engine, checkout) == ("legacy_transaction", transaction_id)
+    callback = {"Body": {"stkCallback": {"CheckoutRequestID": checkout}}}
+    ownership = GovernedCallbackIntake(session_factory=session_factory).resolve(callback)
+    assert (ownership.owner, ownership.reason) == ("legacy", "legacy_transaction")
+    updated = PostgresTransactionRepository(session_factory).update_transaction_status(
+        checkout_request_id=checkout, status="completed", result_code=0, result_description="ok"
+    )
+    assert updated is not None and updated.status == "completed"
+
+
+def test_every_legacy_transaction_is_a_registered_owner(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    # 0018 does not refuse deleting an unregistered legacy row, but 0017 registers every
+    # legacy row on insert and backfilled every earlier one, so none can exist: in
+    # practice every legacy transaction is now retained.
+    _legacy(session_factory, _checkout())
+    assert _count(engine, "SELECT count(*) FROM transactions") > 0
+    assert _count(engine, UNREGISTERED_LEGACY) == 0
+
+
+def test_concurrent_deletes_leave_no_dangling_registration(
+    session_factory: sessionmaker[Session], engine: Engine
+) -> None:
+    committed = _checkout()
+    committed_id = _legacy(session_factory, committed)
+    pending = _checkout()
+    pending_id = str(uuid4())
+    states: list[str | None] = []
+    lock = threading.Lock()
+
+    def delete_both() -> None:
+        state = _sqlstate(
+            engine,
+            "DELETE FROM transactions WHERE transaction_id IN (:a, :b)",
+            a=committed_id,
+            b=pending_id,
+        )
+        with lock:
+            states.append(state)
+
+    holder = engine.connect()
+    try:
+        # One owner is still uncommitted while four deleters race for both rows.
+        holder.execute(text(LEGACY_INSERT), {"id": pending_id, "checkout": pending})
+        workers = [threading.Thread(target=delete_both) for _ in range(4)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(10)
+        holder.commit()
+    finally:
+        holder.close()
+
+    assert states == [RESTRICT_VIOLATION] * 4
+    assert _transaction_exists(engine, committed_id) and _transaction_exists(engine, pending_id)
+    assert _owner(engine, committed) == ("legacy_transaction", committed_id)
+    assert _owner(engine, pending) == ("legacy_transaction", pending_id)
+    assert _count(engine, DANGLING) == 0
+
+
+@pytest.fixture
+def at_ownership_revision(
+    postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Callable[[str], None]]:
+    """Downgrade to 0017; yield a migrate-to-revision callable; always restore a fresh head."""
+
+    def migrate(target: str) -> None:
+        with verified_connection(postgres_url) as connection:
+            config = alembic_config(postgres_url, monkeypatch, connection=connection)
+            if target == OWNERSHIP:
+                command.downgrade(config, target)
+            else:
+                command.upgrade(config, target)
+
+    migrate(OWNERSHIP)
+    try:
+        yield migrate
+    finally:
+        reset_disposable_schema(postgres_url, monkeypatch)
+
+
+def _retention_triggers(engine: Engine) -> set[str]:
+    with engine.connect() as connection:
+        return set(
+            connection.execute(
+                text(
+                    "SELECT tgname FROM pg_trigger"
+                    " WHERE tgrelid = 'transactions'::regclass AND tgname = ANY(:names)"
+                ),
+                {"names": sorted(RETENTION_TRIGGERS)},
+            ).scalars()
+        )
+
+
+def test_upgrade_from_0017_retains_existing_owners_and_downgrade_removes_only_retention(
+    at_ownership_revision: Callable[[str], None],
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+    daraja: FakeDaraja,
+) -> None:
+    checkout = _checkout()
+    transaction_id = _legacy(session_factory, checkout)  # registered by 0017
+    governed = _checkout()
+    _dispatched(session_factory, daraja, checkout=governed)
+    assert _retention_triggers(engine) == set()
+
+    at_ownership_revision(RETENTION)
+
+    assert _revision(engine) == RETENTION
+    assert _retention_triggers(engine) == RETENTION_TRIGGERS
+    statement = "DELETE FROM transactions WHERE transaction_id = :id"
+    assert _sqlstate(engine, statement, id=transaction_id) == RESTRICT_VIOLATION
+
+    at_ownership_revision(OWNERSHIP)  # disposable environment only
+
+    assert _revision(engine) == OWNERSHIP
+    assert _retention_triggers(engine) == set()
+    assert _owner(engine, checkout) == ("legacy_transaction", transaction_id)
+    # 0017's own protections are untouched by the round trip.
+    assert _sqlstate(engine, LEGACY_INSERT, id=str(uuid4()), checkout=governed) == (
+        UNIQUE_VIOLATION
+    )
+
+
+def test_upgrade_refuses_a_registration_left_dangling_under_0017(
+    at_ownership_revision: Callable[[str], None],
+    session_factory: sessionmaker[Session],
+    engine: Engine,
+) -> None:
+    checkout = _checkout()
+    transaction_id = _legacy(session_factory, checkout)
+    # The P2 scenario: under 0017 alone a direct delete commits and strands the row.
+    statement = "DELETE FROM transactions WHERE transaction_id = :id"
+    assert _sqlstate(engine, statement, id=transaction_id) is None
+    assert _count(engine, DANGLING) == 1
+
+    with pytest.raises(Exception, match="ownership is inconsistent") as refused:
+        at_ownership_revision(RETENTION)
+
+    assert "1 legacy registrations whose transaction is missing" in str(refused.value)
+    assert "No registration is rebuilt or removed automatically" in str(refused.value)
+    assert _revision(engine) == OWNERSHIP
+    assert _retention_triggers(engine) == set()
+    assert _owner(engine, checkout) == ("legacy_transaction", transaction_id)  # not removed
+
+
+def test_truncate_is_allowed_only_while_no_legacy_owner_is_registered(
+    postgres_url: str, monkeypatch: pytest.MonkeyPatch, engine: Engine
+) -> None:
+    reset_disposable_schema(postgres_url, monkeypatch)  # fresh head, no owners yet
+
+    assert _sqlstate(engine, "TRUNCATE transactions") is None
