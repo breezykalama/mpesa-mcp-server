@@ -62,6 +62,7 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -69,7 +70,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.callbacks.replay import build_callback_replay_key
+from app.callbacks.replay import callback_replay_key
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments.execution_evidence import (
     ConflictingEvidenceError,
@@ -234,13 +235,37 @@ class GovernedCallbackEvidence:
         observation = parse_stk_callback(payload)
         if observation is None:
             return self._log(CallbackEvidenceResult("invalid_payload"))
-        replay_key = build_callback_replay_key(payload)
+        return self.record_observation(observation)
+
+    def record_observation(
+        self,
+        observation: CallbackObservation,
+        *,
+        authorize: Callable[[Session, str], None] | None = None,
+    ) -> CallbackEvidenceResult:
+        """Record an already-parsed callback (a live delivery or a retained one, E3.5c).
+
+        The observation key is the callback replay key of its fields, identical to the
+        key of a direct delivery, so a retained callback correlated later and a
+        redelivery of the same callback are one observation.
+
+        ``authorize(session, operation_id)`` (E3.5c operator correlation) runs inside the
+        evidence transaction, after the registered owner is locked and verified and
+        before anything is appended; whatever it raises propagates and nothing is
+        written.
+        """
+
+        replay_key = callback_replay_key(
+            checkout_request_id=observation.checkout_request_id,
+            result_code=observation.result_code,
+            receipt=observation.receipt or "",
+        )
         try:
-            owned = self._observe(replay_key, observation)
+            owned = self._observe(replay_key, observation, authorize)
         except _NotOwned as refused:
             return self._log(CallbackEvidenceResult(refused.status))
         except ConflictingEvidenceError:
-            return self._record_conflict(replay_key, observation)
+            return self._record_conflict(replay_key, observation, authorize)
         except ExecutionEvidenceError:
             return self._log(CallbackEvidenceResult("invalid_payload"))
         except InfrastructureUnavailableError:
@@ -263,7 +288,12 @@ class GovernedCallbackEvidence:
             )
         )
 
-    def _observe(self, observation_key: str, observation: CallbackObservation) -> _Owned:
+    def _observe(
+        self,
+        observation_key: str,
+        observation: CallbackObservation,
+        authorize: Callable[[Session, str], None] | None = None,
+    ) -> _Owned:
         """Verify the registered owner and append, in one transaction.
 
         The registration row is share-locked and is immutable anyway, so the owner seen
@@ -287,6 +317,8 @@ class GovernedCallbackEvidence:
             if operation is None or operation.checkout_request_id != identifier:
                 # Unreachable while the 0017 triggers hold; fail closed regardless.
                 raise _NotOwned("ambiguous")
+            if authorize is not None:
+                authorize(session, operation.operation_id)
             outcome = self._evidence.record_provider_observation_within(
                 session,
                 operation.attempt_id,
@@ -306,6 +338,7 @@ class GovernedCallbackEvidence:
         self,
         replay_key: str,
         observation: CallbackObservation,
+        authorize: Callable[[Session, str], None] | None = None,
     ) -> CallbackEvidenceResult:
         """Append a replay that contradicts the original under its own derived key.
 
@@ -317,7 +350,7 @@ class GovernedCallbackEvidence:
 
         key = conflict_observation_key(replay_key, observation)
         try:
-            owned = self._observe(key, observation)
+            owned = self._observe(key, observation, authorize)
         except _NotOwned as refused:
             return self._log(CallbackEvidenceResult(refused.status))
         except ExecutionEvidenceError:

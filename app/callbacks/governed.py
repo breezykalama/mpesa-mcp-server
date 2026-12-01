@@ -28,16 +28,18 @@ never submits or resubmits anything and never establishes completion or settleme
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments.provider_evidence import (
     GOVERNED_OWNER,
     CallbackEvidenceResult,
+    CallbackObservation,
     GovernedCallbackEvidence,
 )
 from app.storage.database import SessionFactory
@@ -73,22 +75,43 @@ class GovernedCallbackIntake:
         identifier = _checkout_request_id(payload)
         if identifier is None:
             return CallbackOwnership("legacy", "unregistered", None)
+        registered = self.registered_owner(identifier)
+        if registered is None:
+            return CallbackOwnership("legacy", "unregistered", identifier)
+        owner_type, _owner_id = registered
+        if owner_type != GOVERNED_OWNER:
+            return CallbackOwnership("legacy", "legacy_transaction", identifier)
+        return CallbackOwnership("governed", "governed_dispatch", identifier)
+
+    def registered_owner(self, identifier: str) -> tuple[str, str] | None:
+        """``(owner_type, owner_id)`` registered for ``identifier``, or ``None``.
+
+        Raises ``InfrastructureUnavailableError``. Registrations never change, so the
+        answer stays true once given.
+        """
+
         try:
             with self._session_factory() as session:
-                owner_type = session.scalar(
-                    select(PaymentCheckoutOwnershipModel.owner_type).where(
-                        PaymentCheckoutOwnershipModel.checkout_request_id == identifier
-                    )
-                )
+                row = session.get(PaymentCheckoutOwnershipModel, identifier)
+                registered = None if row is None else (row.owner_type, row.owner_id)
         except SQLAlchemyError as exc:
             raise InfrastructureUnavailableError(
                 "Callback ownership could not be determined."
             ) from exc
-        if owner_type is None:
-            return CallbackOwnership("legacy", "unregistered", identifier)
-        if owner_type != GOVERNED_OWNER:
-            return CallbackOwnership("legacy", "legacy_transaction", identifier)
-        return CallbackOwnership("governed", "governed_dispatch", identifier)
+        return registered
+
+    def record_observation(
+        self,
+        observation: CallbackObservation,
+        *,
+        authorize: Callable[[Session, str], None] | None = None,
+    ) -> CallbackEvidenceResult:
+        """Append an already-parsed (for example retained) callback; same rules as ``record``.
+
+        ``authorize`` runs inside the evidence transaction once the owner is verified.
+        """
+
+        return self._recorder.record_observation(observation, authorize=authorize)
 
     def record(self, payload: dict[str, Any]) -> CallbackEvidenceResult:
         """Append a governed callback as unverified evidence (E3.5a semantics).

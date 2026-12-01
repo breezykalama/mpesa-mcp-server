@@ -768,3 +768,87 @@ class PaymentCheckoutOwnershipModel(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
     )
+
+
+class ProviderCallbackIntakeModel(Base):
+    """A retained, not yet attributable provider callback observation (E3.5c).
+
+    Provider-scoped and append-only (PostgreSQL triggers from migration
+    ``0019_provider_callback_intake``). ``provider_transaction_id`` is restricted: it is
+    never logged, audited, returned or listed. No raw payload, phone number or amount is
+    stored.
+    """
+
+    __tablename__ = "provider_callback_intake"
+    __table_args__ = (
+        UniqueConstraint("provider", "fingerprint", name="uq_provider_callback_intake_fingerprint"),
+        Index("ix_provider_callback_intake_reference", "provider", "provider_reference"),
+    )
+
+    intake_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider_reference: Mapped[str] = mapped_column(String(128), nullable=False)
+    secondary_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    result_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    result_description: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    provider_transaction_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_verification: Mapped[str] = mapped_column(String(32), nullable=False)
+    intake_reason: Mapped[str] = mapped_column(String(48), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+
+class ProviderCallbackCorrelationModel(Base):
+    """One operator-triggered correlation attempt for a retained callback (E3.5c).
+
+    Append-only; at most one ``correlated`` row per intake row. On PostgreSQL a
+    ``correlated`` row must match the registered governed owner and the evidence written
+    for it (migrations ``0019_provider_callback_intake`` and ``0020_full_correlation_check``).
+    """
+
+    __tablename__ = "provider_callback_correlations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["intake_id"],
+            ["provider_callback_intake.intake_id"],
+            name="fk_provider_callback_correlations_intake",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_id"],
+            ["payment_execution_evidence.evidence_id"],
+            name="fk_provider_callback_correlations_evidence",
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "uq_provider_callback_correlations_correlated",
+            "intake_id",
+            unique=True,
+            postgresql_where=text("outcome = 'correlated'"),
+            sqlite_where=text("outcome = 'correlated'"),
+        ),
+        Index("ix_provider_callback_correlations_intake", "intake_id"),
+        Index(
+            "uq_provider_callback_correlations_evidence",
+            "evidence_id",
+            unique=True,
+            postgresql_where=text("outcome = 'correlated'"),
+            sqlite_where=text("outcome = 'correlated'"),
+        ),
+    )
+
+    correlation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    intake_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(String(48), nullable=False)
+    owner_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    owner_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    evidence_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    actor_issuer: Mapped[str] = mapped_column(String(512), nullable=False)
+    actor_subject: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )

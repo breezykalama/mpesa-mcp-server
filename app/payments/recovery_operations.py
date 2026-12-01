@@ -40,10 +40,11 @@ from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.approvals.issuer_scope import approved_by_issuer
 from app.approvals.postgres_repository import (
     STORAGE_UNAVAILABLE_MESSAGE,
     _begin_locked_transaction,
@@ -76,7 +77,6 @@ from app.payments.stk_query_evidence import (
 )
 from app.storage.database import SessionFactory
 from app.storage.models import (
-    ApprovalDecisionModel,
     PaymentRecoveryCaseModel,
     PaymentRecoveryOperationModel,
 )
@@ -327,13 +327,8 @@ class PostgresRecoveryOperationRepository:
         equalizes the database work; it does not make SQL execution constant-time.
         """
 
-        authorized = exists().where(
-            ApprovalDecisionModel.approval_id == PaymentRecoveryCaseModel.approval_id,
-            ApprovalDecisionModel.payload_hash == PaymentRecoveryCaseModel.payload_hash,
-            ApprovalDecisionModel.decision == "approve",
-            ApprovalDecisionModel.principal_type == "human",
-            ApprovalDecisionModel.authentication_method == "oidc_jwks",
-            ApprovalDecisionModel.reviewer_issuer == issuer,
+        authorized = approved_by_issuer(
+            PaymentRecoveryCaseModel.approval_id, PaymentRecoveryCaseModel.payload_hash, issuer
         )
         try:
             with self._session_factory() as session:
