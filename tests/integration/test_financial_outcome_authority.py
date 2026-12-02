@@ -247,10 +247,63 @@ def test_unresolved_query_blocks_corroboration_of_agreeing_reports(
 
     assessment = _assess(service, approval_id)
 
-    assert assessment.status == "customer_success_reported_unverified"
+    # Issue #30: the unresolved query keeps the payment under review; the reported
+    # outcome stays visible but is never corroborated or treated as settled.
+    assert assessment.status == "reconciliation_required"
+    assert assessment.reported_outcome == "success"
     assert "provider_query_unresolved" in assessment.uncertainty_reasons
+    assert assessment.stage("customer_outcome_reported").state == "established"
     assert assessment.stage("provider_outcome_corroborated").state == "not_established"
     assert assessment.investigation_required is True
+    _never_final(assessment)
+
+
+@pytest.mark.parametrize("report", ["callback", "query", "none"])
+def test_unresolved_query_keeps_every_report_under_review(
+    service: FinancialOutcomeAuthorityService,
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    report: str,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    if report == "callback":
+        assert recorder.record(_callback()).status == "recorded"
+    elif report == "query":
+        _query(session_factory, approval_id, "0")
+    _query_unresolved(session_factory, approval_id)
+
+    assessment = _assess(service, approval_id)
+
+    assert assessment.status == "reconciliation_required"
+    assert assessment.reported_outcome == (None if report == "none" else "success")
+    assert assessment.investigation_required is True
+    assert assessment.stage("provider_outcome_corroborated").state == "not_established"
+    _never_final(assessment)
+
+
+def test_attributing_a_retained_callback_never_erases_an_unresolved_query(
+    service: FinancialOutcomeAuthorityService,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    _query(session_factory, approval_id, "0")
+    _query_unresolved(session_factory, approval_id)
+    intake_id = _retain(_callback(), session_factory)
+    assert _assess(service, approval_id).pending_observations == 1
+
+    result = CallbackCorrelationService(
+        session_factory, trusted_operator_issuers=TRUSTED
+    ).correlate(intake_id, operator=OPERATOR)
+    assert result.outcome == "correlated"
+
+    attributed = _assess(service, approval_id)
+    assert attributed.pending_observations == 0
+    assert attributed.status == "reconciliation_required"
+    assert attributed.stage("provider_outcome_corroborated").state == "not_established"
+    assert "provider_query_unresolved" in attributed.uncertainty_reasons
+    _never_final(attributed)
 
 
 # --- Rejections, uncertainty and conflicts ----------------------------------------------------

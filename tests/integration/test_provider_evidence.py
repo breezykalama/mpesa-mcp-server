@@ -988,3 +988,133 @@ def test_merchant_mismatch_cannot_be_corroborated_by_an_agreeing_query(
 
     _assert_conflicting(assessment)
     assert assessment.category != "provider_outcome_corroborated"
+
+
+# --- Issue #30: unresolved query evidence is never erased by agreeing reports -----------------
+
+
+def _query_unresolved(session_factory: sessionmaker[Session], approval_id: str) -> None:
+    """An inconclusive STK Push Query (timeout, still processing, unusable response)."""
+
+    repository = PostgresExecutionEvidenceRepository(session_factory)
+    with session_factory() as session:
+        attempt_id = session.execute(
+            text("SELECT attempt_id FROM payment_dispatch_operations WHERE approval_id = :id"),
+            {"id": approval_id},
+        ).scalar_one()
+    repository.record_stk_query_evidence(
+        attempt_id,
+        query_key=f"query-unresolved-{uuid4().hex}",
+        requested_checkout_request_id=CURRENT["checkout"],
+        evidence=StkQueryEvidence(
+            evidence_type="provider_query_unresolved", diagnostics={"transport": "timeout"}
+        ),
+    )
+
+
+def _uncertain_report(assessment: DispatchVerification, outcome: str) -> None:
+    assert assessment.category == "verification_required"
+    assert assessment.reported_outcome == outcome
+    assert assessment.investigation_required is True
+    assert "provider_query_unresolved" in assessment.uncertainty_reasons
+    assert assessment.conflict_reasons == ()
+    _never_settled(assessment)
+
+
+@pytest.mark.parametrize("unresolved_first", [False, True], ids=["late-unresolved", "early"])
+def test_agreeing_reports_with_an_unresolved_query_are_not_corroborated(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    unresolved_first: bool,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    if unresolved_first:
+        _query_unresolved(session_factory, approval_id)
+    assert recorder.record(_callback()).status == "recorded"
+    _query(session_factory, approval_id, "0")
+    if not unresolved_first:
+        _query_unresolved(session_factory, approval_id)
+
+    _uncertain_report(assess_dispatch_verification(session_factory, approval_id), "success")
+
+
+@pytest.mark.parametrize("report", ["callback", "query"])
+def test_single_report_with_an_unresolved_query_requires_investigation(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+    report: str,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    if report == "callback":
+        assert recorder.record(_failure()).status == "recorded"
+        _query_unresolved(session_factory, approval_id)
+        _uncertain_report(assess_dispatch_verification(session_factory, approval_id), "failure")
+    else:
+        _query(session_factory, approval_id, "0")
+        _query_unresolved(session_factory, approval_id)
+        _uncertain_report(assess_dispatch_verification(session_factory, approval_id), "success")
+
+
+def test_unresolved_query_alone_requires_investigation_without_an_outcome(
+    session_factory: sessionmaker[Session], daraja: FakeDaraja
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    _query_unresolved(session_factory, approval_id)
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert assessment.category == "verification_required"
+    assert assessment.reported_outcome is None
+    assert assessment.investigation_required is True
+    assert "provider_query_unresolved" in assessment.uncertainty_reasons
+    _never_settled(assessment)
+
+
+def test_conflict_still_takes_precedence_over_an_unresolved_query(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    _query(session_factory, approval_id, "1032")
+    _query_unresolved(session_factory, approval_id)
+
+    assessment = assess_dispatch_verification(session_factory, approval_id)
+
+    assert assessment.category == "conflicting_evidence"
+    assert assessment.reported_outcome is None
+    assert assessment.investigation_required is True
+    _never_settled(assessment)
+
+
+def test_rejected_dispatch_with_success_and_unresolved_query_stays_conflicting(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _rejected_dispatch(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    _query_unresolved(session_factory, approval_id)
+
+    _assert_conflicting(assess_dispatch_verification(session_factory, approval_id))
+
+
+def test_duplicate_reports_never_dilute_an_unresolved_query(
+    recorder: GovernedCallbackEvidence,
+    session_factory: sessionmaker[Session],
+    daraja: FakeDaraja,
+) -> None:
+    approval_id = _dispatched(session_factory, daraja)
+    assert recorder.record(_callback()).status == "recorded"
+    _query(session_factory, approval_id, "0")
+    _query_unresolved(session_factory, approval_id)
+    first = assess_dispatch_verification(session_factory, approval_id)
+
+    assert recorder.record(_callback()).status == "duplicate"
+    _query(session_factory, approval_id, "0")  # same query key: idempotent
+
+    assert assess_dispatch_verification(session_factory, approval_id) == first
+    _uncertain_report(first, "success")

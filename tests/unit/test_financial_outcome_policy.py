@@ -674,3 +674,33 @@ def test_policy_is_pure_and_not_wired_anywhere() -> None:
             elif isinstance(node, ast.Name | ast.Attribute):
                 name = node.id if isinstance(node, ast.Name) else node.attr
                 assert name not in {"assess_financial_outcome", "assess_claim_outcome"}, path
+
+
+def test_agreeing_reports_never_hide_an_unresolved_query() -> None:
+    """Issue #30 (E2.3b side): a deliberate recovery-case policy boundary.
+
+    E2.3b decides only when a recovery case opens. Agreeing reported results keep their
+    reported (never verified) outcome and do not require investigation merely because
+    an earlier query was inconclusive: evidence is append-only, so a historical timeout
+    would otherwise force a permanent case. The uncertainty stays visible, and this is
+    not proof that the evidence is verified. E3.5a and E3.6a treat the same evidence
+    conservatively (``verification_required`` / ``reconciliation_required``).
+    """
+
+    e, records = _base()
+    unresolved = e.unresolved_query()
+
+    result = _every_order([*records, e.callback("0"), e.query("0"), unresolved])
+
+    assert result.outcome == "provider_reported_success_unverified"
+    assert result.investigation_required is False
+    assert result.correlation_status == "correlated"
+    assert "provider_query_unresolved" in result.uncertainty_reasons
+    assert {r.source for r in result.reported_results} == {
+        "provider_callback",
+        "provider_stk_push_query",
+    }
+    assert "agreeing_sources_are_not_independent_authority" in result.notes
+    roles = {ref.evidence_id: ref.role for ref in result.evidence}
+    assert roles[unresolved.evidence_id] == "uncertainty"
+    _never_verified(result)

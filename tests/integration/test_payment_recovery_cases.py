@@ -284,6 +284,56 @@ def test_unresolved_provider_evidence_opens_a_case(stores: dict[str, Any]) -> No
     assert "provider_query_unresolved" in result.case.opening_assessment["uncertainty_reasons"]
 
 
+def test_historical_inconclusive_query_with_agreeing_reports_opens_no_case(
+    stores: dict[str, Any], engine: Engine
+) -> None:
+    """Issue #30: the recovery-case policy boundary for historical query uncertainty.
+
+    An earlier inconclusive query followed by an agreeing callback and query keeps the
+    E2.3b reported (never verified) outcome without requiring investigation, so no case
+    is attempted, rather than an invalid opening for a reported outcome. E3.5a and E3.6a
+    still treat this evidence conservatively.
+    """
+
+    claim, checkout = _initiated(stores)
+    _query(stores, claim, lambda c: transport_failure(c, "timeout"))
+    _callback(stores, claim, checkout, "0")
+    _query(stores, claim, _query_reply("0"))
+    attempt = stores["evidence"].get_attempt(claim.claim.claim_id)
+    assert attempt is not None
+    before = _financial_state(engine)
+
+    result = stores["service"].evaluate_and_open(claim.claim.claim_id)
+
+    assert result.assessment.outcome == "provider_reported_success_unverified"
+    assert result.assessment.investigation_required is False
+    assert "provider_query_unresolved" in result.assessment.uncertainty_reasons
+    assert (result.case, result.created, result.closed_case_exists) == (None, False, False)
+    assert result.assessment.completion_established is False
+    assert result.assessment.settlement_confirmed is False
+    assert _case_count(engine, attempt.attempt_id) == 0
+    assert _financial_state(engine) == before
+
+
+def test_case_opened_by_an_inconclusive_query_is_kept_when_reports_arrive(
+    stores: dict[str, Any], engine: Engine
+) -> None:
+    claim, checkout = _initiated(stores)
+    _query(stores, claim, lambda c: transport_failure(c, "timeout"))
+    opened = stores["service"].evaluate_and_open(claim.claim.claim_id)
+    assert opened.case is not None and opened.created is True
+
+    _callback(stores, claim, checkout, "0")
+    _query(stores, claim, _query_reply("0"))
+    later = stores["service"].evaluate_and_open(claim.claim.claim_id)
+
+    # The existing case is reported unchanged; it is never closed, reopened or rewritten.
+    assert later.created is False
+    assert later.case == opened.case
+    assert later.assessment.investigation_required is False
+    assert _case_count(engine, opened.case.attempt_id) == 1
+
+
 def test_conflicting_callback_and_query_open_a_case_preserving_both(
     stores: dict[str, Any], engine: Engine
 ) -> None:

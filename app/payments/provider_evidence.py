@@ -51,9 +51,12 @@ dispatch that never prompted a customer (``reserved``, ``refused`` or
 provider acknowledgement is ``awaiting_customer_outcome``, never success. A result is
 ``provider_outcome_corroborated`` only when a correlated callback *and* an independent,
 correlated STK Push Query (our own authenticated request) report the same outcome with
-no conflict or uncertainty. Even then nothing is verified: there is no settlement
-authority in this integration, so ``verified``, ``completion_established`` and
-``settlement_established`` are always ``False`` and nothing is ever safe to resend.
+no conflict or uncertainty. A reported outcome alongside any uncertainty (for example an
+unresolved STK Push Query) is ``verification_required`` with investigation required; the
+reported outcome stays visible but is never corroborated. Even then nothing is verified:
+there is no settlement authority in this integration, so ``verified``,
+``completion_established`` and ``settlement_established`` are always ``False`` and
+nothing is ever safe to resend.
 """
 
 from __future__ import annotations
@@ -453,6 +456,16 @@ def assess_dispatch_verification(
             "success" if assessed.outcome == "provider_reported_success_unverified" else "failure"
         )
         category: VerificationCategory
+        if assessed.uncertainty_reasons:
+            # Unresolved evidence (for example an inconclusive STK Push Query) stays
+            # visible: agreeing reports never erase it or count as corroboration.
+            return DispatchVerification(
+                approval_id=approval_id,
+                category="verification_required",
+                reported_outcome=reported,
+                investigation_required=True,
+                **common,  # type: ignore[arg-type]
+            )
         if {CALLBACK_SOURCE, STK_PUSH_QUERY_SOURCE} <= set(sources):
             category = "provider_outcome_corroborated"
         elif STK_PUSH_QUERY_SOURCE in sources:
