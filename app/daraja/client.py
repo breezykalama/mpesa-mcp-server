@@ -16,7 +16,9 @@ from pydantic import BaseModel
 
 from app.config import Settings
 from app.daraja.configuration import (
+    CREDENTIAL_NAMES,
     OFFICIAL_DARAJA_BASE_URLS,
+    ResolvedCredential,
     legacy_credentials_permitted,
     legacy_setting_name,
     mode_setting_name,
@@ -30,6 +32,7 @@ from app.daraja.stk_push_query import (
     interpret_stk_push_query_response,
     transport_failure,
 )
+from app.payments.account_scope import AccountScopeMismatchError, IntegrationAccountScope
 from app.payments.references import CheckoutRequestReference
 
 logger = logging.getLogger(__name__)
@@ -45,6 +48,10 @@ TRANSPORT_HTTP_STATUSES = frozenset({408, 429})
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 """RFC 6750 ``b64token`` syntax for an OAuth access token used as a Bearer credential."""
 STK_PUSH_ACCEPTED_CODE = "0"
+DARAJA_PROVIDER = "daraja"
+MPESA_RAIL = "mpesa"
+STK_PUSH_TRANSACTION_TYPE = "CustomerPayBillOnline"
+"""The only STK Push transaction type this client sends (``BusinessShortCode`` = ``PartyB``)."""
 _NUMERIC_RESPONSE_CODE = re.compile(r"[0-9]+")
 
 # A Transaction Status ResponseCode is a short numeric code. A longer one is treated as a
@@ -259,14 +266,24 @@ T = TypeVar("T")
 class DarajaClientProtocol(Protocol):
     """Interface for Daraja API clients."""
 
+    def integration_account_scope(self) -> IntegrationAccountScope | None:
+        """The frozen account this client sends STK Push requests through, if known."""
+
     def initiate_stk_push(
         self,
         phone_number: str,
         amount: int,
         account_reference: str,
         description: str,
+        *,
+        account_scope: IntegrationAccountScope | None = None,
     ) -> StkPushResponse:
-        """Initiate an STK push request."""
+        """Initiate an STK push request.
+
+        With ``account_scope``, the request is sent only if it would be built from
+        exactly that scope; otherwise ``AccountScopeMismatchError`` is raised before
+        any OAuth or STK Push request.
+        """
 
     def check_transaction_status(self, checkout_request_id: str) -> TransactionStatusResponse:
         """Check transaction status by checkout request ID."""
@@ -275,15 +292,24 @@ class DarajaClientProtocol(Protocol):
 class MockDarajaClient:
     """Mock Daraja client for local tests and development."""
 
+    def integration_account_scope(self) -> IntegrationAccountScope | None:
+        """Mock mode has no provider account, so nothing is attributable to one."""
+
+        return None
+
     def initiate_stk_push(
         self,
         phone_number: str,
         amount: int,
         account_reference: str,
         description: str,
+        *,
+        account_scope: IntegrationAccountScope | None = None,
     ) -> StkPushResponse:
-        """Return a fake successful STK push response."""
+        """Return a fake successful STK push response (never for a scoped request)."""
 
+        if account_scope is not None:
+            raise AccountScopeMismatchError()
         return StkPushResponse(
             checkout_request_id=f"ws_CO_{uuid4().hex}",
             merchant_request_id=f"mock_{uuid4().hex}",
@@ -312,6 +338,10 @@ class RealDarajaClient:
         circuit_breaker: DarajaCircuitBreaker | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        # A private snapshot: the endpoint, the credentials and the account scope are
+        # resolved once from it, so later changes to the caller's settings object can
+        # never alter this client.
+        settings = settings.model_copy(deep=True)
         self._settings = settings
         # Redirects are never followed: a 3xx from Daraja is treated as a failed call, so
         # traffic cannot be steered from the trusted endpoint to another host.
@@ -322,6 +352,11 @@ class RealDarajaClient:
         # The endpoint comes only from the trust policy; there is no override.
         self._base_url = resolve_base_url(settings)
         self._allow_legacy_credentials = legacy_credentials_permitted(settings)
+        self._credentials: dict[str, ResolvedCredential] = {
+            name: resolve_credential(settings, name, allow_legacy=self._allow_legacy_credentials)
+            for name in CREDENTIAL_NAMES
+        }
+        self._account_scope = self._resolve_account_scope()
         self._sleep = sleep
         self._circuit_breaker = circuit_breaker or DarajaCircuitBreaker(
             enabled=settings.daraja_circuit_breaker_enabled,
@@ -331,15 +366,34 @@ class RealDarajaClient:
         if settings.daraja_mode == "production":
             self._validate_production_credentials()
 
+    def integration_account_scope(self) -> IntegrationAccountScope | None:
+        """The account every STK Push from this client uses, frozen at construction.
+
+        ``None`` when no valid shortcode is configured: such a client can never send a
+        scoped (governed) request. The scope holds no credential.
+        """
+
+        return self._account_scope
+
     def initiate_stk_push(
         self,
         phone_number: str,
         amount: int,
         account_reference: str,
         description: str,
+        *,
+        account_scope: IntegrationAccountScope | None = None,
     ) -> StkPushResponse:
-        """Initiate a Safaricom Daraja sandbox STK push request."""
+        """Initiate a Safaricom Daraja sandbox STK push request.
 
+        With ``account_scope`` (governed dispatch), the account part of the request is
+        built first from this client's frozen scope and compared with it; on any
+        difference nothing is sent, not even the OAuth request.
+        """
+
+        account_fields: dict[str, str] | None = None
+        if account_scope is not None:
+            account_fields = self._scoped_account_fields(account_scope)
         logger.info(
             "Daraja STK push request started.",
             extra={"event_type": "daraja_request_started", "amount": amount},
@@ -363,15 +417,18 @@ class RealDarajaClient:
                 error_category="provider_unavailable",
             ) from exc
         timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
-        shortcode = self._required_credential("shortcode")
+        if account_fields is None:
+            account_fields = self._unscoped_account_fields()
         request_payload = {
-            "BusinessShortCode": shortcode,
-            "Password": self._build_stk_password(timestamp),
+            "BusinessShortCode": account_fields["BusinessShortCode"],
+            "Password": self._build_stk_password(
+                timestamp, shortcode=account_fields["BusinessShortCode"]
+            ),
             "Timestamp": timestamp,
-            "TransactionType": "CustomerPayBillOnline",
+            "TransactionType": account_fields["TransactionType"],
             "Amount": amount,
             "PartyA": phone_number,
-            "PartyB": shortcode,
+            "PartyB": account_fields["PartyB"],
             "PhoneNumber": phone_number,
             "CallBackURL": self._required_credential("callback_url"),
             "AccountReference": account_reference,
@@ -766,13 +823,82 @@ class RealDarajaClient:
         )
         return access_token
 
-    def _build_stk_password(self, timestamp: str) -> str:
+    def _build_stk_password(self, timestamp: str, *, shortcode: str | None = None) -> str:
         raw_password = (
-            self._required_credential("shortcode")
+            (shortcode if shortcode is not None else self._required_credential("shortcode"))
             + self._required_credential("passkey")
             + timestamp
         )
         return base64.b64encode(raw_password.encode("utf-8")).decode("utf-8")
+
+    def _resolve_account_scope(self) -> IntegrationAccountScope | None:
+        """Build the account scope once, from the same resolved values the request uses."""
+
+        environment = self._settings.daraja_mode
+        shortcode = self._credentials["shortcode"].value
+        if (
+            shortcode is None
+            or environment not in OFFICIAL_DARAJA_BASE_URLS
+            or OFFICIAL_DARAJA_BASE_URLS[environment] != self._base_url
+        ):
+            return None
+        try:
+            return IntegrationAccountScope(
+                provider=DARAJA_PROVIDER,
+                rail=MPESA_RAIL,
+                environment=environment,  # type: ignore[arg-type]
+                integration_account=shortcode,
+                collection_account=shortcode,
+                transaction_type=STK_PUSH_TRANSACTION_TYPE,
+            )
+        except ValueError:
+            # A shortcode outside the scope alphabet cannot be attributed, so this
+            # client can never send a governed request (fail closed).
+            return None
+
+    def _unscoped_account_fields(self) -> dict[str, str]:
+        shortcode = self._required_credential("shortcode")
+        return {
+            "BusinessShortCode": shortcode,
+            "PartyB": shortcode,
+            "TransactionType": STK_PUSH_TRANSACTION_TYPE,
+        }
+
+    def _scoped_account_fields(self, expected: object) -> dict[str, str]:
+        """The account part of the request, only if it is built from ``expected``.
+
+        The fields are derived from the frozen scope, then the scope implied by those
+        very fields (with this client's environment and endpoint) is compared with
+        ``expected``. Any difference, or a client without a scope, raises
+        ``AccountScopeMismatchError`` before anything is sent.
+        """
+
+        own = self._account_scope
+        if own is None or not isinstance(expected, IntegrationAccountScope) or expected != own:
+            raise AccountScopeMismatchError()
+        fields = {
+            "BusinessShortCode": own.integration_account,
+            "PartyB": own.collection_account,
+            "TransactionType": own.transaction_type,
+        }
+        try:
+            constructed = IntegrationAccountScope(
+                provider=DARAJA_PROVIDER,
+                rail=MPESA_RAIL,
+                environment=self._settings.daraja_mode,  # type: ignore[arg-type]
+                integration_account=fields["BusinessShortCode"],
+                collection_account=fields["PartyB"],
+                transaction_type=fields["TransactionType"],
+            )
+        except ValueError:
+            raise AccountScopeMismatchError() from None
+        if (
+            constructed.scope_hash != expected.scope_hash
+            or OFFICIAL_DARAJA_BASE_URLS.get(constructed.environment) != self._base_url
+            or self._credentials["shortcode"].value != constructed.integration_account
+        ):
+            raise AccountScopeMismatchError()
+        return fields
 
     def _transaction_status_payload(self, checkout_request_id: str) -> dict[str, str | int]:
         # TODO: Daraja Transaction Status expects an M-Pesa transaction ID or suitable
@@ -889,7 +1015,7 @@ class RealDarajaClient:
         return value
 
     def _required_credential(self, credential_name: str) -> str:
-        resolved = resolve_credential(
+        resolved = self._credentials.get(credential_name) or resolve_credential(
             self._settings,
             credential_name,
             allow_legacy=self._allow_legacy_credentials,

@@ -118,7 +118,7 @@ def test_the_scope_has_no_credential_fields() -> None:
 
 def test_from_persisted_verifies_the_stored_hash() -> None:
     scope = _scope()
-    stored = {
+    stored: dict[str, Any] = {
         "scope_version": scope.scope_version,
         "provider": scope.provider,
         "rail": scope.rail,
