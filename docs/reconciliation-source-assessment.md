@@ -30,6 +30,7 @@ This assessment establishes what financial evidence is available for reconciling
 | `CheckoutRequestID` and `MerchantRequestID` | Dispatch and evidence records |
 | `MpesaReceiptNumber` | `payment_execution_evidence.provider_transaction_id`, on a successful callback only |
 | Configured shortcode | Settings, sent as `BusinessShortCode` and `PartyB` |
+| Provider account per dispatch (E3.6b.3a) | `payment_dispatch_operations` account scope (migration `0021`): environment, `BusinessShortCode`, `PartyB`, `TransactionType`, hash. NULL (unknown) for reservations from before `0021` |
 
 ### Not held
 
