@@ -45,7 +45,10 @@ Safety rules:
 * Since E3.6b.3a every reservation is bound to the adapter's ``IntegrationAccountScope``
   (the provider account the payment is sent through), read before reserving and stored
   with the reservation; migration 0021 makes it immutable. Without a scope, or with one
-  for another provider or rail than the attempt's, nothing is reserved. Before the
+  for another provider or rail than the attempt's, nothing is reserved. The scope gates
+  only reserving and continuing a ``reserved`` operation: an authorized replay of one
+  that crossed the boundary (or was refused) reports its durable state whatever account
+  the adapter reports now, and calls nothing. Before the
   boundary the adapter's current scope must equal the reserved one, or nothing is
   written or sent; a reservation can then continue only with its own submission key and
   the same account. The reserved scope is passed to the adapter, which refuses before
@@ -343,11 +346,11 @@ class PaymentSubmissionService:
             return _result("invalid_submission_key")
         if not isinstance(claim_token, str):
             return _result("claim_token_invalid")
-        # The account the adapter will send through, read before anything is reserved.
-        # Reading it never contacts the provider.
+        # The account the adapter will send through. Reading it never contacts the
+        # provider. It is required only to reserve or to continue a ``reserved``
+        # operation (``_reserve``), never to report one that already crossed the
+        # boundary: that is replayed from its durable record whatever the adapter reports.
         account_scope = self._adapter_scope()
-        if account_scope is None:
-            return _result("integration_account_unavailable")
 
         try:
             with self._session_factory() as session, session.begin():
@@ -391,7 +394,7 @@ class PaymentSubmissionService:
         claim_token: str,
         submission_key: str,
         principal: ExecutionPrincipal,
-        account_scope: IntegrationAccountScope,
+        account_scope: IntegrationAccountScope | None,
     ) -> DispatchOperationRecord:
         try:
             context = self._validate(session, preparation_id, claim_token)
@@ -409,10 +412,18 @@ class PaymentSubmissionService:
                         may_have_occurred=existing.status in CROSSED_BOUNDARY,
                     )
                 )
-            if existing.status == "reserved" and record.account_scope != account_scope:
+            if existing.status != "reserved":
+                # Crossed the boundary (or refused): replayed from the durable record,
+                # whatever account the adapter reports now. Nothing is sent.
+                return record
+            if account_scope is None:
+                raise _Stop(_result("integration_account_unavailable", operation=record))
+            if record.account_scope != account_scope:
                 # Never replaced: only the reserved account may continue it.
                 raise _Stop(_result("integration_account_mismatch", operation=record))
             return record
+        if account_scope is None:
+            raise _Stop(_result("integration_account_unavailable"))
         if (account_scope.provider, account_scope.rail) != (
             context.attempt_provider,
             context.attempt_rail,

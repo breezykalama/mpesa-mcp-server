@@ -23,7 +23,7 @@ import httpx
 import pytest
 from alembic import command
 from app.approvals.postgres_repository import PostgresApprovalRepository
-from app.daraja.client import RealDarajaClient, StkPushResponse
+from app.daraja.client import DarajaProviderError, RealDarajaClient, StkPushResponse
 from app.daraja.stk_push_query import StkPushQueryResult, transport_failure
 from app.payments.account_scope import IntegrationAccountScope
 from app.payments.execution_evidence import PostgresExecutionEvidenceRepository
@@ -46,12 +46,15 @@ from tests.integration.test_payment_submission import (
     AUTHENTICATOR,
     MERCHANT_ID,
     RESTRICT_VIOLATION,
+    SECOND_EXECUTOR,
+    SECOND_WORKER,
     TRUSTED,
     WORKER,
     FakeDaraja,
     Prepared,
     _approved,
     _evidence,
+    _executor,
     _fresh_checkout_id,  # noqa: F401 - autouse: a fresh CheckoutRequestID per test
     _intent,
     _operations,
@@ -912,3 +915,240 @@ def test_downgrade_refuses_while_any_reservation_has_a_scope(
     # Only an explicit, harness-only opt-in discards it (disposable database).
     migrate(BEFORE_SCOPE, discard=True)
     assert _revision(engine) == BEFORE_SCOPE
+
+
+# --- Replay ordering (Codex P2 on PR #47) ------------------------------------------------------
+#
+# A replay of an operation that already crossed the provider boundary must report its
+# durable state whatever account the current adapter reports (none, or another one): the
+# scope gates only a new reservation and the continuation of a ``reserved`` one.
+
+REPLAYED_STATUS = {
+    "acknowledged": "acknowledged",
+    "provider_rejected": "provider_rejected",
+    "uncertain": "uncertain",
+    "dispatch_started": "dispatch_in_doubt",
+}
+
+
+class _Crash(BaseException):
+    """Simulates the process dying right after the boundary committed."""
+
+
+def _recording_client(shortcode: str | None) -> tuple[RealDarajaClient, list[httpx.Request]]:
+    """A real Daraja client whose every HTTP request (OAuth included) is recorded."""
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    settings = sandbox_settings().model_copy(update={"daraja_shortcode": shortcode})
+    client = RealDarajaClient(
+        settings=settings, http_client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    return client, requests
+
+
+def _adapter(kind: str) -> tuple[Any, list[httpx.Request]]:
+    """``no_scope``: no shortcode configured; ``other_scope``: a different sandbox account."""
+
+    client, requests = _recording_client(None if kind == "no_scope" else "600000")
+    assert (client.integration_account_scope() is None) == (kind == "no_scope")
+    assert client.integration_account_scope() != TEST_ACCOUNT_SCOPE
+    return DarajaPaymentProvider(client), requests
+
+
+def _durable(
+    state: str,
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Prepared, str]:
+    """A payment whose dispatch, under the test account, ended in ``state``."""
+
+    prep = prepared()
+    key = f"submit-{prep.preparation_id}"
+    fake = _fake()
+    checkout = f"ws_CO_e36b3a_{uuid4().hex}"
+    if state == "provider_rejected":
+        fake.behavior = lambda: StkPushResponse(
+            checkout_request_id=checkout,
+            merchant_request_id=MERCHANT_ID,
+            response_code="1032",
+            response_description="Request cancelled by user",
+            raw_response={
+                "CheckoutRequestID": checkout,
+                "MerchantRequestID": MERCHANT_ID,
+                "ResponseCode": "1032",
+            },
+        )
+    elif state == "uncertain":
+
+        def timeout() -> StkPushResponse:
+            raise DarajaProviderError("timed out", error_category="timeout")
+
+        fake.behavior = timeout
+    service = _service(session_factory, DarajaPaymentProvider(fake))
+    if state == "dispatch_started":
+
+        def crash(*_args: object, **_kwargs: object) -> Any:
+            raise _Crash
+
+        with monkeypatch.context() as patch:
+            patch.setattr(PaymentSubmissionService, "_call_provider", crash)
+            with pytest.raises(_Crash):
+                _submit(service, prep, key=key)
+    else:
+        _submit(service, prep, key=key)
+    stored = service.get_operation(prep.preparation_id)
+    assert stored is not None and stored.status == state, stored
+    return prep, key
+
+
+@pytest.mark.parametrize("adapter", ["no_scope", "other_scope"])
+@pytest.mark.parametrize("state", list(REPLAYED_STATUS))
+def test_a_crossed_dispatch_replays_its_durable_state_whatever_the_adapter_account(
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    adapter: str,
+) -> None:
+    prep, key = _durable(state, session_factory, prepared, monkeypatch)
+    stored = _service(session_factory, DarajaPaymentProvider(_fake())).get_operation(
+        prep.preparation_id
+    )
+    assert stored is not None and stored.account_scope == TEST_ACCOUNT_SCOPE
+    operations = _operations(engine, prep.preparation_id)
+    evidence = _evidence(engine, prep.attempt_id)
+    provider, requests = _adapter(adapter)
+
+    result = _submit(_service(session_factory, provider), prep, key=key)
+
+    assert result.status == REPLAYED_STATUS[state], result
+    assert (result.replayed, result.dispatched) == (True, False)
+    assert result.provider_call_may_have_occurred is True  # the original call may have
+    assert result.operation == stored  # exactly the durable record, scope included
+    if state in ("acknowledged", "provider_rejected"):
+        assert result.operation is not None
+        assert result.operation.checkout_request_id is not None
+        assert result.operation.merchant_request_id == MERCHANT_ID
+    _never_complete(result)
+    assert requests == []  # no OAuth and no STK Push request
+    assert _operations(engine, prep.preparation_id) == operations  # nothing overwritten
+    assert _evidence(engine, prep.attempt_id) == evidence  # no fabricated evidence
+
+
+@pytest.mark.parametrize("adapter", ["no_scope", "other_scope"])
+def test_another_submission_key_on_a_crossed_dispatch_reports_it_exists(
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: str,
+) -> None:
+    prep, _ = _durable("acknowledged", session_factory, prepared, monkeypatch)
+    operations = _operations(engine, prep.preparation_id)
+    provider, requests = _adapter(adapter)
+    service = _service(session_factory, provider)
+
+    other_key = _submit(service, prep, key=f"other-{prep.preparation_id}")
+    malformed = _submit(service, prep, key="not a key")
+
+    assert other_key.status == "dispatch_exists", other_key
+    assert other_key.provider_call_may_have_occurred is True
+    assert other_key.operation is not None and other_key.operation.status == "acknowledged"
+    assert malformed.status == "invalid_submission_key" and malformed.operation is None
+    _never_complete(other_key)
+    assert requests == []
+    assert _operations(engine, prep.preparation_id) == operations
+
+
+@pytest.mark.parametrize("adapter", ["no_scope", "other_scope"])
+def test_unauthorized_replays_disclose_nothing_whatever_the_adapter_account(
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: str,
+) -> None:
+    prep, key = _durable("acknowledged", session_factory, prepared, monkeypatch)
+    operations = _operations(engine, prep.preparation_id)
+    provider, requests = _adapter(adapter)
+    owner = _service(session_factory, provider)
+    second = PaymentSubmissionService(
+        session_factory,
+        worker_id=SECOND_WORKER,
+        provider=provider,
+        execution_authenticator=AUTHENTICATOR,
+    )
+
+    outcomes = {
+        "wrong_token": _submit(owner, prep, key=key, token="not-the-claim-token"),
+        "other_principal_for_this_worker": _submit(
+            owner, prep, key=key, executor=_executor(subject=SECOND_EXECUTOR)
+        ),
+        "not_the_claim_owner": _submit(
+            second, prep, key=key, executor=_executor(subject=SECOND_EXECUTOR)
+        ),
+        "unverified_executor": _submit(owner, prep, key=key, executor=object()),
+    }
+
+    assert {name: result.status for name, result in outcomes.items()} == {
+        "wrong_token": "claim_token_invalid",
+        "other_principal_for_this_worker": "execution_not_authorized",
+        "not_the_claim_owner": "claim_not_owned",
+        "unverified_executor": "execution_not_authorized",
+    }
+    for result in outcomes.values():
+        assert result.operation is None  # nothing about the dispatch is disclosed
+        assert (result.dispatched, result.provider_call_may_have_occurred) == (False, False)
+        _never_complete(result)
+    assert requests == []
+    assert _operations(engine, prep.preparation_id) == operations
+
+
+def test_a_reserved_operation_continues_only_under_its_own_account(
+    session_factory: sessionmaker[Session],
+    prepared: Callable[..., Prepared],
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prep = prepared()
+    key = f"submit-{prep.preparation_id}"
+    _reserve_only(session_factory, DarajaPaymentProvider(_fake()), prep, key, monkeypatch)
+    reserved = _operations(engine, prep.preparation_id)
+
+    for kind, status in (
+        ("no_scope", "integration_account_unavailable"),
+        ("other_scope", "integration_account_mismatch"),
+    ):
+        provider, requests = _adapter(kind)
+        refused = _submit(_service(session_factory, provider), prep, key=key)
+        assert refused.status == status, refused
+        assert (refused.dispatched, refused.provider_call_may_have_occurred) == (False, False)
+        assert requests == []
+        assert _operations(engine, prep.preparation_id) == reserved  # still reserved
+        assert _evidence(engine, prep.attempt_id) == []
+
+    original = _fake()
+    resumed = _submit(_service(session_factory, DarajaPaymentProvider(original)), prep, key=key)
+    assert resumed.status == "acknowledged", resumed
+    assert original.received_scopes == [TEST_ACCOUNT_SCOPE]
+
+
+def test_a_new_submission_without_an_adapter_scope_reserves_nothing(
+    session_factory: sessionmaker[Session], prepared: Callable[..., Prepared], engine: Engine
+) -> None:
+    prep = prepared()
+    provider, requests = _adapter("no_scope")
+
+    result = _submit(_service(session_factory, provider), prep)
+
+    assert result.status == "integration_account_unavailable", result
+    assert result.operation is None
+    _nothing_written(engine, prep)
+    assert requests == []
