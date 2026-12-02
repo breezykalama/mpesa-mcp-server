@@ -82,6 +82,13 @@ def create_tool_handlers(container: AppContainer) -> dict[str, ToolHandler]:
         return response.model_dump(mode="json")
 
     def check_transaction_status(checkout_request_id: str) -> dict[str, Any]:
+        """Check a payment by STK Push CheckoutRequestID.
+
+        For M-Pesa (Daraja) no provider request is sent: a CheckoutRequestID is not a
+        supported Transaction Status identifier, so the status is `unsupported_reference`
+        and the payment outcome is unknown. This is not a payment failure, completion or
+        settlement, and it does not authorize any retry or resubmission.
+        """
         response = check_transaction_status_tool(
             {"checkout_request_id": checkout_request_id},
             container.transaction_service,
@@ -119,6 +126,15 @@ def create_tool_handlers(container: AppContainer) -> dict[str, ToolHandler]:
         return response.model_dump(mode="json")
 
     def check_payment_status(provider_transaction_id: str) -> dict[str, Any]:
+        """Check a payment by provider reference.
+
+        For M-Pesa (Daraja) this is currently unavailable for every reference: no
+        provider request is sent. A stored CheckoutRequestID gives `unsupported_reference`;
+        any other value, including a receipt-shaped one, gives `unverified_reference`,
+        because it is not a verified provider transaction identifier. Either way the
+        payment outcome is unknown: not a payment failure, completion or settlement, and
+        no retry or resubmission is authorized.
+        """
         response = check_payment_status_tool(
             {"provider_transaction_id": provider_transaction_id},
             container.transaction_service,

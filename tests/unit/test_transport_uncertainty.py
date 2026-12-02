@@ -10,6 +10,14 @@ yield exactly three things, none of them a payment outcome:
 * ``unavailable``: no usable provider answer (timeout, network, TLS, HTTP 5xx/429/408,
   open circuit breaker, invalid or malformed response).
 
+Since issue #45 the Daraja clients refuse every Transaction Status reference before
+sending anything, so production code can no longer reach this transport. These tests
+keep its semantics covered through the client's private
+``_submit_transaction_status_request``: directly for the client, and through the
+test-only ``_TransportSeam`` for the adapter, reconciliation, MCP tools and operator
+route. The seam stands in for a future authorized query mechanism (issue #42); nothing
+in ``app`` can construct it.
+
 Every provider here is a fake transport; no real provider request is made.
 """
 
@@ -17,6 +25,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -24,7 +33,12 @@ from app.audit.logger import InMemoryAuditLogger
 from app.bootstrap.container import AppContainer
 from app.callbacks.routes import get_app_container
 from app.config import Settings
-from app.daraja.client import MockDarajaClient, RealDarajaClient
+from app.daraja.client import (
+    DarajaClientProtocol,
+    MockDarajaClient,
+    RealDarajaClient,
+    TransactionStatusResponse,
+)
 from app.main import app
 from app.mcp.tools import (
     check_payment_status_tool,
@@ -88,6 +102,28 @@ def _client(status_handler: Handler, **settings: object) -> tuple[RealDarajaClie
     return client, recorder
 
 
+class _TransportSeam:
+    """Test-only: routes the public status call to the client's private transport.
+
+    Production Daraja clients refuse every Transaction Status reference (issue #45). This
+    seam is not importable from ``app`` and exists only so these tests can keep the
+    transport semantics (PR #35) covered through the adapter and its callers.
+    """
+
+    def __init__(self, client: RealDarajaClient) -> None:
+        self._client = client
+
+    def check_transaction_status(self, reference: str) -> TransactionStatusResponse:
+        return self._client._submit_transaction_status_request(str(reference))
+
+    def initiate_stk_push(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("The transport seam never initiates a payment.")
+
+
+def _seam(client: RealDarajaClient) -> DarajaClientProtocol:
+    return cast(DarajaClientProtocol, _TransportSeam(client))
+
+
 def _raise(exc_type: type[httpx.HTTPError]) -> Handler:
     def handler(request: httpx.Request) -> httpx.Response:
         raise exc_type(SECRET_DETAIL, request=request)  # type: ignore[call-arg]
@@ -134,7 +170,7 @@ def test_transport_failure_is_unavailable_not_payment_failure(case: str) -> None
     handler, category = TRANSPORT_FAILURES[case]
     client, recorder = _client(handler)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "unavailable"
     assert response.error_category == category
@@ -146,10 +182,10 @@ def test_transport_failure_is_unavailable_not_payment_failure(case: str) -> None
 
 def test_open_circuit_breaker_is_unavailable_and_sends_nothing() -> None:
     client, recorder = _client(_http(503), daraja_circuit_breaker_failure_threshold=1)
-    client.check_transaction_status("LKXXXX1234")
+    client._submit_transaction_status_request("LKXXXX1234")
     sent = list(recorder.paths)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "unavailable"
     assert response.error_category == "provider_unavailable"
@@ -164,7 +200,7 @@ def test_open_circuit_breaker_is_unavailable_and_sends_nothing() -> None:
 def test_provider_http_rejection_is_request_level(status: int, category: str) -> None:
     client, _ = _client(_http(status))
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "request_rejected"
     assert response.error_category == category
@@ -175,7 +211,7 @@ def test_provider_http_rejection_is_request_level(status: int, category: str) ->
 def test_non_zero_response_code_is_a_request_rejection(code: object) -> None:
     client, _ = _client(_body(json={"ResponseCode": code, "ResponseDescription": "Rejected."}))
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "request_rejected"
     assert response.result_code == str(code)
@@ -184,7 +220,7 @@ def test_non_zero_response_code_is_a_request_rejection(code: object) -> None:
 def test_acknowledgement_is_only_query_accepted() -> None:
     client, recorder = _client(_body(json={"ResponseCode": "0", "ResponseDescription": "Ok"}))
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "query_accepted"
     assert recorder.paths.count(STATUS_PATH) == 1
@@ -193,16 +229,18 @@ def test_acknowledgement_is_only_query_accepted() -> None:
 def test_transport_retries_stay_bounded_and_never_initiate_payment() -> None:
     client, recorder = _client(_raise(httpx.ReadTimeout), daraja_max_retries=2)
 
-    client.check_transaction_status("LKXXXX1234")
+    client._submit_transaction_status_request("LKXXXX1234")
 
     assert recorder.paths.count(STATUS_PATH) == 3
     assert STK_PUSH_PATH not in recorder.paths
 
 
-def test_mock_client_acknowledgement_never_claims_a_completed_payment() -> None:
+def test_mock_client_never_claims_an_acknowledgement_or_a_completed_payment() -> None:
     response = MockDarajaClient().check_transaction_status("ws_CO_MOCK")
 
-    assert response.status == "query_accepted"
+    # Default-deny (issue #45): mock mode refuses exactly as the real client does.
+    assert response.status == "unverified_reference"
+    assert response.status not in {"query_accepted", "completed", "failed"}
 
 
 # --- Legacy reconciliation over a failing provider ---------------------------------------
@@ -238,7 +276,7 @@ def _service(
     client, recorder = _client(handler)
     service = ReconciliationService(
         transaction_repository=repository,
-        payment_provider=DarajaPaymentProvider(client),
+        payment_provider=DarajaPaymentProvider(_seam(client)),
         stale_pending_minutes=10_000,
     )
     return service, recorder
@@ -311,7 +349,7 @@ def test_mcp_status_tool_returns_unavailable_without_raw_detail() -> None:
     client, _ = _client(TRANSPORT_FAILURES["network_failure"][0])
     container = AppContainer.mock(settings=_settings())
     service = container.transaction_service
-    service._payment_provider = DarajaPaymentProvider(client)
+    service._payment_provider = DarajaPaymentProvider(_seam(client))
 
     response = check_payment_status_tool({"provider_transaction_id": "LKXXXX1234"}, service)
 
@@ -431,7 +469,7 @@ def _transaction_service(handler: Handler) -> tuple[TransactionService, InMemory
     audit_logger = InMemoryAuditLogger()
     service = TransactionService(
         policy=PaymentPolicy(max_stk_amount=10_000),
-        payment_provider=DarajaPaymentProvider(client),
+        payment_provider=DarajaPaymentProvider(_seam(client)),
         transaction_repository=InMemoryTransactionRepository(),
         audit_logger=audit_logger,
         metrics_recorder=InMemoryMetricsRecorder(),
@@ -443,7 +481,7 @@ def _transaction_service(handler: Handler) -> tuple[TransactionService, InMemory
 def test_rejection_uses_fixed_text_and_keeps_the_bounded_code(code: object) -> None:
     client, recorder = _client(_described(code))
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "request_rejected"
     assert response.result_code == str(code)
@@ -455,7 +493,7 @@ def test_rejection_uses_fixed_text_and_keeps_the_bounded_code(code: object) -> N
 def test_acknowledgement_uses_fixed_text() -> None:
     client, _ = _client(_described("0"))
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "query_accepted"
     assert response.result_code == "0"
@@ -469,7 +507,7 @@ def test_acknowledgement_uses_fixed_text() -> None:
 def test_suspicious_response_code_is_unavailable_and_not_echoed(code: object) -> None:
     client, _ = _client(_described(code))
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "unavailable"
     assert response.result_code == ""

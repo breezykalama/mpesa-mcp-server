@@ -88,7 +88,10 @@ MCP check_payment_status(provider_transaction_id) ─┼─ TransactionService �
 MCP run_reconciliation / POST /operator/           │                      │   .check_transaction_status(ref)
   reconciliation/run ── ReconciliationService ─────┘──────────────────────┘     └─ Real/MockDarajaClient
                                                                                     .check_transaction_status(ref)
+                                                                                    = refused (default-deny, §5)
 ```
+
+Since issue #45 no path reaches the network: both clients refuse every reference (§5). The request below is what the private `RealDarajaClient._submit_transaction_status_request` would send. No application code calls it; only the transport tests do.
 
 `_transaction_status_payload(ref)` sends:
 - `TransactionID` = `ref`;
@@ -107,35 +110,56 @@ The synchronous answer is only `query_accepted`, `request_rejected` or `unavaila
 | `MerchantRequestID` | persisted | persisted | — |
 | `provider_transaction_id` | set to the `CheckoutRequestID` when the row is saved; never updated | evidence `provider_transaction_id` = callback receipt | the same name means different things on the two paths |
 | `MpesaReceiptNumber` | `mpesa_receipt_number`, from a callback only | from an attributed callback only (restricted) | missing exactly when the callback was missed |
-| Transaction Status `TransactionID` | was sent as the `CheckoutRequestID` (now contained) | never sent | requirement: SDK EXAMPLE |
+| Transaction Status `TransactionID` | was sent as the `CheckoutRequestID`; now never sent (default-deny, #45) | never sent | requirement: SDK EXAMPLE |
 | `OriginatorConversationID` and `ConversationID` | discarded | n/a | needed to correlate a result |
 | Result identifiers | not received | not received | schema UNVERIFIED |
 | Integration account (shortcode) | configuration only | not persisted per attempt | multi-account attribution impossible |
 
 **Consequence.** A Transaction Status query keyed by receipt is possible only when a callback already delivered the receipt. It then corroborates that callback from the same provider provenance, and adds no independence. For a **missed** STK callback we hold no receipt, and nothing supports the `CheckoutRequestID`; STK Push Query remains the fallback. No implementation should assume Transaction Status recovers missed STK callbacks until official documentation shows a receipt-free lookup.
 
-## 5. P0 containment: known CheckoutRequestIDs are not sent
+## 5. Containment: the Transaction Status boundary is default-deny
 
-A caller that can *prove* its reference is a `CheckoutRequestID` marks it with `app.payments.references.CheckoutRequestReference`, a `str` subclass:
+**P0 (#42)** stopped sending references *proven* to be a `CheckoutRequestID`. That was a deny-list: an unmarked value was still sent, including a governed payment's `CheckoutRequestID` (it has no legacy row) and any arbitrary or receipt-shaped string. **Issue #45** replaced it with default-deny.
 
-| Call site | Proof | Behaviour |
+**Eligible references: none.** `RealDarajaClient.check_transaction_status` and `MockDarajaClient.check_transaction_status` refuse every reference before anything is sent: no OAuth token, no Transaction Status request, and **no substitute STK Push Query**. The decision does not depend on the reference's type, attributes or format. No reference this application holds is a verified, provider-supported `TransactionID`:
+- the `TransactionID` contract is SDK EXAMPLE only;
+- callback receipts are unsigned;
+- ownership-registry membership proves provenance, not provider authentication;
+- the asynchronous result is not ingested.
+
+A reference becomes eligible only when issue #42 delivers a verified identifier contract, authenticated provider evidence and an authorized query mechanism.
+
+**Refusal labels.** Both labels mean the same thing: no provider inquiry was sent, and the payment outcome is unknown. Neither is a payment failure, a completion or a settlement, and neither authorizes a retry or resubmission. Every refusal has `result_code` `""` and `error_category` `validation_error`.
+
+| `status` | When | Fixed description |
 |---|---|---|
-| MCP `check_transaction_status` | its input is declared as `checkout_request_id` | marked, so refused |
-| `TransactionService` (both MCP status tools) | the reference matches a stored transaction's `checkout_request_id` | marked, so refused |
-| Legacy `ReconciliationService` | the reference is the row's own `checkout_request_id` (always so for Daraja rows) | marked, so refused |
-| MCP `check_payment_status` with no stored match | none: kind unknown | passed unchanged, **not** treated as a verified receipt |
-| Reconciliation row whose `provider_transaction_id` differs from its `checkout_request_id` | none: kind unknown | passed unchanged |
+| `unsupported_reference` | the reference is proven to be a `CheckoutRequestID` (marked `CheckoutRequestReference`) | "A Transaction Status request was not sent: a CheckoutRequestID is not a supported Transaction Status identifier; the payment outcome is unknown." |
+| `unverified_reference` | anything else: an unknown kind, a receipt-shaped string, a callback receipt, or a marked value whose type was lost | "A Transaction Status request was not sent: the reference is not a verified, provider-supported Transaction Status identifier; the payment outcome is unknown." |
 
-Both `RealDarajaClient` and `MockDarajaClient` refuse a marked reference before anything is sent: no OAuth token, no Transaction Status request, and **no substitute STK Push Query**. The answer is:
-- `status` `unsupported_reference`, `result_code` `""`;
-- `error_category` `validation_error`, because the reference is wrong, not the provider;
-- the fixed description "A Transaction Status request was not sent: a CheckoutRequestID is not a supported Transaction Status identifier; the payment outcome is unknown."
+A refused value is never echoed as `provider_transaction_id` or `provider_reference`. `checkout_request_id` is echoed only for `unsupported_reference`.
 
-Legacy reconciliation reports it as `provider_status_unknown` with `provider_evidence` `not_queried`. It is never a payment failure and never completion. Other providers (the Airtel mock) ignore the marker.
+**Typed provenance** (`app.payments.references`): `TransactionService` classifies each reference as a `ReferenceClassification`. Provenance and verification are separate fields:
 
-**Compatibility:**
-- **Changed:** the `check_transaction_status` MCP tool, a `check_payment_status` reference that matches a stored transaction, and every legacy Daraja reconciliation finding now report `unsupported_reference` or `not_queried` instead of sending a request whose answer could only be `query_accepted`, `request_rejected` or `unavailable`.
-- **Unchanged:** response shapes, `finding_type`, the summary counters, policy refusals, audit events (they record the new status) and operator authorization (admin).
+| Call site | `reference_kind` | `reference_provenance` | Result |
+|---|---|---|---|
+| Value equal to a stored legacy transaction's `checkout_request_id` (both MCP status tools) | `checkout_request_id` | `legacy_transaction` | `unsupported_reference` |
+| MCP `check_transaction_status`, no legacy row | `checkout_request_id` | `declared_checkout_request_id` | `unsupported_reference` |
+| MCP `check_payment_status`, no legacy row (including a governed `CheckoutRequestID` or a receipt) | `unknown` | `caller_supplied` | `unverified_reference` |
+| Legacy reconciliation, the row's own `checkout_request_id` | (marked) | — | `unsupported_reference` |
+| Legacy reconciliation, a stored `provider_transaction_id` of unknown kind | (unmarked) | — | `unverified_reference` |
+
+`reference_verification` is always `unverified`. There is no constructor, enum member or function that produces another state, and the clients never consult a classification.
+
+`account_scope` (environment and shortcode) is not persisted with any reference, so it is always `None`.
+
+The governed ownership registry is **not** consulted. It cannot establish provider authentication, and answering differently for a governed payment would reveal another issuer's payment to any caller. A governed `CheckoutRequestID` is therefore refused exactly like an unknown value.
+
+Legacy reconciliation reports either refusal as `provider_status_unknown`, with `provider_evidence` `not_queried`. Other providers (the Airtel mock) are unchanged.
+
+**Compatibility (deliberate; approved for #45):**
+- **Changed:** Daraja `check_payment_status` is unavailable for every current reference. A stored `CheckoutRequestID` gives `unsupported_reference`; any other value gives `unverified_reference` instead of a `query_accepted` acknowledgement. Mock mode refuses identically. A refused response no longer carries `provider_transaction_id` or `provider_reference`.
+- **Added (optional fields):** `reference_kind`, `reference_provenance` and `reference_verification`, in the status tools' `data` and in the `transaction_status_checked` audit event.
+- **Unchanged:** the response shape otherwise, `allowed` (`true`: the policy allowed the check and the adapter declined it), `finding_type`, the summary counters, policy refusals, operator authorization (admin) and STK Push Query.
 
 ## 6. Result-intake design (provisional; not implemented)
 

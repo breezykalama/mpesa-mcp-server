@@ -28,18 +28,21 @@ def build_service() -> tuple[
     return service, repository, audit_logger
 
 
-def test_status_check_succeeds() -> None:
+def test_status_check_is_refused_without_a_payment_outcome() -> None:
     service, _repository, _audit_logger = build_service()
 
     response = service.check_transaction_status("ws_CO_123")
 
-    assert response.status == "query_accepted"  # an acknowledgement, never a payment outcome
+    # Default-deny (issue #45): an unproven reference is refused; the outcome is unknown.
+    assert response.status == "unverified_reference"
     assert response.allowed is True
-    assert response.checkout_request_id == "ws_CO_123"
+    assert response.checkout_request_id is None
     assert response.provider == "daraja"
     assert response.rail == "mpesa"
-    assert response.provider_transaction_id == "ws_CO_123"
-    assert response.result_code == "0"
+    assert response.provider_transaction_id is None
+    assert response.result_code == ""
+    assert response.reference_kind == "unknown"
+    assert response.reference_verification == "unverified"
 
 
 def test_missing_checkout_request_id_blocked() -> None:
@@ -59,7 +62,7 @@ def test_read_only_policy_allows_status_check() -> None:
     response = service.check_transaction_status("ws_CO_456")
 
     assert response.allowed is True
-    assert response.status == "query_accepted"
+    assert response.status == "unverified_reference"
 
 
 def test_local_transaction_is_included_if_found() -> None:
@@ -90,7 +93,7 @@ def test_audit_log_written() -> None:
     event = audit_logger.events[0]
     assert event.event_type == "transaction_status_checked"
     assert event.payload["checkout_request_id"] == "ws_CO_999"
-    assert event.payload["status"] == "query_accepted"
+    assert event.payload["status"] == "unverified_reference"
 
 
 def test_status_check_works_through_airtel_mock() -> None:

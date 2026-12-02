@@ -188,7 +188,7 @@ def test_redirect_to_production_host_is_not_followed() -> None:
         ),
     )
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "unavailable"
     assert [request.url.host for request in requests] == ["sandbox.safaricom.co.ke"]
