@@ -16,7 +16,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from app.config import get_settings
-from sqlalchemy import Connection
+from sqlalchemy import Connection, text
 from sqlalchemy.engine import make_url
 from tests.integration.postgres_target import (
     LOOPBACK_HOSTS,
@@ -34,6 +34,7 @@ def alembic_config(
     monkeypatch: pytest.MonkeyPatch,
     *,
     connection: Connection | None = None,
+    discard_dispatch_account_scope: bool = False,
 ) -> Config:
     """Return an Alembic config for in-process migrations.
 
@@ -70,6 +71,11 @@ def alembic_config(
     config.set_main_option("sqlalchemy.url", database_url)
     if connection is not None:
         config.attributes["connection"] = connection
+    if discard_dispatch_account_scope:
+        # Migration 0021 refuses a downgrade that would destroy recorded account scopes
+        # unless the caller opts in. Only disposable-database resets and migration tests
+        # do, and PostgreSQL targets reach here only after the target guard verified them.
+        config.attributes["discard_dispatch_account_scope"] = True
     return config
 
 
@@ -82,9 +88,44 @@ def reset_disposable_schema(database_url: str, monkeypatch: pytest.MonkeyPatch) 
     """
 
     with verified_connection(database_url) as connection:
-        config = alembic_config(database_url, monkeypatch, connection=connection)
+        config = alembic_config(
+            database_url, monkeypatch, connection=connection, discard_dispatch_account_scope=True
+        )
         command.downgrade(config, "base")
         command.upgrade(config, "head")
+
+
+CURRENT_DISPATCH_COLUMNS = (
+    ("account_scope_version", "SMALLINT"),
+    ("account_provider", "VARCHAR(64)"),
+    ("account_rail", "VARCHAR(64)"),
+    ("account_environment", "VARCHAR(16)"),
+    ("account_integration_id", "VARCHAR(64)"),
+    ("account_collection_id", "VARCHAR(64)"),
+    ("account_transaction_type", "VARCHAR(64)"),
+    ("account_scope_hash", "VARCHAR(64)"),
+)
+
+
+def add_current_dispatch_columns(connection: Connection) -> None:
+    """Let today's code write dispatches into a schema older than migration 0021.
+
+    Scaffolding for the migration tests of 0017-0020 only, which create governed
+    dispatches through the current application while the database is at an earlier
+    revision. The columns are plain and nullable, exactly as the current ORM model maps
+    them; the rules those older migrations enforce never read them, and every such test
+    restores a fresh head afterwards. ``connection`` must come from
+    ``verified_connection``.
+    """
+
+    for name, column_type in CURRENT_DISPATCH_COLUMNS:
+        connection.execute(
+            text(
+                f"ALTER TABLE payment_dispatch_operations ADD COLUMN IF NOT EXISTS {name}"
+                f" {column_type}"
+            )
+        )
+    connection.commit()
 
 
 def disposable_postgres_url() -> str:

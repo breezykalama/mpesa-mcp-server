@@ -10,10 +10,12 @@ from typing import Any
 import pytest
 from app.payments.account_scope import (
     SCOPE_VERSION,
+    STORED_SCOPE_COLUMNS,
     AccountScopeIntegrityError,
     AccountScopeMismatchError,
     IntegrationAccountScope,
     is_account_scope,
+    stored_account_scope,
 )
 
 FIELDS: dict[str, Any] = {
@@ -155,3 +157,36 @@ def test_mismatch_error_is_fixed_text_with_a_category() -> None:
     error = AccountScopeMismatchError()
     assert error.error_category == "integration_account_mismatch"
     assert "SYN" not in str(error)
+
+
+def _row(scope: IntegrationAccountScope | None = None, **overrides: Any) -> Any:
+    from types import SimpleNamespace
+
+    values: dict[str, Any] = dict.fromkeys(STORED_SCOPE_COLUMNS)
+    if scope is not None:
+        values.update(
+            account_scope_version=scope.scope_version,
+            account_provider=scope.provider,
+            account_rail=scope.rail,
+            account_environment=scope.environment,
+            account_integration_id=scope.integration_account,
+            account_collection_id=scope.collection_account,
+            account_transaction_type=scope.transaction_type,
+            account_scope_hash=scope.scope_hash,
+        )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_a_row_without_a_scope_is_unknown_never_inferred() -> None:
+    assert stored_account_scope(_row()) is None
+
+
+def test_a_stored_scope_is_rebuilt_and_verified() -> None:
+    scope = _scope()
+    assert stored_account_scope(_row(scope)) == scope
+    for name in STORED_SCOPE_COLUMNS:  # partial: never treated as unknown, never repaired
+        with pytest.raises(AccountScopeIntegrityError):
+            stored_account_scope(_row(scope, **{name: None}))
+    with pytest.raises(AccountScopeIntegrityError):
+        stored_account_scope(_row(scope, account_integration_id="SYN-FORGED"))

@@ -153,6 +153,45 @@ class IntegrationAccountScope:
         return scope
 
 
+STORED_SCOPE_COLUMNS = (
+    "account_scope_version",
+    "account_provider",
+    "account_rail",
+    "account_environment",
+    "account_integration_id",
+    "account_collection_id",
+    "account_transaction_type",
+    "account_scope_hash",
+)
+"""The ``payment_dispatch_operations`` columns that hold a scope (migration 0021)."""
+
+
+def stored_account_scope(row: object) -> IntegrationAccountScope | None:
+    """The scope stored on a dispatch row, or ``None`` when it has none (unknown).
+
+    A row from before migration 0021 has every scope column NULL: its account is
+    unknown and is never inferred from current configuration. A partial or
+    inconsistent stored scope raises ``AccountScopeIntegrityError``; it is never
+    repaired or treated as unknown.
+    """
+
+    values = {name: getattr(row, name, None) for name in STORED_SCOPE_COLUMNS}
+    if all(value is None for value in values.values()):
+        return None
+    if any(value is None for value in values.values()):
+        raise AccountScopeIntegrityError("Stored account scope is incomplete.")
+    return IntegrationAccountScope.from_persisted(
+        scope_version=values["account_scope_version"],  # type: ignore[arg-type]
+        provider=values["account_provider"],  # type: ignore[arg-type]
+        rail=values["account_rail"],  # type: ignore[arg-type]
+        environment=values["account_environment"],  # type: ignore[arg-type]
+        integration_account=values["account_integration_id"],  # type: ignore[arg-type]
+        collection_account=values["account_collection_id"],  # type: ignore[arg-type]
+        transaction_type=values["account_transaction_type"],  # type: ignore[arg-type]
+        scope_hash=values["account_scope_hash"],  # type: ignore[arg-type]
+    )
+
+
 def _hash(canonical: str) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -170,5 +209,7 @@ __all__ = [
     "AccountScopeMismatchError",
     "IntegrationAccountScope",
     "ScopeEnvironment",
+    "STORED_SCOPE_COLUMNS",
     "is_account_scope",
+    "stored_account_scope",
 ]

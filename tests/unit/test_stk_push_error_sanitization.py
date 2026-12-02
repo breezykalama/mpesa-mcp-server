@@ -22,6 +22,7 @@ from app.config import Settings
 from app.daraja.client import DarajaProviderError, RealDarajaClient
 from app.payments.payment_submission import PaymentSubmissionService
 from app.payments.providers import DarajaPaymentProvider
+from tests.account_scope_fixtures import TEST_ACCOUNT_SCOPE
 
 MARKER = "SECRET-MARKER-10.0.0.7:8443-token=abc"
 OAUTH_PATH = "/oauth/v1/generate"
@@ -273,9 +274,14 @@ def test_governed_submission_classifies_by_category_only_and_stays_uncertain(
         description="Sanitization",
     )
 
-    outcome = PaymentSubmissionService._call_provider(service, intent)  # type: ignore[arg-type]
+    outcome = PaymentSubmissionService._call_provider(
+        service,  # type: ignore[arg-type]
+        intent,  # type: ignore[arg-type]
+        TEST_ACCOUNT_SCOPE,
+    )
 
     assert len(calls) == 1
+    assert calls[0]["account_scope"] == TEST_ACCOUNT_SCOPE  # type: ignore[index]
     assert outcome.status == "uncertain"
     assert outcome.failure_classification == classification
     assert outcome.uncertainty_reason == reason

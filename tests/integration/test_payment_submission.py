@@ -1349,6 +1349,9 @@ def _adapter_returning(response: PaymentInitiationResponse) -> Any:
     class Adapter:
         calls = 0
 
+        def integration_account_scope(self) -> IntegrationAccountScope:
+            return TEST_ACCOUNT_SCOPE
+
         def initiate_payment(self, **_kwargs: object) -> PaymentInitiationResponse:
             Adapter.calls += 1
             return response
@@ -1574,12 +1577,18 @@ def test_dispatch_operations_enforce_their_state_machine_under_direct_sql(
         "INSERT INTO payment_dispatch_operations (operation_id, preparation_id, intent_key,"
         " approval_id, payload_hash, claim_id, attempt_id, submission_key, status,"
         " executor_worker, requested_by_issuer, requested_by_subject,"
-        " requested_by_authentication_method, requested_by_principal_type, reserved_at)"
+        " requested_by_authentication_method, requested_by_principal_type, reserved_at,"
+        " account_scope_version, account_provider, account_rail, account_environment,"
+        " account_integration_id, account_collection_id, account_transaction_type,"
+        " account_scope_hash)"
         " SELECT :op, preparation_id, :key, approval_id, payload_hash, claim_id,"
         " attempt_id, :submission, :status, :worker, 'issuer', 'subject', 'oidc_jwks',"
-        " 'application', clock_timestamp() FROM payment_execution_preparations"
-        " WHERE preparation_id = :prep"
+        " 'application', clock_timestamp(), :version, :provider, :rail, :environment,"
+        " :integration, :collection, :transaction_type, :scope_hash"
+        " FROM payment_execution_preparations WHERE preparation_id = :prep"
     )
+    # Since migration 0021 a reservation must carry a complete account scope, so these
+    # direct inserts supply a valid one and still exercise exactly the 0015 rules.
     base = {
         "op": str(uuid4()),
         "key": done.intent.intent_key,
@@ -1587,6 +1596,14 @@ def test_dispatch_operations_enforce_their_state_machine_under_direct_sql(
         "status": "reserved",
         "worker": WORKER,
         "prep": done.preparation_id,
+        "version": TEST_ACCOUNT_SCOPE.scope_version,
+        "provider": TEST_ACCOUNT_SCOPE.provider,
+        "rail": TEST_ACCOUNT_SCOPE.rail,
+        "environment": TEST_ACCOUNT_SCOPE.environment,
+        "integration": TEST_ACCOUNT_SCOPE.integration_account,
+        "collection": TEST_ACCOUNT_SCOPE.collection_account,
+        "transaction_type": TEST_ACCOUNT_SCOPE.transaction_type,
+        "scope_hash": TEST_ACCOUNT_SCOPE.scope_hash,
     }
     _expect_sqlstate(engine, UNIQUE_VIOLATION, insert, **base)
 

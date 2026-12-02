@@ -49,10 +49,16 @@ from app.approvals.postgres_repository import (
     _verify_payload_integrity,
 )
 from app.infrastructure.health import InfrastructureUnavailableError
+from app.payments.account_scope import (
+    AccountScopeIntegrityError,
+    IntegrationAccountScope,
+    stored_account_scope,
+)
 from app.payments.execution_claims import claim_token_hash
 from app.storage.database import SessionFactory
 from app.storage.models import (
     ApprovalRequestModel,
+    PaymentDispatchOperationModel,
     PaymentExecutionAttemptModel,
     PaymentExecutionClaimModel,
     PaymentExecutionEvidenceModel,
@@ -153,6 +159,14 @@ class QueryTargetMismatchError(ExecutionEvidenceError):
 
 class InvalidEvidenceError(ExecutionEvidenceError):
     """Raised when evidence fields are missing, malformed or out of bounds."""
+
+
+@dataclass(frozen=True)
+class DispatchAccountScope:
+    """Whether an attempt was dispatched, and the account its dispatch is bound to."""
+
+    dispatched: bool
+    scope: IntegrationAccountScope | None
 
 
 class ExecutionAttemptRecord(BaseModel):
@@ -520,6 +534,30 @@ class PostgresExecutionEvidenceRepository:
                 return None if model is None else _to_attempt_record(model)
         except SQLAlchemyError as exc:
             raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
+
+    def dispatch_account_scope(self, attempt_id: str) -> DispatchAccountScope:
+        """The account scope of the attempt's governed dispatch, if it was dispatched.
+
+        ``dispatched`` is false when the attempt has no dispatch operation. A dispatch
+        from before migration 0021, or one whose stored scope is not valid, has
+        ``scope=None``: its account is unknown and is never inferred.
+        """
+
+        try:
+            with self._session_factory() as session:
+                model = session.scalars(
+                    select(PaymentDispatchOperationModel).where(
+                        PaymentDispatchOperationModel.attempt_id == attempt_id
+                    )
+                ).one_or_none()
+        except SQLAlchemyError as exc:
+            raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
+        if model is None:
+            return DispatchAccountScope(dispatched=False, scope=None)
+        try:
+            return DispatchAccountScope(dispatched=True, scope=stored_account_scope(model))
+        except AccountScopeIntegrityError:
+            return DispatchAccountScope(dispatched=True, scope=None)
 
     def list_evidence(self, claim_id: str) -> tuple[ExecutionEvidenceRecord, ...]:
         """Return the claim's evidence in recording order (``sequence``)."""

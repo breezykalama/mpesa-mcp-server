@@ -27,7 +27,11 @@ from app.storage.repositories import (
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
-from tests.integration.postgres_support import alembic_config, reset_disposable_schema
+from tests.integration.postgres_support import (
+    add_current_dispatch_columns,
+    alembic_config,
+    reset_disposable_schema,
+)
 from tests.integration.postgres_target import verified_connection
 from tests.integration.test_execution_handoff import (
     FakeDaraja,
@@ -425,8 +429,15 @@ def at_previous_revision(
 
     def migrate(target: str, *, down: bool = False) -> None:
         with verified_connection(postgres_url) as connection:
-            config = alembic_config(postgres_url, monkeypatch, connection=connection)
+            config = alembic_config(
+                postgres_url,
+                monkeypatch,
+                connection=connection,
+                discard_dispatch_account_scope=True,
+            )
             (command.downgrade if down else command.upgrade)(config, target)
+            if down:
+                add_current_dispatch_columns(connection)
 
     migrate(PREVIOUS, down=True)
     try:
@@ -751,9 +762,15 @@ def at_ownership_revision(
 
     def migrate(target: str) -> None:
         with verified_connection(postgres_url) as connection:
-            config = alembic_config(postgres_url, monkeypatch, connection=connection)
+            config = alembic_config(
+                postgres_url,
+                monkeypatch,
+                connection=connection,
+                discard_dispatch_account_scope=True,
+            )
             if target == OWNERSHIP:
                 command.downgrade(config, target)
+                add_current_dispatch_columns(connection)
             else:
                 command.upgrade(config, target)
 

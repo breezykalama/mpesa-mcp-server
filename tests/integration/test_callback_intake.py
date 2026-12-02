@@ -48,7 +48,11 @@ from tests.identity_fixtures import (
     static_token_identity,
     verified_human,
 )
-from tests.integration.postgres_support import alembic_config, reset_disposable_schema
+from tests.integration.postgres_support import (
+    add_current_dispatch_columns,
+    alembic_config,
+    reset_disposable_schema,
+)
 from tests.integration.postgres_target import verified_connection
 from tests.integration.test_execution_handoff import (
     AUTHENTICATOR,
@@ -1241,9 +1245,15 @@ def at_lenient_revision(postgres_url: str, monkeypatch: pytest.MonkeyPatch) -> I
 
     def migrate(target: str) -> None:
         with verified_connection(postgres_url) as connection:
-            config = alembic_config(postgres_url, monkeypatch, connection=connection)
+            config = alembic_config(
+                postgres_url,
+                monkeypatch,
+                connection=connection,
+                discard_dispatch_account_scope=True,
+            )
             if target == BEFORE_STRICT:
                 command.downgrade(config, target)
+                add_current_dispatch_columns(connection)
             else:
                 command.upgrade(config, target)
 
