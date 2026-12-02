@@ -14,6 +14,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -646,7 +647,8 @@ class PaymentDispatchOperationModel(Base):
     before the provider call) -> ``acknowledged`` / ``provider_rejected`` / ``uncertain``;
     or ``reserved`` -> ``refused`` (nothing sent). Unique per preparation, intent, claim,
     attempt and submission key. Migration ``0015_payment_dispatch_operations`` adds the
-    PostgreSQL guard triggers that enforce the lifecycle and bindings.
+    PostgreSQL guard triggers that enforce the lifecycle and bindings; migration
+    ``0021_bind_dispatch_account_scope`` adds the immutable account scope.
     """
 
     __tablename__ = "payment_dispatch_operations"
@@ -703,6 +705,16 @@ class PaymentDispatchOperationModel(Base):
     merchant_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     response_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     failure_classification: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # E3.6b.3a (migration 0021): the provider account this reservation is bound to.
+    # All NULL only for rows from before 0021 (account unknown); immutable once set.
+    account_scope_version: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    account_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    account_rail: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    account_environment: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    account_integration_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    account_collection_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    account_transaction_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    account_scope_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class PaymentIntentAdmissionModel(Base):

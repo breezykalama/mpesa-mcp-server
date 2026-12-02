@@ -52,10 +52,7 @@ def test_reconciliation_detects_stale_pending_transaction() -> None:
     summary = service.run_reconciliation()
 
     assert summary.stale_pending_transaction == 1
-    assert any(
-        finding.finding_type == "stale_pending_transaction"
-        for finding in summary.findings
-    )
+    assert any(finding.finding_type == "stale_pending_transaction" for finding in summary.findings)
 
 
 def test_reconciliation_detects_unknown_provider_state() -> None:
@@ -80,6 +77,9 @@ class FakePaymentProvider:
         self._statuses = statuses
         self.calls: list[str] = []
 
+    def integration_account_scope(self) -> None:
+        return None
+
     def initiate_payment(
         self,
         *,
@@ -87,6 +87,7 @@ class FakePaymentProvider:
         amount: int,
         account_reference: str,
         description: str,
+        account_scope: object = None,
     ) -> PaymentInitiationResponse:
         raise AssertionError("Reconciliation must not initiate payments.")
 

@@ -33,12 +33,17 @@ class ForbiddenDarajaClient:
     def __init__(self) -> None:
         self.stk_push_calls = 0
 
+    def integration_account_scope(self) -> None:
+        return None
+
     def initiate_stk_push(
         self,
         phone_number: str,
         amount: int,
         account_reference: str,
         description: str,
+        *,
+        account_scope: object = None,
     ) -> StkPushResponse:
         self.stk_push_calls += 1
         raise AssertionError("unexpected provider submission")

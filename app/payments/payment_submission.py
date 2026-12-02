@@ -42,6 +42,19 @@ Safety rules:
   treated as a failure, and nothing is retried.
 * No result establishes completion, settlement or safe resubmission. Claims are never
   released, taken over or reassigned. Nothing is scheduled or retried.
+* Since E3.6b.3a every reservation is bound to the adapter's ``IntegrationAccountScope``
+  (the provider account the payment is sent through), read before reserving and stored
+  with the reservation; migration 0021 makes it immutable. Without a scope, or with one
+  for another provider or rail than the attempt's, nothing is reserved. The scope gates
+  only reserving and continuing a ``reserved`` operation: an authorized replay of one
+  that crossed the boundary (or was refused) reports its durable state whatever account
+  the adapter reports now, and calls nothing. Before the
+  boundary the adapter's current scope must equal the reserved one, or nothing is
+  written or sent; a reservation can then continue only with its own submission key and
+  the same account. The reserved scope is passed to the adapter, which refuses before
+  any provider contact if its request would use another account; past the boundary that
+  refusal is recorded as ``uncertain`` and never resent. Account identifiers are never
+  logged or put in a refusal reason.
 * Nothing in the application container, HTTP routes or MCP tools builds or calls this
   service, and the production ``APPROVAL_PERSISTENCE`` gate is unchanged.
 """
@@ -79,6 +92,11 @@ from app.daraja.client import (
     stk_push_response_code,
 )
 from app.infrastructure.health import InfrastructureUnavailableError
+from app.payments.account_scope import (
+    AccountScopeMismatchError,
+    IntegrationAccountScope,
+    stored_account_scope,
+)
 from app.payments.execution_claims import (
     EXECUTABLE_PAYMENT_ACTIONS,
     MAX_WORKER_ID_LENGTH,
@@ -142,6 +160,9 @@ SubmissionStatus = Literal[
     "payload_integrity_failure",
     "intent_not_resolvable",
     "attempt_has_prior_evidence",
+    "integration_account_unavailable",
+    "integration_account_inconsistent",
+    "integration_account_mismatch",
     "storage_unavailable",
 ]
 
@@ -163,14 +184,25 @@ REASONS: dict[str, str] = {
     "payload_integrity_failure": "Approved payment payload failed its integrity check.",
     "intent_not_resolvable": "Approved payload does not describe exactly one payment intent.",
     "attempt_has_prior_evidence": "Execution attempt already has evidence; it is never resent.",
+    "integration_account_unavailable": "The payment provider reports no account scope; "
+    "nothing was reserved or sent.",
+    "integration_account_inconsistent": "The provider account scope is not for this "
+    "payment's provider and rail; nothing was reserved or sent.",
+    "integration_account_mismatch": "The provider account differs from the account this "
+    "dispatch was reserved for; nothing was sent.",
     "storage_unavailable": "Execution storage is unavailable; nothing was sent by this call.",
 }
 
 
 class DispatchOperationRecord(BaseModel):
-    """Read-only view of a dispatch operation. Never includes the claim token."""
+    """Read-only view of a dispatch operation. Never includes the claim token.
 
-    model_config = ConfigDict(frozen=True)
+    ``account_scope`` is the provider account the reservation is bound to, or ``None``
+    for a reservation from before migration 0021, whose account is unknown and is never
+    inferred from current configuration.
+    """
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     operation_id: str
     preparation_id: str
@@ -195,6 +227,7 @@ class DispatchOperationRecord(BaseModel):
     merchant_request_id: str | None
     response_code: str | None
     failure_classification: str | None
+    account_scope: IntegrationAccountScope | None = None
 
 
 @dataclass(frozen=True)
@@ -224,6 +257,14 @@ class SubmissionResult:
 class _Context:
     preparation: PaymentExecutionPreparationModel
     intent: PaymentIntent
+    attempt_provider: str
+    attempt_rail: str
+
+
+@dataclass(frozen=True)
+class _Started:
+    context: _Context
+    account_scope: IntegrationAccountScope
 
 
 @dataclass(frozen=True)
@@ -305,12 +346,17 @@ class PaymentSubmissionService:
             return _result("invalid_submission_key")
         if not isinstance(claim_token, str):
             return _result("claim_token_invalid")
+        # The account the adapter will send through. Reading it never contacts the
+        # provider. It is required only to reserve or to continue a ``reserved``
+        # operation (``_reserve``), never to report one that already crossed the
+        # boundary: that is replayed from its durable record whatever the adapter reports.
+        account_scope = self._adapter_scope()
 
         try:
             with self._session_factory() as session, session.begin():
                 _begin_locked_transaction(session)
                 operation = self._reserve(
-                    session, preparation_id, claim_token, submission_key, principal
+                    session, preparation_id, claim_token, submission_key, principal, account_scope
                 )
         except _Stop as stop:
             return stop.result
@@ -348,6 +394,7 @@ class PaymentSubmissionService:
         claim_token: str,
         submission_key: str,
         principal: ExecutionPrincipal,
+        account_scope: IntegrationAccountScope | None,
     ) -> DispatchOperationRecord:
         try:
             context = self._validate(session, preparation_id, claim_token)
@@ -365,7 +412,24 @@ class PaymentSubmissionService:
                         may_have_occurred=existing.status in CROSSED_BOUNDARY,
                     )
                 )
+            if existing.status != "reserved":
+                # Crossed the boundary (or refused): replayed from the durable record,
+                # whatever account the adapter reports now. Nothing is sent.
+                return record
+            if account_scope is None:
+                raise _Stop(_result("integration_account_unavailable", operation=record))
+            if record.account_scope != account_scope:
+                # Never replaced: only the reserved account may continue it.
+                raise _Stop(_result("integration_account_mismatch", operation=record))
             return record
+        if account_scope is None:
+            raise _Stop(_result("integration_account_unavailable"))
+        if (account_scope.provider, account_scope.rail) != (
+            context.attempt_provider,
+            context.attempt_rail,
+        ):
+            # Never corrected silently: the adapter is not for this payment's provider.
+            raise _Stop(_result("integration_account_inconsistent"))
         if _has_evidence(session, context.preparation.attempt_id):
             raise _Stop(_result("attempt_has_prior_evidence"))
         return _insert_operation(
@@ -374,6 +438,7 @@ class PaymentSubmissionService:
             submission_key=submission_key,
             executor_worker=self._worker_id,
             principal=principal,
+            account_scope=account_scope,
         )
 
     def _dispatch(
@@ -393,7 +458,7 @@ class PaymentSubmissionService:
             return started
 
         # Boundary committed; no transaction is open and no lock is held from here.
-        outcome = self._call_provider(started.intent)
+        outcome = self._call_provider(started.context.intent, started.account_scope)
         try:
             with self._session_factory() as session, session.begin():
                 _begin_locked_transaction(session)
@@ -401,7 +466,7 @@ class PaymentSubmissionService:
                     session,
                     self._attempts,
                     operation_id=operation_id,
-                    attempt_id=started.preparation.attempt_id,
+                    attempt_id=started.context.preparation.attempt_id,
                     claim_token=claim_token,
                     outcome=outcome,
                 )
@@ -432,7 +497,7 @@ class PaymentSubmissionService:
 
     def _cross_boundary(
         self, session: Session, preparation_id: str, operation_id: str, claim_token: str
-    ) -> _Context | SubmissionResult:
+    ) -> _Started | SubmissionResult:
         refusal: _Invalid | None = None
         try:
             context = self._validate(session, preparation_id, claim_token)
@@ -456,14 +521,30 @@ class PaymentSubmissionService:
                 "refused_before_dispatch", operation=_to_record(_reload(session, operation))
             )
 
+        # The adapter's account now, under the operation lock, must be the reserved one.
+        # A reservation without a scope (from before migration 0021) never crosses.
+        reserved = _to_record(operation)
+        current = self._adapter_scope()
+        if current is None and reserved.account_scope is not None:
+            raise _Stop(_result("integration_account_unavailable", operation=reserved))
+        if current is None or reserved.account_scope is None or current != reserved.account_scope:
+            raise _Stop(_result("integration_account_mismatch", operation=reserved))
+
         evidence = self._attempts.record_submission_started_within(
             session, operation.attempt_id, claim_token=claim_token
         )
         _mark_dispatch_started(session, operation, evidence.evidence.evidence_id)
-        return context
+        return _Started(context=context, account_scope=reserved.account_scope)
 
-    def _call_provider(self, intent: PaymentIntent) -> _ProviderOutcome:
-        """Call the provider exactly once and classify what happened (never raises)."""
+    def _call_provider(
+        self, intent: PaymentIntent, account_scope: IntegrationAccountScope
+    ) -> _ProviderOutcome:
+        """Call the provider exactly once and classify what happened (never raises).
+
+        The reserved account scope goes with the request; the adapter refuses before any
+        provider contact if it would send through another account. That refusal is
+        still past the boundary, so it is recorded as uncertain and never resent.
+        """
 
         try:
             response = self._provider.initiate_payment(
@@ -471,7 +552,10 @@ class PaymentSubmissionService:
                 amount=intent.amount,
                 account_reference=intent.account_reference,
                 description=intent.description,
+                account_scope=account_scope,
             )
+        except AccountScopeMismatchError:
+            return _uncertain("integration_account_mismatch", "unexpected_error")
         except CircuitBreakerOpenError:
             return _uncertain("circuit_breaker_open", "connection_error")
         except DarajaProviderError as exc:
@@ -485,6 +569,16 @@ class PaymentSubmissionService:
         return _classify_response(response)
 
     # --- Validation and authority -------------------------------------------------------
+
+    def _adapter_scope(self) -> IntegrationAccountScope | None:
+        """The adapter's account scope if it is a genuine scope; otherwise ``None``."""
+
+        try:
+            report = getattr(self._provider, "integration_account_scope", None)
+            scope = report() if callable(report) else None
+        except Exception:  # noqa: BLE001 - an adapter that cannot say has no scope
+            return None
+        return scope if isinstance(scope, IntegrationAccountScope) else None
 
     def _authorize(self, executor: object) -> ExecutionPrincipal | None:
         # Only an identity minted (and still verified) by this service's authenticator
@@ -552,7 +646,12 @@ class PaymentSubmissionService:
             preparation.payload_hash,
         ):
             raise _Invalid("preparation_binding_invalid", terminal=True)
-        return _Context(preparation=preparation, intent=intent)
+        return _Context(
+            preparation=preparation,
+            intent=intent,
+            attempt_provider=attempt.provider,
+            attempt_rail=attempt.rail,
+        )
 
 
 # --- Persistence helpers ----------------------------------------------------------------
@@ -565,6 +664,7 @@ def _insert_operation(
     submission_key: str,
     executor_worker: str,
     principal: ExecutionPrincipal,
+    account_scope: IntegrationAccountScope,
 ) -> DispatchOperationRecord:
     operation_id = str(uuid4())
     session.add(
@@ -584,6 +684,14 @@ def _insert_operation(
             requested_by_authentication_method=EXECUTION_AUTHENTICATION_METHOD,
             requested_by_principal_type=EXECUTION_PRINCIPAL_TYPE,
             reserved_at=func.clock_timestamp(),
+            account_scope_version=account_scope.scope_version,
+            account_provider=account_scope.provider,
+            account_rail=account_scope.rail,
+            account_environment=account_scope.environment,
+            account_integration_id=account_scope.integration_account,
+            account_collection_id=account_scope.collection_account,
+            account_transaction_type=account_scope.transaction_type,
+            account_scope_hash=account_scope.scope_hash,
         )
     )
     session.flush()
@@ -889,6 +997,7 @@ def _to_record(model: PaymentDispatchOperationModel) -> DispatchOperationRecord:
         merchant_request_id=model.merchant_request_id,
         response_code=model.response_code,
         failure_classification=model.failure_classification,
+        account_scope=stored_account_scope(model),
     )
 
 

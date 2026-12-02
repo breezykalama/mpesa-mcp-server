@@ -31,6 +31,7 @@ from app.config_validation import APPROVAL_PERSISTENCE_ISSUE, collect_config_iss
 from app.daraja.client import DarajaProviderError, StkPushResponse
 from app.infrastructure.health import InfrastructureUnavailableError
 from app.payments import execution_handoff, payment_submission
+from app.payments.account_scope import AccountScopeMismatchError, IntegrationAccountScope
 from app.payments.execution_handoff import ControlledExecutionHandoff, HandoffOutcome
 from app.payments.execution_orchestration import PaymentExecutionOrchestrator
 from app.payments.execution_preparation import PaymentExecutionPreparationService
@@ -45,6 +46,7 @@ from app.safety.policy import PaymentPolicy
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
+from tests.account_scope_fixtures import TEST_ACCOUNT_SCOPE
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, application_principal, verified_human
 from tests.unit.test_execution_identity import (
     EXECUTOR,
@@ -107,11 +109,28 @@ class FakeDaraja:
         self.behavior: Callable[[], StkPushResponse] = _accepted
         self.gate: threading.Event | None = None
         self._lock = threading.Lock()
+        self.account_scope: IntegrationAccountScope | None = TEST_ACCOUNT_SCOPE
+        """The account this fake reports and builds requests from (E3.6b.3a)."""
+        self.received_scopes: list[IntegrationAccountScope | None] = []
+
+    def integration_account_scope(self) -> IntegrationAccountScope | None:
+        return self.account_scope
 
     def initiate_stk_push(
-        self, phone_number: str, amount: int, account_reference: str, description: str
+        self,
+        phone_number: str,
+        amount: int,
+        account_reference: str,
+        description: str,
+        *,
+        account_scope: IntegrationAccountScope | None = None,
     ) -> StkPushResponse:
+        # Like the real client: a scoped request whose account differs from the one this
+        # client would use is refused before anything is "sent" (recorded).
+        if account_scope is not None and account_scope != self.account_scope:
+            raise AccountScopeMismatchError()
         with self._lock:
+            self.received_scopes.append(account_scope)
             self.calls.append((phone_number, amount, account_reference, description))
         if self.gate is not None:
             self.gate.wait(10)

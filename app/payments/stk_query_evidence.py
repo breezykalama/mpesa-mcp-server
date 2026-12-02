@@ -40,6 +40,7 @@ from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from app.daraja.stk_push_query import StkPushQueryResult, redact_provider_payload
+from app.payments.account_scope import IntegrationAccountScope
 from app.payments.execution_evidence import (
     STK_QUERY_RESULT_FIELDS,
     ExecutionAttemptNotFoundError,
@@ -107,6 +108,7 @@ class StkQueryEvidenceService:
         records = self._repository.list_evidence(claim_id)
         context = AttemptCorrelationContext.from_records(attempt, records)
         checkout = queryable_checkout_request_id(context, records)
+        self._require_dispatch_account(attempt.attempt_id)
 
         result = self._client.query_stk_push_status(checkout)
         evidence, correlated = classify_stk_query(result, context)
@@ -122,6 +124,31 @@ class StkQueryEvidenceService:
             created=outcome.created,
             correlated=correlated,
         )
+
+    def _require_dispatch_account(self, attempt_id: str) -> None:
+        """Refuse, before any query, to query a dispatch through another account (E3.6b.3a).
+
+        A governed dispatch's ``CheckoutRequestID`` was issued for the account the
+        dispatch is bound to. The query client must report exactly that account. A
+        dispatch with no recorded account (from before migration 0021) is never queried
+        through whatever account is configured now. Attempts that never had a dispatch
+        operation keep their existing behaviour.
+        """
+
+        lookup = self._repository.dispatch_account_scope(attempt_id)
+        if not lookup.dispatched:
+            return
+        report = getattr(self._client, "integration_account_scope", None)
+        current = report() if callable(report) else None
+        if (
+            lookup.scope is None
+            or not isinstance(current, IntegrationAccountScope)
+            or current != lookup.scope
+        ):
+            raise AttemptNotQueryableError(
+                "Attempt's dispatch account is unknown or differs from the query client's"
+                " account; no query was sent."
+            )
 
 
 def queryable_checkout_request_id(
