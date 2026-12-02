@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from alembic import command
-from alembic.config import Config
+from alembic.script import ScriptDirectory
 from app.config import get_settings
 from app.storage.models import Base, TransactionModel
 from app.storage.repositories import (
@@ -19,6 +20,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from tests.integration.postgres_support import alembic_config
 
 
 def build_repository() -> PostgresTransactionRepository:
@@ -224,19 +226,45 @@ def test_transaction_status_check_constraint_rejects_invalid_status() -> None:
             session.commit()
 
 
+def _application_logger_states() -> dict[str, bool]:
+    # Import modules whose loggers later log-capture tests rely on, so they exist here.
+    import app.payments.execution_handoff  # noqa: F401
+    import app.startup  # noqa: F401
+
+    return {
+        name: logging.getLogger(name).disabled
+        for name in list(logging.root.manager.loggerDict)
+        if name == "app" or name.startswith("app.")
+    }
+
+
 def test_alembic_migrations_apply_cleanly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database_path = tmp_path / "migration-test.sqlite"
-    monkeypatch.setenv("DATABASE_URL", f"sqlite+pysqlite:///{database_path}")
-    get_settings.cache_clear()
-    config = Config("alembic.ini")
+    # The shared test helper builds the config without alembic.ini, so alembic/env.py
+    # skips logging.config.fileConfig (which would disable existing loggers). It sets
+    # DATABASE_URL and clears the cached settings itself.
+    config = alembic_config(f"sqlite+pysqlite:///{database_path}", monkeypatch)
+    loggers = _application_logger_states()
+    assert loggers and not any(loggers.values())
 
     try:
         command.upgrade(config, "head")
     finally:
         get_settings.cache_clear()
+
+    # Running migrations must not reconfigure logging: no application logger is
+    # disabled, so later log-capture tests do not depend on test order (issue #31).
+    assert {name: logging.getLogger(name).disabled for name in loggers} == loggers
+    engine = create_engine(f"sqlite+pysqlite:///{database_path}")
+    try:
+        with engine.connect() as connection:
+            revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version")
+            assert revision.scalar_one() == ScriptDirectory.from_config(config).get_current_head()
+    finally:
+        engine.dispose()
 
 
 def test_postgres_repository_lists_by_status_and_date() -> None:
