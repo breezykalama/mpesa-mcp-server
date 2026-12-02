@@ -46,6 +46,17 @@ _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 STK_PUSH_ACCEPTED_CODE = "0"
 _NUMERIC_RESPONSE_CODE = re.compile(r"[0-9]+")
 
+# A Transaction Status ResponseCode is a short numeric code. A longer one is treated as a
+# malformed answer (outcome unknown) rather than echoed back as a rejection code.
+MAX_TRANSACTION_STATUS_CODE_DIGITS = 8
+TRANSACTION_STATUS_REJECTED_DESCRIPTION = (
+    "Daraja rejected the transaction status request; this is not a payment outcome."
+)
+TRANSACTION_STATUS_ACKNOWLEDGED_DESCRIPTION = (
+    "Daraja acknowledged the transaction status request; the payment outcome is not "
+    "known from this response."
+)
+
 
 def stk_push_response_code(value: object) -> str:
     """Return an STK Push ``ResponseCode`` as digits, or ``""`` when absent or malformed.
@@ -482,7 +493,11 @@ class RealDarajaClient:
             if isinstance(response_payload, dict)
             else ""
         )
-        if not isinstance(response_payload, dict) or response_code == "":
+        if (
+            not isinstance(response_payload, dict)
+            or response_code == ""
+            or len(response_code) > MAX_TRANSACTION_STATUS_CODE_DIGITS
+        ):
             self._circuit_breaker.record_failure()
             return self._unavailable_transaction_status(
                 checkout_request_id,
@@ -491,16 +506,14 @@ class RealDarajaClient:
             )
         self._circuit_breaker.record_success()
 
-        description = response_payload.get("ResponseDescription")
-        response_description = description if isinstance(description, str) else ""
+        # The provider's ResponseDescription is never returned, logged or stored: it is
+        # provider-controlled text, and the synchronous answer is not a payment outcome.
         if response_code != "0":
             return self._rejected_transaction_status(
                 checkout_request_id,
                 result_code=response_code,
-                description=response_description
-                or "Daraja rejected the transaction status request.",
+                description=TRANSACTION_STATUS_REJECTED_DESCRIPTION,
                 error_category="unknown_error",
-                raw_response=self._safe_raw_response(response_payload),
             )
 
         logger.info(
@@ -512,10 +525,9 @@ class RealDarajaClient:
             provider_transaction_id=checkout_request_id,
             provider_reference=checkout_request_id,
             result_code=response_code,
-            result_description=response_description,
+            result_description=TRANSACTION_STATUS_ACKNOWLEDGED_DESCRIPTION,
             status="query_accepted",
             error_category=None,
-            raw_response=self._safe_raw_response(response_payload),
         )
 
     def query_stk_push_status(self, checkout_request_id: str) -> StkPushQueryResult:
@@ -743,7 +755,6 @@ class RealDarajaClient:
         result_code: str,
         description: str,
         error_category: str,
-        raw_response: dict[str, object] | None = None,
     ) -> TransactionStatusResponse:
         logger.warning(
             "Daraja rejected the transaction status request.",
@@ -761,7 +772,6 @@ class RealDarajaClient:
             result_description=description,
             status="request_rejected",
             error_category=error_category,
-            raw_response=raw_response,
         )
 
     def _http_error_description(self, exc: httpx.HTTPStatusError) -> str:

@@ -228,7 +228,9 @@ def test_real_daraja_transaction_status_non_zero_response_is_request_rejection()
 
     assert response.status == "request_rejected"  # a request, not a payment, outcome
     assert response.result_code == "1"
-    assert response.result_description == "Request failed."
+    assert response.result_description == (
+        "Daraja rejected the transaction status request; this is not a payment outcome."
+    )
 
 
 def test_real_daraja_oauth_timeout_is_handled() -> None:

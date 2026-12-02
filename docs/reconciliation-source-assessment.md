@@ -50,7 +50,7 @@ This assessment establishes what financial evidence is available for reconciling
      - `request_rejected`: an explicit non-zero `ResponseCode`, or HTTP 4xx other than 408 and 429;
      - `unavailable`: timeouts, network or TLS failures, HTTP 5xx, 408, 429, redirects, an open circuit breaker, and invalid or malformed responses.
    - **Reconciliation findings:** these become `provider_status_unknown`, with `provider_evidence` set to `unavailable`, `request_rejected` or `acknowledgement_only`.
-   - **Fixed text:** descriptions no longer carry raw exception or provider error text.
+   - **Fixed text:** descriptions no longer carry raw exception or provider error text. The provider's `ResponseDescription` is never returned, logged or audited, even for an explicit rejection or an acknowledgement; only a numeric `ResponseCode` of at most 8 digits is kept as `result_code`, and anything else is treated as a malformed answer.
    - **Mock client:** `MockDarajaClient` returns `query_accepted` instead of claiming `completed`.
 2. **Wrong identifier sent to Transaction Status.**
    - `_transaction_status_payload` sends the `CheckoutRequestID` as `TransactionID`; the TODO is in the code.

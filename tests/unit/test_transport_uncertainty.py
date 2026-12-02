@@ -15,19 +15,28 @@ Every provider here is a fake transport; no real provider request is made.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 
 import httpx
 import pytest
+from app.audit.logger import InMemoryAuditLogger
 from app.bootstrap.container import AppContainer
 from app.callbacks.routes import get_app_container
 from app.config import Settings
 from app.daraja.client import MockDarajaClient, RealDarajaClient
 from app.main import app
-from app.mcp.tools import check_transaction_status_tool, run_reconciliation_tool
+from app.mcp.tools import (
+    check_payment_status_tool,
+    check_transaction_status_tool,
+    run_reconciliation_tool,
+)
+from app.observability.metrics import InMemoryMetricsRecorder
 from app.operator.routes import get_reconciliation_service
 from app.payments.providers import DarajaPaymentProvider
 from app.reconciliation.service import ReconciliationService
+from app.safety.policy import PaymentPolicy
+from app.services.transaction_service import TransactionService
 from app.storage.repositories import InMemoryTransactionRepository
 from fastapi.testclient import TestClient
 
@@ -393,3 +402,138 @@ def test_storage_failure_is_not_hidden() -> None:
 
     with pytest.raises(RuntimeError):
         service.run_reconciliation()
+
+
+# --- Provider-controlled response text never escapes ------------------------------------
+
+REJECTED_TEXT = "Daraja rejected the transaction status request; this is not a payment outcome."
+ACKNOWLEDGED_TEXT = (
+    "Daraja acknowledged the transaction status request; the payment outcome is not "
+    "known from this response."
+)
+
+
+def _described(code: object) -> Handler:
+    return _body(
+        json={
+            "ResponseCode": code,
+            "ResponseDescription": SECRET_DETAIL,
+            "errorMessage": SECRET_DETAIL,
+            "OriginatorConversationID": "AG_20261202_0001",
+        }
+    )
+
+
+def _transaction_service(handler: Handler) -> tuple[TransactionService, InMemoryAuditLogger]:
+    client, _ = _client(handler)
+    audit_logger = InMemoryAuditLogger()
+    service = TransactionService(
+        policy=PaymentPolicy(max_stk_amount=10_000),
+        payment_provider=DarajaPaymentProvider(client),
+        transaction_repository=InMemoryTransactionRepository(),
+        audit_logger=audit_logger,
+        metrics_recorder=InMemoryMetricsRecorder(),
+    )
+    return service, audit_logger
+
+
+@pytest.mark.parametrize("code", ["1", 1, "2001"])
+def test_rejection_uses_fixed_text_and_keeps_the_bounded_code(code: object) -> None:
+    client, recorder = _client(_described(code))
+
+    response = client.check_transaction_status("LKXXXX1234")
+
+    assert response.status == "request_rejected"
+    assert response.result_code == str(code)
+    assert response.result_description == REJECTED_TEXT
+    assert SECRET_DETAIL not in str(response.model_dump())
+    assert recorder.paths.count(STATUS_PATH) == 1
+
+
+def test_acknowledgement_uses_fixed_text() -> None:
+    client, _ = _client(_described("0"))
+
+    response = client.check_transaction_status("LKXXXX1234")
+
+    assert response.status == "query_accepted"
+    assert response.result_code == "0"
+    assert response.result_description == ACKNOWLEDGED_TEXT
+    assert SECRET_DETAIL not in str(response.model_dump())
+
+
+@pytest.mark.parametrize(
+    "code", ["9" * 9, "1" * 64, 10**20, "1 ", "-1", "1e3", "0x1", "１", "1\n2"]
+)
+def test_suspicious_response_code_is_unavailable_and_not_echoed(code: object) -> None:
+    client, _ = _client(_described(code))
+
+    response = client.check_transaction_status("LKXXXX1234")
+
+    assert response.status == "unavailable"
+    assert response.result_code == ""
+    assert SECRET_DETAIL not in str(response.model_dump())
+    assert str(code) not in response.result_description
+
+
+@pytest.mark.parametrize("code", ["0", "1", "2001", "9" * 9])
+@pytest.mark.parametrize("tool", [check_transaction_status_tool, check_payment_status_tool])
+def test_provider_text_never_reaches_mcp_status_tools_audit_or_logs(
+    code: str, tool: Callable[..., object], caplog: pytest.LogCaptureFixture
+) -> None:
+    service, audit_logger = _transaction_service(_described(code))
+    argument = (
+        {"checkout_request_id": "ws_CO_TRANSPORT"}
+        if tool is check_transaction_status_tool
+        else {"provider_transaction_id": "ws_CO_TRANSPORT"}
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        response = tool(argument, service)
+
+    dumped = str(response.model_dump())  # type: ignore[attr-defined]
+    assert SECRET_DETAIL not in dumped
+    assert "failed" not in {response.status, response.data.get("status")}  # type: ignore[attr-defined]
+    assert SECRET_DETAIL not in str([event.payload for event in audit_logger.events])
+    assert all(SECRET_DETAIL not in str(vars(record)) for record in caplog.records)
+
+
+def test_response_code_rejection_is_not_a_reconciliation_payment_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repository = _seeded("pending")
+    before = repository.list_transactions()
+    service, recorder = _service(repository, _described("2001"))
+
+    with caplog.at_level(logging.DEBUG):
+        summary = service.run_reconciliation()
+        mcp = run_reconciliation_tool({}, service)
+
+    (finding,) = summary.findings
+    assert finding.finding_type == "provider_status_unknown"
+    assert finding.provider_evidence == "request_rejected"
+    assert summary.pending_local_but_provider_failed == 0
+    assert SECRET_DETAIL not in str(summary.model_dump())
+    assert SECRET_DETAIL not in str(mcp.model_dump())
+    assert all(SECRET_DETAIL not in str(vars(record)) for record in caplog.records)
+    assert repository.list_transactions() == before
+    assert STK_PUSH_PATH not in recorder.paths
+
+
+def test_operator_reconciliation_route_hides_provider_rejection_text() -> None:
+    container = AppContainer.mock(
+        settings=Settings(
+            database_url="postgresql+asyncpg://mpesa:mpesa@localhost:5432/mpesa_mcp",
+            operator_auth_enabled=False,
+        )
+    )
+    service, _ = _service(_seeded("pending"), _described("1"))
+    app.dependency_overrides[get_app_container] = lambda: container
+    app.dependency_overrides[get_reconciliation_service] = lambda: service
+    try:
+        response = TestClient(app).post("/operator/reconciliation/run")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["summary"]["findings"][0]["provider_evidence"] == "request_rejected"
+    assert SECRET_DETAIL not in response.text
