@@ -38,6 +38,9 @@ SAFARICOM_PRODUCTION_BASE_URL = OFFICIAL_DARAJA_BASE_URLS["production"]
 OAUTH_TOKEN_PATH = "/oauth/v1/generate"
 STK_PUSH_PATH = "/mpesa/stkpush/v1/processrequest"
 TRANSACTION_STATUS_PATH = "/mpesa/transactionstatus/v1/query"
+# HTTP statuses that say nothing about the request itself: the provider was busy,
+# timed out or throttled us. Treated as unavailable evidence, never a rejection.
+TRANSPORT_HTTP_STATUSES = frozenset({408, 429})
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 """RFC 6750 ``b64token`` syntax for an OAuth access token used as a Bearer credential."""
 STK_PUSH_ACCEPTED_CODE = "0"
@@ -218,13 +221,17 @@ class MockDarajaClient:
         )
 
     def check_transaction_status(self, checkout_request_id: str) -> TransactionStatusResponse:
-        """Return a fake successful transaction status response."""
+        """Return a fake Transaction Status acknowledgement.
+
+        Like the real API's synchronous answer, this only acknowledges the query; it
+        never claims a payment outcome.
+        """
 
         return TransactionStatusResponse(
             checkout_request_id=checkout_request_id,
             result_code="0",
             result_description="The service request is processed successfully.",
-            status="completed",
+            status="query_accepted",
         )
 
 
@@ -384,7 +391,23 @@ class RealDarajaClient:
         )
 
     def check_transaction_status(self, checkout_request_id: str) -> TransactionStatusResponse:
-        """Submit a Safaricom Daraja transaction status query."""
+        """Submit a Safaricom Daraja Transaction Status request.
+
+        The synchronous answer only acknowledges or rejects the *request*; Daraja sends
+        the transaction result asynchronously to ``ResultURL``, which this repository
+        does not ingest. So this never reports a payment outcome. ``status`` is one of:
+
+        * ``query_accepted``: ``ResponseCode`` ``"0"``, acknowledgement only;
+        * ``request_rejected``: the provider answered and refused the request (an
+          explicit non-zero ``ResponseCode``, or an HTTP 4xx other than 408 and 429);
+        * ``unavailable``: no usable provider answer (timeout, network or TLS failure,
+          HTTP 5xx, 408 or 429, an unexpected redirect, open circuit breaker, invalid or
+          malformed response).
+          The payment outcome is unknown, never failed.
+
+        Descriptions for rejected and unavailable requests are fixed text: no raw
+        exception or provider error message is returned.
+        """
 
         payload = self._transaction_status_payload(checkout_request_id)
 
@@ -404,95 +427,85 @@ class RealDarajaClient:
             )
             response.raise_for_status()
             response_payload = response.json()
-            self._circuit_breaker.record_success()
         except httpx.HTTPStatusError as exc:
             self._circuit_breaker.record_failure()
-            logger.warning(
-                "Daraja transaction status request failed.",
-                extra={
-                    "event_type": "daraja_request_failed",
-                    "status": "failed",
-                    "error_category": self._error_category_for_status(exc.response.status_code),
-                },
-            )
-            return self._failed_transaction_status_response(
+            code = exc.response.status_code
+            category = self._error_category_for_status(code)
+            if not 400 <= code < 500 or code in TRANSPORT_HTTP_STATUSES:
+                return self._unavailable_transaction_status(
+                    checkout_request_id,
+                    f"Daraja returned HTTP {code}; the payment outcome is unknown.",
+                    category,
+                )
+            return self._rejected_transaction_status(
                 checkout_request_id,
-                self._http_error_description(exc),
-                error_category=self._error_category_for_status(exc.response.status_code),
+                result_code="",
+                description=(
+                    f"Daraja rejected the transaction status request (HTTP {code}); "
+                    "this is not a payment outcome."
+                ),
+                error_category=category,
             )
         except CircuitBreakerOpenError as exc:
-            logger.warning(
-                "Daraja transaction status request rejected by circuit breaker.",
-                extra={
-                    "event_type": "daraja_request_failed",
-                    "status": "failed",
-                    "error_category": exc.error_category,
-                },
-            )
-            return self._failed_transaction_status_response(
+            return self._unavailable_transaction_status(
                 checkout_request_id,
-                str(exc),
-                error_category=exc.error_category,
+                "Daraja requests are suspended by the circuit breaker; "
+                "the payment outcome is unknown.",
+                exc.error_category,
             )
-        except httpx.TimeoutException as exc:
+        except httpx.TimeoutException:
             self._circuit_breaker.record_failure()
-            logger.warning(
-                "Daraja transaction status request timed out.",
-                extra={
-                    "event_type": "daraja_request_failed",
-                    "status": "failed",
-                    "error_category": "timeout",
-                },
-            )
-            return self._failed_transaction_status_response(
+            return self._unavailable_transaction_status(
                 checkout_request_id,
-                f"Daraja transaction status request timed out: {exc}",
-                error_category="timeout",
+                "Daraja transaction status request timed out; the payment outcome is unknown.",
+                "timeout",
             )
-        except httpx.HTTPError as exc:
+        except httpx.HTTPError:
             self._circuit_breaker.record_failure()
-            logger.warning(
-                "Daraja transaction status request failed.",
-                extra={
-                    "event_type": "daraja_request_failed",
-                    "status": "failed",
-                    "error_category": "provider_unavailable",
-                },
-            )
-            return self._failed_transaction_status_response(
+            return self._unavailable_transaction_status(
                 checkout_request_id,
-                f"Daraja transaction status request failed: {exc}",
-                error_category="provider_unavailable",
+                "Daraja transaction status request could not be completed; "
+                "the payment outcome is unknown.",
+                "provider_unavailable",
             )
         except ValueError:
             self._circuit_breaker.record_failure()
-            logger.warning(
-                "Daraja transaction status response was invalid JSON.",
-                extra={
-                    "event_type": "daraja_request_failed",
-                    "status": "failed",
-                    "error_category": "unknown_error",
-                },
-            )
-            return self._failed_transaction_status_response(
+            return self._unavailable_transaction_status(
                 checkout_request_id,
-                "Daraja transaction status response was not valid JSON.",
-                error_category="unknown_error",
+                "Daraja transaction status response could not be read; "
+                "the payment outcome is unknown.",
+                "unknown_error",
             )
 
-        response_code = str(response_payload.get("ResponseCode", ""))
-        response_description = str(
-            response_payload.get("ResponseDescription")
-            or response_payload.get("errorMessage")
-            or "Daraja transaction status query failed."
+        response_code = (
+            stk_push_response_code(response_payload.get("ResponseCode"))
+            if isinstance(response_payload, dict)
+            else ""
         )
+        if not isinstance(response_payload, dict) or response_code == "":
+            self._circuit_breaker.record_failure()
+            return self._unavailable_transaction_status(
+                checkout_request_id,
+                "Daraja transaction status response was malformed; the payment outcome is unknown.",
+                "unknown_error",
+            )
+        self._circuit_breaker.record_success()
+
+        description = response_payload.get("ResponseDescription")
+        response_description = description if isinstance(description, str) else ""
+        if response_code != "0":
+            return self._rejected_transaction_status(
+                checkout_request_id,
+                result_code=response_code,
+                description=response_description
+                or "Daraja rejected the transaction status request.",
+                error_category="unknown_error",
+                raw_response=self._safe_raw_response(response_payload),
+            )
 
         logger.info(
             "Daraja transaction status request completed.",
-            extra={
-                "event_type": "daraja_transaction_status_query",
-                "status": "query_accepted" if response_code == "0" else "failed",
-            },
+            extra={"event_type": "daraja_transaction_status_query", "status": "query_accepted"},
         )
         return TransactionStatusResponse(
             checkout_request_id=checkout_request_id,
@@ -500,8 +513,8 @@ class RealDarajaClient:
             provider_reference=checkout_request_id,
             result_code=response_code,
             result_description=response_description,
-            status="query_accepted" if response_code == "0" else "failed",
-            error_category=None if response_code == "0" else "unknown_error",
+            status="query_accepted",
+            error_category=None,
             raw_response=self._safe_raw_response(response_payload),
         )
 
@@ -699,21 +712,56 @@ class RealDarajaClient:
             "Occasion": self._settings.daraja_transaction_status_occasion,
         }
 
-    def _failed_transaction_status_response(
+    def _unavailable_transaction_status(
         self,
         checkout_request_id: str,
-        reason: str,
-        *,
-        error_category: str = "unknown_error",
+        description: str,
+        error_category: str,
     ) -> TransactionStatusResponse:
+        logger.warning(
+            "Daraja transaction status evidence unavailable.",
+            extra={
+                "event_type": "daraja_request_failed",
+                "status": "unavailable",
+                "error_category": error_category,
+            },
+        )
         return TransactionStatusResponse(
             checkout_request_id=checkout_request_id,
             provider_transaction_id=checkout_request_id,
             provider_reference=checkout_request_id,
-            result_code="FAILED",
-            result_description=reason,
-            status="failed",
+            result_code="",
+            result_description=description,
+            status="unavailable",
             error_category=error_category,
+        )
+
+    def _rejected_transaction_status(
+        self,
+        checkout_request_id: str,
+        *,
+        result_code: str,
+        description: str,
+        error_category: str,
+        raw_response: dict[str, object] | None = None,
+    ) -> TransactionStatusResponse:
+        logger.warning(
+            "Daraja rejected the transaction status request.",
+            extra={
+                "event_type": "daraja_request_failed",
+                "status": "request_rejected",
+                "error_category": error_category,
+            },
+        )
+        return TransactionStatusResponse(
+            checkout_request_id=checkout_request_id,
+            provider_transaction_id=checkout_request_id,
+            provider_reference=checkout_request_id,
+            result_code=result_code,
+            result_description=description,
+            status="request_rejected",
+            error_category=error_category,
+            raw_response=raw_response,
         )
 
     def _http_error_description(self, exc: httpx.HTTPStatusError) -> str:

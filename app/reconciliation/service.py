@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -11,10 +12,44 @@ from app.storage.repositories import PendingTransaction, TransactionRepositoryPr
 
 RECONCILABLE_STATUSES = frozenset({"pending", "completed", "failed"})
 FINAL_PROVIDER_STATUSES = frozenset({"completed", "failed"})
+"""Transaction-level outcomes a provider adapter may report. The Daraja Transaction
+Status adapter never reports either: its synchronous answer is only ``query_accepted``,
+``request_rejected`` or ``unavailable`` (the transaction result goes to an un-ingested
+``ResultURL``)."""
+
+ProviderEvidence = Literal[
+    "provider_reported",
+    "acknowledgement_only",
+    "request_rejected",
+    "unavailable",
+    "unresolved",
+]
+
+_UNKNOWN_REASONS: dict[str, tuple[ProviderEvidence, str]] = {
+    "unavailable": (
+        "unavailable",
+        "Provider evidence is unavailable; the payment outcome is unknown, not a payment failure.",
+    ),
+    "request_rejected": (
+        "request_rejected",
+        "The provider rejected the status request; this is not a payment outcome.",
+    ),
+    "query_accepted": (
+        "acknowledgement_only",
+        "The provider only acknowledged the status query; its asynchronous result is "
+        "not ingested, so the payment outcome is unknown.",
+    ),
+}
 
 
 class ReconciliationFinding(BaseModel):
-    """A single reconciliation inconsistency."""
+    """A single reconciliation inconsistency.
+
+    ``provider_evidence`` says what the provider answer was: a transaction-level
+    ``provider_reported`` outcome, or ``acknowledgement_only``, ``request_rejected``,
+    ``unavailable`` or ``unresolved``, none of which is a payment outcome. It is
+    ``None`` for findings that involve no provider answer (stale pending).
+    """
 
     finding_type: str
     transaction_id: str
@@ -24,6 +59,8 @@ class ReconciliationFinding(BaseModel):
     provider: str
     rail: str
     reason: str
+    provider_evidence: ProviderEvidence | None = None
+    error_category: str | None = None
 
 
 class ReconciliationSummary(BaseModel):
@@ -80,13 +117,31 @@ class ReconciliationService:
         transaction: PendingTransaction,
     ) -> list[ReconciliationFinding]:
         provider_status = self._provider_status(transaction)
-        if provider_status is None or provider_status.status not in FINAL_PROVIDER_STATUSES:
+        if provider_status is None:
+            evidence, reason = _UNKNOWN_REASONS["unavailable"]
             return [
                 self._finding(
                     "provider_status_unknown",
                     transaction,
-                    provider_status.status if provider_status is not None else None,
-                    "Provider status could not be resolved to a final state.",
+                    None,
+                    reason,
+                    provider_evidence=evidence,
+                    error_category="unknown_error",
+                )
+            ]
+        if provider_status.status not in FINAL_PROVIDER_STATUSES:
+            evidence, reason = _UNKNOWN_REASONS.get(
+                provider_status.status,
+                ("unresolved", "Provider status could not be resolved to a final state."),
+            )
+            return [
+                self._finding(
+                    "provider_status_unknown",
+                    transaction,
+                    provider_status.status,
+                    reason,
+                    provider_evidence=evidence,
+                    error_category=provider_status.error_category,
                 )
             ]
 
@@ -169,7 +224,12 @@ class ReconciliationService:
         transaction: PendingTransaction,
         provider_status: str | None,
         reason: str,
+        *,
+        provider_evidence: ProviderEvidence | None = None,
+        error_category: str | None = None,
     ) -> ReconciliationFinding:
+        if provider_evidence is None and provider_status in FINAL_PROVIDER_STATUSES:
+            provider_evidence = "provider_reported"
         return ReconciliationFinding(
             finding_type=finding_type,
             transaction_id=transaction.transaction_id,
@@ -179,6 +239,8 @@ class ReconciliationService:
             provider=transaction.provider,
             rail=transaction.rail,
             reason=reason,
+            provider_evidence=provider_evidence,
+            error_category=error_category,
         )
 
     def _build_summary(
@@ -202,16 +264,10 @@ class ReconciliationService:
             checked_transactions=checked_transactions,
             finding_count=len(findings),
             findings=findings,
-            pending_local_but_provider_completed=counts[
-                "pending_local_but_provider_completed"
-            ],
+            pending_local_but_provider_completed=counts["pending_local_but_provider_completed"],
             pending_local_but_provider_failed=counts["pending_local_but_provider_failed"],
-            completed_local_but_provider_failed=counts[
-                "completed_local_but_provider_failed"
-            ],
-            failed_local_but_provider_completed=counts[
-                "failed_local_but_provider_completed"
-            ],
+            completed_local_but_provider_failed=counts["completed_local_but_provider_failed"],
+            failed_local_but_provider_completed=counts["failed_local_but_provider_completed"],
             stale_pending_transaction=counts["stale_pending_transaction"],
             provider_status_unknown=counts["provider_status_unknown"],
         )
