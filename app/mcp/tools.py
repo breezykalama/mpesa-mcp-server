@@ -23,6 +23,7 @@ from app.mcp.schemas import (
     RunReconciliationInput,
 )
 from app.observability.tracing import correlation_context
+from app.payments.references import CheckoutRequestReference
 from app.policy.tool_policy import ToolPolicyEngine
 from app.rate_limit.limiter import RateLimiterProtocol
 from app.reconciliation.service import ReconciliationSummary
@@ -252,8 +253,10 @@ def check_transaction_status_tool(
         return rate_limit_response
 
     _log_tool_event("check_transaction_status", "mcp_tool_delegated")
+    # This tool's input is declared as a CheckoutRequestID, which the Daraja Transaction
+    # Status request does not accept as its TransactionID (issue #42).
     transaction_response = transaction_service.check_transaction_status(
-        tool_input.checkout_request_id
+        CheckoutRequestReference(tool_input.checkout_request_id)
     )
 
     return McpToolResponse(

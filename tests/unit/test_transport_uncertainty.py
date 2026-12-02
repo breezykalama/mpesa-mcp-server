@@ -217,7 +217,9 @@ def _seeded(status: str) -> InMemoryTransactionRepository:
         description="Transport uncertainty",
         checkout_request_id="ws_CO_TRANSPORT",
         merchant_request_id="mock_transport",
-        provider_transaction_id="ws_CO_TRANSPORT",
+        # A reference of unknown kind: a row's own CheckoutRequestID is never sent as a
+        # Transaction Status TransactionID (issue #42), so this exercises the request.
+        provider_transaction_id="LKXXXX1234",
         provider_reference="mock_transport",
     )
     if status != "pending":
@@ -311,7 +313,7 @@ def test_mcp_status_tool_returns_unavailable_without_raw_detail() -> None:
     service = container.transaction_service
     service._payment_provider = DarajaPaymentProvider(client)
 
-    response = check_transaction_status_tool({"checkout_request_id": "ws_CO_TRANSPORT"}, service)
+    response = check_payment_status_tool({"provider_transaction_id": "LKXXXX1234"}, service)
 
     assert response.status == "unavailable"
     assert response.status != "failed"

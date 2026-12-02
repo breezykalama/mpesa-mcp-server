@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from app.audit.logger import AuditLoggerProtocol
 from app.observability.metrics import MetricsRecorder
 from app.payments.providers import PaymentProviderProtocol
+from app.payments.references import CheckoutRequestReference
 from app.safety.policy import PaymentActionRequest, PaymentPolicy
 from app.storage.repositories import PendingTransaction, TransactionRepositoryProtocol
 
@@ -98,7 +99,14 @@ class TransactionService:
             "Transaction status query started.",
             extra={"event_type": "transaction_status_query_started"},
         )
-        provider_response = self._payment_provider.check_transaction_status(checkout_request_id)
+        # A reference that is a stored transaction's CheckoutRequestID is proven to be
+        # one; otherwise its kind is whatever the caller declared (issue #42).
+        reference = (
+            CheckoutRequestReference(checkout_request_id)
+            if local_transaction is not None
+            else checkout_request_id
+        )
+        provider_response = self._payment_provider.check_transaction_status(reference)
 
         self._audit_logger.log_event(
             "transaction_status_checked",
