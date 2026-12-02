@@ -677,11 +677,14 @@ def test_policy_is_pure_and_not_wired_anywhere() -> None:
 
 
 def test_agreeing_reports_never_hide_an_unresolved_query() -> None:
-    """Issue #30 (E2.3b side): the unresolved query stays visible and nothing is verified.
+    """Issue #30 (E2.3b side): a deliberate recovery-case policy boundary.
 
-    ``investigation_required`` for this combination is deliberately not asserted here:
-    making it ``True`` would require a recovery-case opening reason for a reported
-    outcome (see issue #30), which is pending a separate decision.
+    E2.3b decides only when a recovery case opens. Agreeing reported results keep their
+    reported (never verified) outcome and do not require investigation merely because
+    an earlier query was inconclusive: evidence is append-only, so a historical timeout
+    would otherwise force a permanent case. The uncertainty stays visible, and this is
+    not proof that the evidence is verified. E3.5a and E3.6a treat the same evidence
+    conservatively (``verification_required`` / ``reconciliation_required``).
     """
 
     e, records = _base()
@@ -690,6 +693,8 @@ def test_agreeing_reports_never_hide_an_unresolved_query() -> None:
     result = _every_order([*records, e.callback("0"), e.query("0"), unresolved])
 
     assert result.outcome == "provider_reported_success_unverified"
+    assert result.investigation_required is False
+    assert result.correlation_status == "correlated"
     assert "provider_query_unresolved" in result.uncertainty_reasons
     assert {r.source for r in result.reported_results} == {
         "provider_callback",
