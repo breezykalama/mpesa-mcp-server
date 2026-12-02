@@ -208,7 +208,7 @@ def test_real_daraja_transaction_status_sends_expected_request() -> None:
     assert status_payloads[0]["IdentifierType"] == 4
 
 
-def test_real_daraja_transaction_status_non_zero_response_maps_to_failed() -> None:
+def test_real_daraja_transaction_status_non_zero_response_is_request_rejection() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/oauth/v1/generate":
             return httpx.Response(200, json={"access_token": "sandbox-token"})
@@ -226,9 +226,11 @@ def test_real_daraja_transaction_status_non_zero_response_maps_to_failed() -> No
 
     response = client.check_transaction_status("LKXXXX1234")
 
-    assert response.status == "failed"
+    assert response.status == "request_rejected"  # a request, not a payment, outcome
     assert response.result_code == "1"
-    assert response.result_description == "Request failed."
+    assert response.result_description == (
+        "Daraja rejected the transaction status request; this is not a payment outcome."
+    )
 
 
 def test_real_daraja_oauth_timeout_is_handled() -> None:
@@ -243,7 +245,7 @@ def test_real_daraja_oauth_timeout_is_handled() -> None:
 
     response = client.check_transaction_status("LKXXXX1234")
 
-    assert response.status == "failed"
+    assert response.status == "unavailable"
     assert response.error_category == "timeout"
     assert "timed out" in response.result_description
 
@@ -263,7 +265,7 @@ def test_real_daraja_transaction_status_timeout_is_handled() -> None:
 
     response = client.check_transaction_status("LKXXXX1234")
 
-    assert response.status == "failed"
+    assert response.status == "unavailable"
     assert response.error_category == "timeout"
     assert "timed out" in response.result_description
 
@@ -271,21 +273,21 @@ def test_real_daraja_transaction_status_timeout_is_handled() -> None:
 def test_real_daraja_transaction_status_401_maps_to_auth_error() -> None:
     response = transaction_status_error_response(401)
 
-    assert response.status == "failed"
+    assert response.status == "request_rejected"
     assert response.error_category == "auth_error"
 
 
 def test_real_daraja_transaction_status_429_maps_to_rate_limited() -> None:
     response = transaction_status_error_response(429)
 
-    assert response.status == "failed"
+    assert response.status == "unavailable"
     assert response.error_category == "rate_limited"
 
 
 def test_real_daraja_transaction_status_503_maps_to_provider_unavailable() -> None:
     response = transaction_status_error_response(503)
 
-    assert response.status == "failed"
+    assert response.status == "unavailable"
     assert response.error_category == "provider_unavailable"
 
 
@@ -343,7 +345,7 @@ def test_real_daraja_transaction_status_missing_credentials_raises_cleanly() -> 
         raise AssertionError("Expected missing transaction status credentials to raise.")
 
 
-def test_real_daraja_transaction_status_network_failure_returns_failed() -> None:
+def test_real_daraja_transaction_status_network_failure_is_unavailable() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/oauth/v1/generate":
             return httpx.Response(200, json={"access_token": "sandbox-token"})
@@ -355,12 +357,13 @@ def test_real_daraja_transaction_status_network_failure_returns_failed() -> None
 
     response = client.check_transaction_status("LKXXXX1234")
 
-    assert response.status == "failed"
-    assert response.result_code == "FAILED"
-    assert "network unavailable" in response.result_description
+    assert response.status == "unavailable"
+    assert response.result_code == ""
+    assert "network unavailable" not in response.result_description
+    assert "outcome is unknown" in response.result_description
 
 
-def test_real_daraja_transaction_status_http_failure_returns_failed() -> None:
+def test_real_daraja_transaction_status_http_failure_is_unavailable() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/oauth/v1/generate":
             return httpx.Response(200, json={"access_token": "sandbox-token"})
@@ -372,12 +375,15 @@ def test_real_daraja_transaction_status_http_failure_returns_failed() -> None:
 
     response = client.check_transaction_status("LKXXXX1234")
 
-    assert response.status == "failed"
-    assert response.result_code == "FAILED"
-    assert "Server error" in response.result_description
+    assert response.status == "unavailable"
+    assert response.result_code == ""
+    assert "Server error" not in response.result_description
+    assert response.result_description == (
+        "Daraja returned HTTP 500; the payment outcome is unknown."
+    )
 
 
-def test_real_daraja_transaction_status_invalid_json_returns_failed() -> None:
+def test_real_daraja_transaction_status_invalid_json_is_unavailable() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/oauth/v1/generate":
             return httpx.Response(200, json={"access_token": "sandbox-token"})
@@ -389,9 +395,11 @@ def test_real_daraja_transaction_status_invalid_json_returns_failed() -> None:
 
     response = client.check_transaction_status("LKXXXX1234")
 
-    assert response.status == "failed"
-    assert response.result_code == "FAILED"
-    assert response.result_description == "Daraja transaction status response was not valid JSON."
+    assert response.status == "unavailable"
+    assert response.result_code == ""
+    assert response.result_description == (
+        "Daraja transaction status response could not be read; the payment outcome is unknown."
+    )
 
 
 def test_daraja_circuit_breaker_opens_after_repeated_failures() -> None:
@@ -431,7 +439,8 @@ def test_daraja_circuit_breaker_opens_after_repeated_failures() -> None:
     assert first_response.error_category == "provider_unavailable"
     assert second_response.error_category == "provider_unavailable"
     assert third_response.error_category == "provider_unavailable"
-    assert "circuit breaker is open" in third_response.result_description
+    assert "circuit breaker" in third_response.result_description
+    assert {first_response.status, second_response.status, third_response.status} == {"unavailable"}
     assert circuit_breaker.state == "open"
     assert status_calls == 2
 

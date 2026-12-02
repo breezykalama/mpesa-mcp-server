@@ -33,7 +33,7 @@ def test_status_check_succeeds() -> None:
 
     response = service.check_transaction_status("ws_CO_123")
 
-    assert response.status == "completed"
+    assert response.status == "query_accepted"  # an acknowledgement, never a payment outcome
     assert response.allowed is True
     assert response.checkout_request_id == "ws_CO_123"
     assert response.provider == "daraja"
@@ -59,7 +59,7 @@ def test_read_only_policy_allows_status_check() -> None:
     response = service.check_transaction_status("ws_CO_456")
 
     assert response.allowed is True
-    assert response.status == "completed"
+    assert response.status == "query_accepted"
 
 
 def test_local_transaction_is_included_if_found() -> None:
@@ -90,7 +90,7 @@ def test_audit_log_written() -> None:
     event = audit_logger.events[0]
     assert event.event_type == "transaction_status_checked"
     assert event.payload["checkout_request_id"] == "ws_CO_999"
-    assert event.payload["status"] == "completed"
+    assert event.payload["status"] == "query_accepted"
 
 
 def test_status_check_works_through_airtel_mock() -> None:

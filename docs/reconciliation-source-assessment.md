@@ -42,12 +42,16 @@ This assessment establishes what financial evidence is available for reconciling
 
 `reconciliation_evidence.py`, described in §5–§7.
 
-### Defects found during the inventory (pre-existing; reported, not fixed)
+### Defects found during the inventory (pre-existing)
 
-1. **Transport failures read as provider failure.**
-   - `RealDarajaClient.check_transaction_status` maps HTTP errors, timeouts, an open circuit breaker and invalid JSON to `status="failed"`.
-   - `ReconciliationService` then reports `pending_local_but_provider_failed` or `completed_local_but_provider_failed`.
-   - A timeout is therefore presented as a provider-reported failure.
+1. **Transport failures read as provider failure.** *Corrected in E3.6b.2a.*
+   - **Was:** `RealDarajaClient.check_transaction_status` mapped HTTP errors, timeouts, an open circuit breaker and invalid JSON to `status="failed"`. `ReconciliationService` then reported `pending_local_but_provider_failed` or `completed_local_but_provider_failed`.
+   - **Now:** the synchronous answer is only `query_accepted`, `request_rejected` or `unavailable`, never a payment outcome:
+     - `request_rejected`: an explicit non-zero `ResponseCode`, or HTTP 4xx other than 408 and 429;
+     - `unavailable`: timeouts, network or TLS failures, HTTP 5xx, 408, 429, redirects, an open circuit breaker, and invalid or malformed responses.
+   - **Reconciliation findings:** these become `provider_status_unknown`, with `provider_evidence` set to `unavailable`, `request_rejected` or `acknowledgement_only`.
+   - **Fixed text:** descriptions no longer carry raw exception or provider error text. The provider's `ResponseDescription` is never returned, logged or audited, even for an explicit rejection or an acknowledgement; only a numeric `ResponseCode` of at most 8 digits is kept as `result_code`, and anything else is treated as a malformed answer.
+   - **Mock client:** `MockDarajaClient` returns `query_accepted` instead of claiming `completed`.
 2. **Wrong identifier sent to Transaction Status.**
    - `_transaction_status_payload` sends the `CheckoutRequestID` as `TransactionID`; the TODO is in the code.
    - That request is not keyed on an M-Pesa transaction receipt.
@@ -223,7 +227,6 @@ The contract lives in `app/payments/reconciliation_evidence.py`. Each required e
 ## 9. Production-readiness blockers
 
 - no authoritative financial source integrated;
-- the legacy reconciliation treats timeouts as failures (defect 1);
 - the Transaction Status identifier is wrong (defect 2), and its result is not ingested;
 - governed evidence stores no observed amount or payee;
 - no authority policy or financial-controller role;
@@ -233,9 +236,8 @@ The contract lives in `app/payments/reconciliation_evidence.py`. Each required e
 ## 10. Recommended E3.6b.2 scope
 
 - **Fix the legacy reconciliation defects, with authorization first:**
-  - report transport errors as `provider_status_unknown`;
-  - map Transaction Status to `query_accepted` or `unknown`, never `failed`;
-  - correct the `TransactionID` mapping.
+  - transport errors and the Transaction Status mapping: done in E3.6b.2a;
+  - correct the `TransactionID` mapping: still open, and it needs Daraja's actual API requirements verified first.
 - **Specify Transaction Status result intake (design and tests only):**
   - an append-only table, provider-scoped records, and sender verification;
   - no activation;
