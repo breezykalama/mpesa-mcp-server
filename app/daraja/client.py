@@ -294,10 +294,7 @@ class RealDarajaClient:
             token = self._get_oauth_token()
         except httpx.HTTPStatusError as exc:
             self._circuit_breaker.record_failure()
-            raise DarajaProviderError(
-                self._http_error_description(exc),
-                error_category=self._error_category_for_status(exc.response.status_code),
-            ) from exc
+            raise self._stk_push_http_error("oauth", exc.response.status_code) from exc
         except httpx.TimeoutException as exc:
             self._circuit_breaker.record_failure()
             raise DarajaProviderError(
@@ -307,7 +304,7 @@ class RealDarajaClient:
         except httpx.HTTPError as exc:
             self._circuit_breaker.record_failure()
             raise DarajaProviderError(
-                f"Daraja OAuth token request failed: {exc}",
+                "Daraja OAuth token request could not be completed; no STK push request was sent.",
                 error_category="provider_unavailable",
             ) from exc
         timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
@@ -337,10 +334,7 @@ class RealDarajaClient:
             payload = response.json()
         except httpx.HTTPStatusError as exc:
             self._circuit_breaker.record_failure()
-            raise DarajaProviderError(
-                self._http_error_description(exc),
-                error_category=self._error_category_for_status(exc.response.status_code),
-            ) from exc
+            raise self._stk_push_http_error("stk_push", exc.response.status_code) from exc
         except httpx.TimeoutException as exc:
             self._circuit_breaker.record_failure()
             raise DarajaProviderError(
@@ -350,7 +344,8 @@ class RealDarajaClient:
         except httpx.HTTPError as exc:
             self._circuit_breaker.record_failure()
             raise DarajaProviderError(
-                f"Daraja STK push request failed: {exc}",
+                "Daraja STK push request could not be completed; "
+                "the submission outcome is unknown.",
                 error_category="provider_unavailable",
             ) from exc
         except ValueError as exc:
@@ -774,17 +769,44 @@ class RealDarajaClient:
             error_category=error_category,
         )
 
-    def _http_error_description(self, exc: httpx.HTTPStatusError) -> str:
-        try:
-            payload = exc.response.json()
-        except ValueError:
-            return f"Daraja transaction status request failed: {exc}"
+    def _stk_push_http_error(
+        self, stage: Literal["oauth", "stk_push"], status_code: int
+    ) -> DarajaProviderError:
+        """An application-controlled error for an HTTP error status during STK Push.
 
-        error_message = payload.get("errorMessage")
-        if isinstance(error_message, str) and error_message != "":
-            return error_message
+        The provider's response body (``errorMessage`` and the rest) and the ``httpx``
+        exception text (which carries the request URL) are never used; only the numeric
+        status, which ``httpx`` has already parsed, is reported. A 4xx other than 408 and
+        429 is an explicit refusal of the request; any other status leaves the outcome
+        unknown and is never described as a payment failure.
+        """
 
-        return f"Daraja transaction status request failed: {exc}"
+        category = self._error_category_for_status(status_code)
+        rejected = 400 <= status_code < 500 and status_code not in TRANSPORT_HTTP_STATUSES
+        logger.warning(
+            "Daraja STK push HTTP error.",
+            extra={
+                "event_type": "daraja_request_failed",
+                "status": "request_rejected" if rejected else "unavailable",
+                "error_category": category,
+            },
+        )
+        if stage == "oauth":
+            message = (
+                f"Daraja rejected the OAuth token request (HTTP {status_code}); "
+                "no STK push request was sent."
+                if rejected
+                else f"Daraja OAuth token request returned HTTP {status_code}; "
+                "no STK push request was sent."
+            )
+        elif rejected:
+            message = f"Daraja rejected the STK push request (HTTP {status_code})."
+        else:
+            message = (
+                f"Daraja STK push request returned HTTP {status_code}; "
+                "the submission outcome is unknown."
+            )
+        return DarajaProviderError(message, error_category=category)
 
     def _required_setting(self, name: str) -> str:
         value = setting_value(self._settings, name)
