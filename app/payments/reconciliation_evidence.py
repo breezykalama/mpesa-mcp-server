@@ -35,7 +35,16 @@ treats a ``CheckoutRequestID`` as a universal identifier, and nothing assumes a
 settlement event from one provider means the same as a collection event from another.
 
 Matching never uses amount, phone number or time proximity to *find* a record; those
-are only checked on records already linked by a provider-scoped reference.
+are only checked on records already linked by a provider-scoped reference. A record's
+scope, reference and coverage must all belong to the payment's provider before any
+source authority is consulted, and each fact is evidenced only by a source that
+declares that fact.
+
+**Trust boundary.** Source profiles (``authority``, ``proves``) and record ``integrity``
+are supplied by the caller. They are assertions, not verification, which is acceptable
+only because nothing calls this module. Before any caller exists, a reviewed slice must
+put a code-owned source registry, integrity verified from the source itself and a
+financial-controller role in front of it.
 """
 
 from __future__ import annotations
@@ -140,6 +149,7 @@ class ExpectedPayment:
     expected: Money
     references: tuple[ProviderReference, ...]
     reported_outcome: Literal["success", "failure"] | None = None
+    settlement_account: str | None = None
 
 
 @dataclass(frozen=True)
@@ -214,6 +224,15 @@ NO_SETTLEMENT = "no_settlement_evidence"
 SETTLEMENT_WITHOUT_CREDIT = "settlement_without_matched_credit"
 SETTLEMENT_UNAUTHORITATIVE = "settlement_source_does_not_prove_settlement"
 AUTHORITY_POLICY_MISSING = "financial_authority_policy_not_established"
+PROVIDER_INCONSISTENT = "record_provider_inconsistent_with_payment"
+FACT_NOT_DECLARED = "source_does_not_declare_this_financial_fact"
+NO_CUSTOMER_PAYMENT = "no_customer_payment_evidence"
+DUPLICATE_SETTLEMENT = "multiple_settlements_for_one_payment"
+SETTLEMENT_NOT_COVERED = "settlement_does_not_cover_payment"
+BATCH_UNALLOCATED = "batch_settlement_not_allocated"
+SETTLEMENT_DESTINATION_UNKNOWN = "settlement_destination_account_not_expected"
+SETTLEMENT_DESTINATION_MISMATCH = "settlement_destination_account_mismatch"
+SETTLEMENT_AMOUNT_UNALLOCATED = "settlement_amount_not_allocated_to_payment"
 
 
 def assess_reconciliation(
@@ -226,6 +245,16 @@ def assess_reconciliation(
 
     Pure. The caller supplies already-loaded, issuer-scoped data; ``context.issuer``
     must equal ``payment.issuer`` or nothing about the payment is disclosed.
+
+    The order matters, and every step fails closed:
+
+    1. Record identity is checked across *all* supplied records before filtering by
+       payment. A conflicting version filed under another reference therefore still
+       blocks a candidate for this payment. A conflict none of whose versions concern
+       this payment is not this payment's exception.
+    2. A record's scope, reference and every ``covers`` entry must belong to the
+       payment's provider before any source authority is looked up.
+    3. Each financial fact is evidenced only by a source that declares that fact.
     """
 
     if context.issuer != payment.issuer:
@@ -242,21 +271,31 @@ def assess_reconciliation(
         )
 
     reasons: list[str] = []
-    profiles = {(p.provider, p.source): p for p in sources}
-    wanted = set(payment.references)
     provider = payment.scope.provider
+    wanted = frozenset(payment.references)
+    profiles = _profiles(sources)
+    exception = False
+
+    # 1. Source-record identity, scoped by provider and source, across every record.
+    versions: dict[tuple[str, str, str], list[FinancialRecord]] = {}
+    for record in records:
+        bucket = versions.setdefault((record.scope.provider, record.source, record.record_id), [])
+        if record not in bucket:
+            bucket.append(record)  # an identical redelivery is the same record
 
     linked: list[FinancialRecord] = []
-    for record in records:
-        if record.reference in wanted or wanted.intersection(record.covers):
-            linked.append(record)
-        elif any(
-            r.value == record.reference.value and r.provider != record.reference.provider
-            for r in wanted
-        ):
-            _add(reasons, CROSS_PROVIDER_REFERENCE)
+    for bucket in versions.values():
+        if not any(_relates(r, wanted) for r in bucket):
+            if any(_collides(r, wanted) for r in bucket):
+                _add(reasons, CROSS_PROVIDER_REFERENCE)
+            continue
+        if len(bucket) > 1:
+            _add(reasons, CONFLICTING_RECORD)
+            exception = True
+            continue
+        linked.append(bucket[0])
 
-    if not linked:
+    if not linked and not exception:
         if payment.reported_outcome == "success":
             _add(reasons, REPORTED_SUCCESS_NO_CREDIT)
         decision: Decision = "no_financial_source" if not records else "unmatched"
@@ -272,22 +311,17 @@ def assess_reconciliation(
             (),
         )
 
-    exception = False
+    # 2. Provider consistency, then declared source, integrity and authority.
     unverified = False
-    by_id: dict[tuple[str, str], FinancialRecord] = {}
-    usable: list[FinancialRecord] = []
+    usable: list[tuple[FinancialRecord, ReconciliationSourceProfile]] = []
     for record in linked:
-        key = (record.source, record.record_id)
-        previous = by_id.get(key)
-        if previous is not None:
-            if previous != record:
-                _add(reasons, CONFLICTING_RECORD)
-                exception = True
-            continue  # an identical redelivery is the same record
-        by_id[key] = record
-
-        profile = profiles.get((record.reference.provider, record.source))
-        if profile is None or record.scope.provider != provider:
+        scoped = (record.reference, *record.covers)
+        if record.scope.provider != provider or any(r.provider != provider for r in scoped):
+            _add(reasons, PROVIDER_INCONSISTENT)
+            exception = True
+            continue
+        profile = profiles.get((provider, record.source))
+        if profile is None:
             _add(reasons, UNDECLARED_SOURCE)
             exception = True
             continue
@@ -307,16 +341,18 @@ def assess_reconciliation(
             _add(reasons, OPERATIONAL_ONLY)
             unverified = True
             continue
-        usable.append(record)
+        usable.append((record, profile))
 
-    credits = [r for r in usable if r.entry_type == "credit" and r.reference in wanted]
-    reversals = [r for r in usable if r.entry_type in ("reversal", "refund")]
-    settlements = [r for r in usable if r.entry_type == "settlement"]
+    credits = [(r, p) for r, p in usable if r.entry_type == "credit"]
+    reversals = [r for r, _ in usable if r.entry_type in ("reversal", "refund")]
+    settlements = [(r, p) for r, p in usable if r.entry_type == "settlement"]
 
-    for record in credits:
-        if record.scope != payment.scope:
+    # 3. Payment-level checks on every linked credit, reversal and refund.
+    for record, _ in usable:
+        if record.entry_type != "settlement" and record.scope != payment.scope:
             _add(reasons, INTEGRATION_MISMATCH)
             exception = True
+    for record, _ in credits:
         if record.payee_account != payment.payee_account:
             _add(reasons, PAYEE_MISMATCH)
             exception = True
@@ -336,50 +372,43 @@ def assess_reconciliation(
         _add(reasons, REPORTED_FAILURE_WITH_CREDIT)
         exception = True
 
-    credit_profile_proves = bool(credits) and all(
-        "collection_credit" in profiles[(r.reference.provider, r.source)].proves for r in credits
-    )
+    # 4. Each fact only from a source that declares it.
     if reversals:
         customer: FactState = "contradicted"
         credit: FactState = "contradicted"
     elif exception:
         customer = credit = "contradicted" if credits else "not_evidenced"
-    elif credits and credit_profile_proves:
-        customer = credit = "candidate"
-    elif unverified:
-        customer = credit = "unverified"
     else:
-        customer = credit = "not_evidenced"
-        _add(reasons, NO_CREDIT)
-        if payment.reported_outcome == "success":
+        customer = _fact(credits, "customer_payment", unverified)
+        credit = _fact(credits, "collection_credit", unverified)
+        if credits and "candidate" not in (customer, credit):
+            _add(reasons, FACT_NOT_DECLARED)
+        if customer != "candidate":
+            _add(reasons, NO_CUSTOMER_PAYMENT)
+        if credit != "candidate":
+            _add(reasons, NO_CREDIT)
+        if payment.reported_outcome == "success" and "candidate" not in (customer, credit):
             _add(reasons, REPORTED_SUCCESS_NO_CREDIT)
 
+    # 5. Settlement, only with explicit coverage and never more than a candidate.
     settlement: FactState = "not_evidenced"
-    if any(s.scope != payment.scope for s in settlements):
-        _add(reasons, INTEGRATION_MISMATCH)
-        exception = True
-        settlements = []
-        settlement = "contradicted"
     if settlements:
-        proving = [
-            s
-            for s in settlements
-            if "merchant_settlement" in profiles[(s.reference.provider, s.source)].proves
-        ]
-        if credit != "candidate":
-            _add(reasons, SETTLEMENT_WITHOUT_CREDIT)
-            settlement = "unverified"
-        elif not proving:
-            _add(reasons, SETTLEMENT_UNAUTHORITATIVE)
-            settlement = "unverified"
+        states = [_settlement_state(r, p, payment, wanted, credit, reasons) for r, p in settlements]
+        if "contradicted" in states:
+            exception = True
+            settlement = "contradicted"
+        elif len(states) > 1:
+            _add(reasons, DUPLICATE_SETTLEMENT)
+            exception = True
+            settlement = "contradicted"
         else:
-            settlement = "candidate"
-    elif credit == "candidate" and settlement == "not_evidenced":
+            settlement = states[0]
+    elif credit == "candidate":
         _add(reasons, NO_SETTLEMENT)
 
     if exception:
         decision = "exception"
-    elif credit == "candidate":
+    elif "candidate" in (customer, credit):
         decision = "candidate_match"
         _add(reasons, AUTHORITY_POLICY_MISSING)
     elif unverified:
@@ -387,8 +416,96 @@ def assess_reconciliation(
     else:
         decision = "unmatched"
 
-    matched = tuple(sorted(r.record_id for r in usable))
+    matched = tuple(sorted({r.record_id for r, _ in usable}))
     return _result(payment, context, decision, reasons, customer, credit, settlement, matched)
+
+
+def _profiles(
+    sources: tuple[ReconciliationSourceProfile, ...],
+) -> dict[tuple[str, str], ReconciliationSourceProfile]:
+    """Index profiles by ``(provider, source)``. A source declared twice with different
+    terms is ambiguous and dropped, so its records are treated as undeclared."""
+
+    seen: dict[tuple[str, str], ReconciliationSourceProfile] = {}
+    ambiguous: set[tuple[str, str]] = set()
+    for profile in sources:
+        key = (profile.provider, profile.source)
+        if key in seen and seen[key] != profile:
+            ambiguous.add(key)
+        seen.setdefault(key, profile)
+    return {key: profile for key, profile in seen.items() if key not in ambiguous}
+
+
+def _relates(record: FinancialRecord, wanted: frozenset[ProviderReference]) -> bool:
+    """Whether a record concerns the payment.
+
+    Credits, reversals and refunds link only by their own reference. A settlement links
+    by the payments it ``covers``, or by its own reference (then flagged as uncovered).
+    """
+
+    if record.reference in wanted:
+        return True
+    return record.entry_type == "settlement" and not wanted.isdisjoint(record.covers)
+
+
+def _collides(record: FinancialRecord, wanted: frozenset[ProviderReference]) -> bool:
+    scoped = (record.reference, *record.covers)
+    return any(
+        w.value == r.value and (w.provider, w.kind) != (r.provider, r.kind)
+        for w in wanted
+        for r in scoped
+    )
+
+
+def _fact(
+    credits: list[tuple[FinancialRecord, ReconciliationSourceProfile]],
+    fact: FinancialFact,
+    unverified: bool,
+) -> FactState:
+    if any(fact in profile.proves for _, profile in credits):
+        return "candidate"
+    return "unverified" if unverified else "not_evidenced"
+
+
+def _settlement_state(
+    record: FinancialRecord,
+    profile: ReconciliationSourceProfile,
+    payment: ExpectedPayment,
+    wanted: frozenset[ProviderReference],
+    credit: FactState,
+    reasons: list[str],
+) -> FactState:
+    """One settlement record against the payment. Never more than a candidate.
+
+    Allocation rules for batch or net-of-fee settlements do not exist yet, so only an
+    explicit one-to-one settlement of exactly the expected amount can be a candidate.
+    """
+
+    if record.scope != payment.scope:
+        _add(reasons, INTEGRATION_MISMATCH)
+        return "contradicted"
+    if wanted.isdisjoint(record.covers):
+        _add(reasons, SETTLEMENT_NOT_COVERED)
+        return "unverified"
+    if any(c not in wanted for c in record.covers):
+        _add(reasons, BATCH_UNALLOCATED)
+        return "unverified"
+    if "merchant_settlement" not in profile.proves:
+        _add(reasons, SETTLEMENT_UNAUTHORITATIVE)
+        return "unverified"
+    if credit != "candidate":
+        _add(reasons, SETTLEMENT_WITHOUT_CREDIT)
+        return "unverified"
+    if payment.settlement_account is None:
+        _add(reasons, SETTLEMENT_DESTINATION_UNKNOWN)
+        return "unverified"
+    if record.payee_account != payment.settlement_account:
+        _add(reasons, SETTLEMENT_DESTINATION_MISMATCH)
+        return "contradicted"
+    if record.amount != payment.expected:
+        _add(reasons, SETTLEMENT_AMOUNT_UNALLOCATED)
+        return "unverified"
+    return "candidate"
 
 
 def _add(reasons: list[str], reason: str) -> None:

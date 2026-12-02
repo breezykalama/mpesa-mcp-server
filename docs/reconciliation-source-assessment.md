@@ -122,7 +122,8 @@ The contract lives in `app/payments/reconciliation_evidence.py`. Each required e
 | Provider transaction or reference identity | `ProviderReference(provider, kind, value)`. A `CheckoutRequestID` is one *kind* of M-Pesa reference, never a universal key. |
 | Expected and observed amount and currency | `Money(Decimal, currency)`, exact |
 | Source type, authority and provenance | `ReconciliationSourceProfile`: `source_type`, `authority` (`unverified`, `provider_operational` or `financial_record`), `provenance`, `proves`, `implemented`, `limitations` |
-| Source record identity | `FinancialRecord.record_id`, scoped by `source` |
+| Source record identity | `FinancialRecord.record_id`, scoped by provider and `source` |
+| Merchant settlement destination | `ExpectedPayment.settlement_account` (optional; without it no settlement can be a candidate) |
 | Evidence integrity | `integrity`: `intact`, `unverifiable` or `corrupt` |
 | Customer-payment, collection-credit and merchant-settlement evidence | three separate `FactState`s: `not_evidenced`, `unverified`, `candidate` or `contradicted` |
 | Reconciliation decision and reasons | `decision` (`refused`, `no_financial_source`, `source_unverified`, `unmatched`, `exception` or `candidate_match`) and `reasons` |
@@ -131,37 +132,66 @@ The contract lives in `app/payments/reconciliation_evidence.py`. Each required e
 
 `completion_established`, `settlement_established` and `finalized` are typed `Literal[False]`.
 
+**Trust boundary.** Source profiles, `authority`, `proves` and `integrity` are supplied by the caller. A caller-declared `financial_record` or `integrity="intact"` is an assertion, not verification. That is acceptable only because nothing calls the module. Before any caller exists, a future slice must add:
+- a reviewed, code-owned source registry;
+- integrity verified from the source itself;
+- a financial-controller role.
+
 ## 6. Matching and exception rules
 
 1. **Issuer scope comes first.** If another issuer asks, the result is `refused`, with no approval ID and no record details.
-2. **Records are linked only by provider-scoped references.**
+2. **Record identity is checked across all supplied records, before filtering by payment.**
+   - Identity is `(provider, source, record_id)`.
+   - An identical redelivery counts as one record.
+   - Two versions with different content are a conflict. This covers a different reference, amount, entry type or integration account.
+   - If *any* version concerns the payment, the conflict is an `exception` for that payment, even when the other version is filed under an unrelated reference.
+   - A conflict none of whose versions concern the payment does not affect it.
+   - The same ID under another provider or source is a different record.
+3. **Records are linked only by provider-scoped references.**
    - A reference matches only on `(provider, kind, value)`.
-   - A value that collides across providers is ignored, with a reason.
+   - Credits, reversals and refunds link by their own reference.
+   - A settlement links by `covers`.
+   - A value that collides across providers or kinds is ignored, with a reason.
    - Amount, phone number and time never *find* a match.
-3. **The source must be declared for the payment's provider.** Otherwise the result is an `exception`.
-4. **Integrity:**
+4. **Provider consistency comes before any authority lookup.** The record's scope, its reference and every `covers` entry must belong to the payment's provider. Otherwise the record is an `exception` (`record_provider_inconsistent_with_payment`). A Pesapal source or reference can never authorize an M-Pesa payment or settlement. No cross-provider clearing is modelled.
+5. **The source must be declared for the payment's provider.**
+   - Otherwise the result is an `exception`.
+   - A source declared twice with different terms is ambiguous and treated as undeclared.
+6. **Integrity:**
    - `corrupt` is an exception;
    - `unverifiable` counts as unverified and is never matched.
-5. **Authority:** `unverified` and `provider_operational` sources never yield a candidate. Callback and query agreement stays non-financial.
-6. **On a linked credit, each of these is an exception:**
+7. **Authority:** `unverified` and `provider_operational` sources never yield a candidate. Callback and query agreement stays non-financial.
+8. **On a linked credit, each of these is an exception:**
    - a different integration account;
    - a different payee;
    - a different currency;
    - any amount difference.
-7. **Duplicates:**
+9. **Duplicates:**
    - two distinct credits for one reference are an exception;
    - an identical redelivery of the same record is deduplicated;
    - the same record ID with different content is an exception.
-8. **Reversals and refunds** linked to the payment contradict customer payment and collection credit.
-9. **Reported outcome against a credit:**
+10. **Reversals and refunds** linked to the payment contradict customer payment and collection credit.
+11. **Reported outcome against a credit:**
    - a reported failure with an observed credit is an exception;
    - a reported success with no credit is flagged.
-10. **Late evidence:** the assessment is a pure function of all the evidence. A later reversal turns an earlier `candidate_match` into an `exception`.
-11. **Settlement:**
-    - it is evaluated only after the collection credit is a candidate;
-    - it must come from a source that proves settlement, and must list the payment in `covers` (batch settlements);
-    - a settlement for another account is an exception.
-    - **Not covered yet:** allocating a partial batch or reconciling batch totals. That needs the real settlement format.
+12. **Late evidence:** the assessment is a pure function of all the evidence. A later reversal or a conflicting version turns an earlier `candidate_match` into an `exception`.
+13. **Each fact is judged on its own.**
+    - Customer payment is a candidate only from a source whose `proves` includes `customer_payment`.
+    - Collection credit is a candidate only from a source whose `proves` includes `collection_credit`.
+    - A settlement-only source evidences neither.
+    - A source may declare several facts only if it genuinely supports each one.
+14. **Settlement.** A settlement can be a candidate only if all of these hold:
+    - it explicitly lists the payment's own reference in `covers`, and covers nothing else;
+    - it comes from the payment's provider and integration account;
+    - its source proves `merchant_settlement`;
+    - the collection credit is already a candidate;
+    - its destination equals the expected `settlement_account`;
+    - its amount and currency equal the payment exactly.
+
+    Failures are classified as follows:
+    - **Unverified:** a settlement found only by its own reference, empty `covers`, a batch (covering other payments too), an unexpected destination (no `settlement_account` given), or a different amount (for example 5,000 against 100).
+    - **Exception:** a settlement to another destination or account, or two settlements for one payment.
+    - **Not supported yet:** allocating batch or net-of-fee settlements. That needs the real settlement format and explicit allocation rules.
 
 ## 7. Customer completion versus merchant settlement
 

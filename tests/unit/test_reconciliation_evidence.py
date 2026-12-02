@@ -36,6 +36,7 @@ RECEIPT = ProviderReference("daraja", "mpesa_receipt_number", "SYNRCPT001")
 CHECKOUT = ProviderReference("daraja", "mpesa_checkout_request_id", "ws_CO_SYN_001")
 BATCH = ProviderReference("daraja", "synthetic_settlement_batch", "SYN-BATCH-1")
 KES_100 = Money(Decimal("100"), "KES")
+KES_100_50 = Money(Decimal("100.50"), "KES")
 
 SYNTHETIC_LEDGER = ReconciliationSourceProfile(
     provider="daraja",
@@ -66,6 +67,7 @@ PAYMENT = ExpectedPayment(
     expected=KES_100,
     references=(RECEIPT, CHECKOUT),
     reported_outcome="success",
+    settlement_account="SYN-BANK-ACCOUNT",
 )
 CONTEXT = VerificationContext(issuer=PAYMENT.issuer, subject="reviewer-1", verified_at=NOW)
 
@@ -92,7 +94,7 @@ def _settlement(**changes: object) -> FinancialRecord:
         scope=SCOPE,
         entry_type="settlement",
         reference=BATCH,
-        amount=Money(Decimal("5000"), "KES"),
+        amount=KES_100,
         payee_account="SYN-BANK-ACCOUNT",
         integrity="intact",
         observed_at=NOW,
@@ -401,3 +403,271 @@ def test_module_is_pure_and_unwired() -> None:
             assert "payments.reconciliation_evidence" not in source, path
             assert "import reconciliation_evidence" not in source, path
             assert "assess_reconciliation" not in source, path
+
+
+# --- PR #34 review regressions (Codex P2 findings) ---------------------------------------
+
+
+def _with_sources(
+    *profiles: ReconciliationSourceProfile,
+) -> tuple[ReconciliationSourceProfile, ...]:
+    replaced = {(p.provider, p.source) for p in profiles}
+    kept = tuple(p for p in SOURCES if (p.provider, p.source) not in replaced)
+    return (*profiles, *kept)
+
+
+def test_p2_collection_only_source_does_not_evidence_customer_payment() -> None:
+    sources = _with_sources(replace(SYNTHETIC_LEDGER, proves=frozenset({"collection_credit"})))
+
+    result = assess_reconciliation(PAYMENT, (_credit(),), sources, CONTEXT)
+
+    assert result.collection_credit == "candidate"
+    assert result.customer_payment == "not_evidenced"
+    _never_final(result)
+
+
+def test_p2_payment_only_source_evidences_customer_payment_alone() -> None:
+    sources = _with_sources(replace(SYNTHETIC_LEDGER, proves=frozenset({"customer_payment"})))
+
+    result = assess_reconciliation(PAYMENT, (_credit(),), sources, CONTEXT)
+
+    assert result.customer_payment == "candidate"
+    assert result.collection_credit == "not_evidenced"
+    _never_final(result)
+
+
+def test_p2_settlement_cannot_borrow_authority_from_another_provider() -> None:
+    foreign_profile = replace(SYNTHETIC_SETTLEMENT, provider="pesapal")
+    foreign = _settlement(reference=ProviderReference("pesapal", "batch", "foreign-batch"))
+
+    result = assess_reconciliation(
+        PAYMENT, (_credit(), foreign), (SYNTHETIC_LEDGER, foreign_profile), CONTEXT
+    )
+
+    assert result.merchant_settlement != "candidate"
+    assert result.decision == "exception"
+    assert rec.PROVIDER_INCONSISTENT in result.reasons
+    _never_final(result)
+
+
+def test_p2_conflicting_version_under_another_reference_blocks_the_candidate() -> None:
+    corrected = _credit(reference=ProviderReference("daraja", "mpesa_receipt_number", "OTHER"))
+
+    result = _assess(_credit(), corrected)
+
+    assert result.decision == "exception"
+    assert rec.CONFLICTING_RECORD in result.reasons
+    assert result.collection_credit != "candidate"
+
+
+def test_p2_settlement_without_explicit_coverage_is_not_a_candidate() -> None:
+    uncovered = _settlement(reference=RECEIPT, covers=(), amount=Money(Decimal("5000"), "KES"))
+
+    result = _assess(_credit(), uncovered)
+
+    assert result.merchant_settlement != "candidate"
+    assert rec.SETTLEMENT_NOT_COVERED in result.reasons
+    _never_final(result)
+
+
+# --- Independent financial facts ---------------------------------------------------------
+
+
+def test_settlement_only_source_evidences_neither_payment_nor_credit() -> None:
+    record = _credit(source="synthetic_settlement")
+
+    result = _assess(record)
+
+    assert result.customer_payment == "not_evidenced"
+    assert result.collection_credit == "not_evidenced"
+    assert rec.FACT_NOT_DECLARED in result.reasons
+    assert result.decision == "unmatched"
+
+
+def test_correctly_declared_multi_capability_source_evidences_both_facts() -> None:
+    result = _assess(_credit())
+
+    assert (result.customer_payment, result.collection_credit) == ("candidate", "candidate")
+    assert rec.NO_CUSTOMER_PAYMENT not in result.reasons
+    assert rec.NO_CREDIT not in result.reasons
+
+
+def test_payment_only_source_still_flags_missing_collection_credit() -> None:
+    sources = _with_sources(replace(SYNTHETIC_LEDGER, proves=frozenset({"customer_payment"})))
+
+    result = assess_reconciliation(PAYMENT, (_credit(),), sources, CONTEXT)
+
+    assert result.decision == "candidate_match"
+    assert rec.NO_CREDIT in result.reasons
+    assert rec.AUTHORITY_POLICY_MISSING in result.reasons
+
+
+def test_provider_acknowledgement_is_never_financial_evidence() -> None:
+    acknowledgement = _credit(source="stk_initiation")
+
+    result = _assess(acknowledgement)
+
+    assert result.decision == "exception"
+    assert "candidate" not in (result.customer_payment, result.collection_credit)
+
+
+# --- Provider consistency ----------------------------------------------------------------
+
+
+def test_record_scope_from_another_provider_fails_closed() -> None:
+    record = _credit(scope=ProviderScope("pesapal", "card", "SYN-174379"))
+
+    result = _assess(record)
+
+    assert result.decision == "exception"
+    assert rec.PROVIDER_INCONSISTENT in result.reasons
+
+
+def test_settlement_covering_a_foreign_reference_fails_closed() -> None:
+    foreign = ProviderReference("pesapal", "order_tracking_id", "SYN-PESAPAL-1")
+    settlement = _settlement(covers=(RECEIPT, foreign))
+
+    result = _assess(_credit(), settlement)
+
+    assert result.decision == "exception"
+    assert rec.PROVIDER_INCONSISTENT in result.reasons
+    assert result.merchant_settlement != "candidate"
+
+
+def test_pesapal_source_cannot_authorize_an_mpesa_payment() -> None:
+    pesapal_ledger = replace(SYNTHETIC_LEDGER, provider="pesapal")
+    record = _credit(scope=ProviderScope("pesapal", "card", "SYN-174379"))
+
+    result = assess_reconciliation(PAYMENT, (record,), (pesapal_ledger,), CONTEXT)
+
+    assert result.decision == "exception"
+    assert "candidate" not in (result.customer_payment, result.collection_credit)
+
+
+def test_cross_kind_coverage_collision_does_not_link() -> None:
+    other_kind = ProviderReference("daraja", "synthetic_other_kind", RECEIPT.value)
+
+    result = _assess(_credit(), _settlement(covers=(other_kind,)))
+
+    assert rec.CROSS_PROVIDER_REFERENCE in result.reasons
+    assert result.merchant_settlement == "not_evidenced"
+    assert result.matched_record_ids == ("ledger-1",)
+
+
+def test_a_source_redeclared_with_other_terms_is_not_trusted() -> None:
+    stronger = replace(SYNTHETIC_LEDGER, proves=frozenset({"merchant_settlement"}))
+    sources = (*SOURCES, stronger)
+
+    result = assess_reconciliation(PAYMENT, (_credit(),), sources, CONTEXT)
+
+    assert result.decision == "exception"
+    assert rec.UNDECLARED_SOURCE in result.reasons
+
+
+# --- Source-record identity --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"reference": ProviderReference("daraja", "mpesa_receipt_number", "OTHER")},
+        {"amount": KES_100_50},
+        {"entry_type": "reversal"},
+        {"scope": ProviderScope("daraja", "mpesa", "SYN-OTHER")},
+    ],
+    ids=["reference", "amount", "entry_type", "integration_account"],
+)
+def test_one_record_id_with_different_content_is_a_conflict(changes: dict[str, object]) -> None:
+    for order in ((_credit(), _credit(**changes)), (_credit(**changes), _credit())):
+        result = _assess(*order)
+
+        assert result.decision == "exception"
+        assert rec.CONFLICTING_RECORD in result.reasons
+        assert result.collection_credit != "candidate"
+        _never_final(result)
+
+
+def test_same_record_id_in_different_source_scopes_is_not_a_conflict() -> None:
+    other_source = _credit(source="stk_callback")
+
+    result = _assess(_credit(), other_source)
+
+    assert rec.CONFLICTING_RECORD not in result.reasons
+    assert result.decision == "candidate_match"
+
+
+def test_unrelated_conflict_does_not_contaminate_a_valid_payment() -> None:
+    elsewhere = ProviderReference("daraja", "mpesa_receipt_number", "ELSEWHERE")
+    unrelated_a = _credit(record_id="ledger-7", reference=elsewhere)
+    unrelated_b = _credit(record_id="ledger-7", reference=elsewhere, amount=KES_100_50)
+
+    result = _assess(_credit(), unrelated_a, unrelated_b)
+
+    assert result.decision == "candidate_match"
+    assert rec.CONFLICTING_RECORD not in result.reasons
+    assert result.matched_record_ids == ("ledger-1",)
+
+
+# --- Settlement coverage -----------------------------------------------------------------
+
+
+def test_one_to_one_settlement_with_explicit_coverage_is_only_a_candidate() -> None:
+    result = _assess(_credit(), _settlement())
+
+    assert result.merchant_settlement == "candidate"
+    assert result.settlement_established is False
+    assert result.completion_established is False
+    assert result.finalized is False
+
+
+def test_settlement_covering_another_payment_does_not_match() -> None:
+    other = ProviderReference("daraja", "mpesa_receipt_number", "SYNRCPT999")
+
+    result = _assess(_credit(), _settlement(covers=(other,)))
+
+    assert result.merchant_settlement == "not_evidenced"
+    assert rec.NO_SETTLEMENT in result.reasons
+
+
+def test_batch_settlement_is_not_a_one_to_one_settlement() -> None:
+    other = ProviderReference("daraja", "mpesa_receipt_number", "SYNRCPT002")
+    batch = _settlement(covers=(RECEIPT, other), amount=Money(Decimal("200"), "KES"))
+
+    result = _assess(_credit(), batch)
+
+    assert result.merchant_settlement == "unverified"
+    assert rec.BATCH_UNALLOCATED in result.reasons
+    _never_final(result)
+
+
+def test_one_to_one_settlement_of_a_different_amount_is_not_allocated() -> None:
+    oversized = _settlement(amount=Money(Decimal("5000"), "KES"))
+
+    result = _assess(_credit(), oversized)
+
+    assert result.merchant_settlement == "unverified"
+    assert rec.SETTLEMENT_AMOUNT_UNALLOCATED in result.reasons
+
+
+def test_settlement_to_another_bank_account_is_an_exception() -> None:
+    result = _assess(_credit(), _settlement(payee_account="SYN-OTHER-BANK"))
+
+    assert result.decision == "exception"
+    assert rec.SETTLEMENT_DESTINATION_MISMATCH in result.reasons
+    assert result.merchant_settlement == "contradicted"
+
+
+def test_settlement_without_an_expected_destination_is_unverified() -> None:
+    payment = replace(PAYMENT, settlement_account=None)
+
+    result = _assess(_credit(), _settlement(), payment=payment)
+
+    assert result.merchant_settlement == "unverified"
+    assert rec.SETTLEMENT_DESTINATION_UNKNOWN in result.reasons
+
+
+def test_two_settlements_for_one_payment_are_an_exception() -> None:
+    result = _assess(_credit(), _settlement(), _settlement(record_id="settle-2"))
+
+    assert result.decision == "exception"
+    assert rec.DUPLICATE_SETTLEMENT in result.reasons
