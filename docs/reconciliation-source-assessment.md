@@ -54,7 +54,7 @@ This assessment establishes what financial evidence is available for reconciling
    - **Mock client:** `MockDarajaClient` returns `query_accepted` instead of claiming `completed`.
 2. **Wrong identifier sent to Transaction Status.**
    - `_transaction_status_payload` sends the `CheckoutRequestID` as `TransactionID`; the TODO is in the code.
-   - *Contained in #42 P0:* a reference proven to be a `CheckoutRequestID` is no longer sent (`unsupported_reference`, evidence `not_queried`). The correct identifier is still unverified; see `docs/transaction-status-contract.md`.
+   - *Contained in #42 P0 and #45:* no reference is sent at all (default-deny). A proven `CheckoutRequestID` gives `unsupported_reference`; any other reference gives `unverified_reference`. Both have evidence `not_queried`. The correct identifier is still unverified; see `docs/transaction-status-contract.md`.
    - That request is not keyed on an M-Pesa transaction receipt.
 3. **`MpesaReceiptNumber` called a "settlement identifier".**
    - The `provider_verification` docstring uses this term.

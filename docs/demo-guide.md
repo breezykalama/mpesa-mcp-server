@@ -216,6 +216,8 @@ The legacy MCP tool `initiate_stk_push` remains available for compatibility with
 
 The generic tools use the same `PaymentService`, `TransactionService`, provider abstraction, idempotency, rate limiting, approval workflow, audit logging, and governance controls.
 
+With the Daraja provider (including mock mode), `check_payment_status` sends no provider request (issue #45). It returns `unsupported_reference` for a stored `CheckoutRequestID` and `unverified_reference` for any other value. In both cases the payment outcome is unknown: it is not a failure, completion or settlement. A receipt-shaped input is not treated as verified. The Airtel mock provider still answers `query_accepted`.
+
 ## Local MCP Smoke Script
 
 For the fastest end-to-end demo, run the local smoke script:
