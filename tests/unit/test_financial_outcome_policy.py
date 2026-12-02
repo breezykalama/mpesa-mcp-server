@@ -674,3 +674,28 @@ def test_policy_is_pure_and_not_wired_anywhere() -> None:
             elif isinstance(node, ast.Name | ast.Attribute):
                 name = node.id if isinstance(node, ast.Name) else node.attr
                 assert name not in {"assess_financial_outcome", "assess_claim_outcome"}, path
+
+
+def test_agreeing_reports_never_hide_an_unresolved_query() -> None:
+    """Issue #30 (E2.3b side): the unresolved query stays visible and nothing is verified.
+
+    ``investigation_required`` for this combination is deliberately not asserted here:
+    making it ``True`` would require a recovery-case opening reason for a reported
+    outcome (see issue #30), which is pending a separate decision.
+    """
+
+    e, records = _base()
+    unresolved = e.unresolved_query()
+
+    result = _every_order([*records, e.callback("0"), e.query("0"), unresolved])
+
+    assert result.outcome == "provider_reported_success_unverified"
+    assert "provider_query_unresolved" in result.uncertainty_reasons
+    assert {r.source for r in result.reported_results} == {
+        "provider_callback",
+        "provider_stk_push_query",
+    }
+    assert "agreeing_sources_are_not_independent_authority" in result.notes
+    roles = {ref.evidence_id: ref.role for ref in result.evidence}
+    assert roles[unresolved.evidence_id] == "uncertainty"
+    _never_verified(result)
