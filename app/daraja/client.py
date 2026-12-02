@@ -108,7 +108,7 @@ class TransactionStatusResponse(BaseModel):
 
     provider: str = "daraja"
     rail: str = "mpesa"
-    checkout_request_id: str
+    checkout_request_id: str | None = None
     provider_transaction_id: str | None = None
     provider_reference: str | None = None
     result_code: str
@@ -123,33 +123,56 @@ TRANSACTION_STATUS_UNSUPPORTED_REFERENCE_DESCRIPTION = (
     "A Transaction Status request was not sent: a CheckoutRequestID is not a supported "
     "Transaction Status identifier; the payment outcome is unknown."
 )
+TRANSACTION_STATUS_UNVERIFIED_REFERENCE = "unverified_reference"
+TRANSACTION_STATUS_UNVERIFIED_REFERENCE_DESCRIPTION = (
+    "A Transaction Status request was not sent: the reference is not a verified, "
+    "provider-supported Transaction Status identifier; the payment outcome is unknown."
+)
+TRANSACTION_STATUS_REFUSED_STATUSES = frozenset(
+    {TRANSACTION_STATUS_UNSUPPORTED_REFERENCE, TRANSACTION_STATUS_UNVERIFIED_REFERENCE}
+)
 
 
-def unsupported_reference_status(reference: CheckoutRequestReference) -> TransactionStatusResponse:
-    """Refuse a Transaction Status request for a known CheckoutRequestID (issue #42).
+def refused_transaction_status(reference: str) -> TransactionStatusResponse:
+    """Refuse a Transaction Status request: the boundary is default-deny (issues #42, #45).
 
-    Nothing is sent: no OAuth token, no Transaction Status request and no substitute
-    query (STK Push Query is the API for a CheckoutRequestID, but it is never invoked
-    implicitly). The refusal is local, so it is neither a provider rejection nor a
-    payment outcome; ``error_category`` is ``validation_error`` because the reference,
-    not the provider, is the problem.
+    No reference is currently eligible to be sent as a Transaction Status
+    ``TransactionID``: the identifier contract is unverified, and nothing in this
+    repository authenticates a provider transaction identifier (callback receipts are
+    unsigned, and the asynchronous result is not ingested). So every reference is refused
+    before anything is sent: no OAuth token, no Transaction Status request and no
+    substitute query (STK Push Query is never invoked implicitly).
+
+    The decision does not depend on the reference's type, attributes or format. The
+    ``CheckoutRequestReference`` marker only selects the label: ``unsupported_reference``
+    for a reference proven to be a CheckoutRequestID, ``unverified_reference`` for
+    anything else, including a marked value whose type was lost. Both mean the payment
+    outcome is unknown; neither is a provider rejection or a payment outcome.
+    ``error_category`` is ``validation_error`` because the reference, not the provider,
+    is the problem. The refused value is never echoed as a provider identity.
     """
 
-    logger.warning(
-        "Transaction Status request refused for a CheckoutRequestID.",
-        extra={
-            "event_type": "daraja_transaction_status_refused",
-            "status": TRANSACTION_STATUS_UNSUPPORTED_REFERENCE,
-        },
+    known_checkout = isinstance(reference, CheckoutRequestReference)
+    status = (
+        TRANSACTION_STATUS_UNSUPPORTED_REFERENCE
+        if known_checkout
+        else TRANSACTION_STATUS_UNVERIFIED_REFERENCE
     )
-    value = str(reference)
+    logger.warning(
+        "Transaction Status request refused before sending.",
+        extra={"event_type": "daraja_transaction_status_refused", "status": status},
+    )
     return TransactionStatusResponse(
-        checkout_request_id=value,
-        provider_transaction_id=value,
-        provider_reference=value,
+        checkout_request_id=str(reference) if known_checkout else None,
+        provider_transaction_id=None,
+        provider_reference=None,
         result_code="",
-        result_description=TRANSACTION_STATUS_UNSUPPORTED_REFERENCE_DESCRIPTION,
-        status=TRANSACTION_STATUS_UNSUPPORTED_REFERENCE,
+        result_description=(
+            TRANSACTION_STATUS_UNSUPPORTED_REFERENCE_DESCRIPTION
+            if known_checkout
+            else TRANSACTION_STATUS_UNVERIFIED_REFERENCE_DESCRIPTION
+        ),
+        status=status,
         error_category="validation_error",
     )
 
@@ -269,21 +292,13 @@ class MockDarajaClient:
         )
 
     def check_transaction_status(self, checkout_request_id: str) -> TransactionStatusResponse:
-        """Return a fake Transaction Status acknowledgement.
+        """Refuse exactly as the real client does (default-deny; issues #42 and #45).
 
-        Like the real API's synchronous answer, this only acknowledges the query; it
-        never claims a payment outcome. A ``CheckoutRequestReference`` is refused exactly
-        as the real client refuses it.
+        No reference is eligible for a Transaction Status request, so mock mode never
+        fabricates an acknowledgement or a payment outcome either.
         """
 
-        if isinstance(checkout_request_id, CheckoutRequestReference):
-            return unsupported_reference_status(checkout_request_id)
-        return TransactionStatusResponse(
-            checkout_request_id=checkout_request_id,
-            result_code="0",
-            result_description="The service request is processed successfully.",
-            status="query_accepted",
-        )
+        return refused_transaction_status(checkout_request_id)
 
 
 class RealDarajaClient:
@@ -437,7 +452,23 @@ class RealDarajaClient:
         )
 
     def check_transaction_status(self, checkout_request_id: str) -> TransactionStatusResponse:
-        """Submit a Safaricom Daraja Transaction Status request.
+        """Refuse every Transaction Status request (default-deny; issues #42 and #45).
+
+        The eligible reference set is empty: no reference this application holds is a
+        verified, provider-supported ``TransactionID``. The answer is
+        ``unsupported_reference`` (a proven CheckoutRequestID) or ``unverified_reference``
+        (anything else), sent nowhere, with an unknown payment outcome. See
+        ``refused_transaction_status``.
+        """
+
+        return refused_transaction_status(checkout_request_id)
+
+    def _submit_transaction_status_request(self, transaction_id: str) -> TransactionStatusResponse:
+        """Send one Daraja Transaction Status request. Not reachable from production code.
+
+        Kept unchanged as the transport a future authorized mechanism would use once a
+        verified reference and result intake exist (issue #42). No application code calls
+        it; tests exercise it directly so the transport semantics stay covered.
 
         The synchronous answer only acknowledges or rejects the *request*; Daraja sends
         the transaction result asynchronously to ``ResultURL``, which this repository
@@ -453,15 +484,9 @@ class RealDarajaClient:
 
         Descriptions for rejected and unavailable requests are fixed text: no raw
         exception or provider error message is returned.
-
-        A ``CheckoutRequestReference`` is refused before any request (status
-        ``unsupported_reference``): a CheckoutRequestID is not a Transaction Status
-        ``TransactionID`` (issue #42).
         """
 
-        if isinstance(checkout_request_id, CheckoutRequestReference):
-            return unsupported_reference_status(checkout_request_id)
-
+        checkout_request_id = transaction_id
         payload = self._transaction_status_payload(checkout_request_id)
 
         try:

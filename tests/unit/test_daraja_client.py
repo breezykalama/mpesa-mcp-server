@@ -113,7 +113,7 @@ def test_real_daraja_client_selects_sandbox_base_url() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=sandbox_settings(), http_client=http_client)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "query_accepted"
     assert requests[0].url.host == "sandbox.safaricom.co.ke"
@@ -139,7 +139,7 @@ def test_real_daraja_client_selects_production_base_url() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=production_settings(), http_client=http_client)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "query_accepted"
     assert requests[0].url.host == "api.safaricom.co.ke"
@@ -195,7 +195,7 @@ def test_real_daraja_transaction_status_sends_expected_request() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=sandbox_settings(), http_client=http_client)
 
-    response = client.check_transaction_status("ws_CO_123")
+    response = client._submit_transaction_status_request("ws_CO_123")
 
     assert response.checkout_request_id == "ws_CO_123"
     assert response.status == "query_accepted"
@@ -224,7 +224,7 @@ def test_real_daraja_transaction_status_non_zero_response_is_request_rejection()
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=sandbox_settings(), http_client=http_client)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "request_rejected"  # a request, not a payment, outcome
     assert response.result_code == "1"
@@ -243,7 +243,7 @@ def test_real_daraja_oauth_timeout_is_handled() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=settings, http_client=http_client)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "unavailable"
     assert response.error_category == "timeout"
@@ -263,7 +263,7 @@ def test_real_daraja_transaction_status_timeout_is_handled() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=settings, http_client=http_client)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "unavailable"
     assert response.error_category == "timeout"
@@ -316,7 +316,7 @@ def test_real_daraja_retries_oauth_transient_failure() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=settings, http_client=http_client)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "query_accepted"
     assert oauth_calls == 2
@@ -338,7 +338,7 @@ def test_real_daraja_transaction_status_missing_credentials_raises_cleanly() -> 
     )
 
     try:
-        client.check_transaction_status("LKXXXX1234")
+        client._submit_transaction_status_request("LKXXXX1234")
     except ValueError as exc:
         assert "DARAJA_INITIATOR_NAME" in str(exc)
     else:
@@ -355,7 +355,7 @@ def test_real_daraja_transaction_status_network_failure_is_unavailable() -> None
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=sandbox_settings(), http_client=http_client)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "unavailable"
     assert response.result_code == ""
@@ -373,7 +373,7 @@ def test_real_daraja_transaction_status_http_failure_is_unavailable() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=sandbox_settings(), http_client=http_client)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "unavailable"
     assert response.result_code == ""
@@ -393,7 +393,7 @@ def test_real_daraja_transaction_status_invalid_json_is_unavailable() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=sandbox_settings(), http_client=http_client)
 
-    response = client.check_transaction_status("LKXXXX1234")
+    response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert response.status == "unavailable"
     assert response.result_code == ""
@@ -432,9 +432,9 @@ def test_daraja_circuit_breaker_opens_after_repeated_failures() -> None:
         circuit_breaker=circuit_breaker,
     )
 
-    first_response = client.check_transaction_status("LKXXXX1234")
-    second_response = client.check_transaction_status("LKXXXX1234")
-    third_response = client.check_transaction_status("LKXXXX1234")
+    first_response = client._submit_transaction_status_request("LKXXXX1234")
+    second_response = client._submit_transaction_status_request("LKXXXX1234")
+    third_response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert first_response.error_category == "provider_unavailable"
     assert second_response.error_category == "provider_unavailable"
@@ -488,10 +488,10 @@ def test_daraja_circuit_breaker_recovers_after_window() -> None:
         circuit_breaker=circuit_breaker,
     )
 
-    failed_response = client.check_transaction_status("LKXXXX1234")
+    failed_response = client._submit_transaction_status_request("LKXXXX1234")
     now = 31.0
     status_should_succeed = True
-    recovered_response = client.check_transaction_status("LKXXXX1234")
+    recovered_response = client._submit_transaction_status_request("LKXXXX1234")
 
     assert failed_response.error_category == "provider_unavailable"
     assert recovered_response.status == "query_accepted"
@@ -540,7 +540,7 @@ def transaction_status_error_response(status_code: int) -> TransactionStatusResp
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     client = RealDarajaClient(settings=settings, http_client=http_client)
 
-    return client.check_transaction_status("LKXXXX1234")
+    return client._submit_transaction_status_request("LKXXXX1234")
 
 
 # --- STK Push response integrity (PR #19) ----------------------------------------------

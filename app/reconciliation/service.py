@@ -41,6 +41,11 @@ _UNKNOWN_REASONS: dict[str, tuple[ProviderEvidence, str]] = {
         "No status request was sent: the reference is a CheckoutRequestID, which is not a "
         "supported Transaction Status identifier, so the payment outcome is unknown.",
     ),
+    "unverified_reference": (
+        "not_queried",
+        "No status request was sent: the reference is not a verified, provider-supported "
+        "Transaction Status identifier, so the payment outcome is unknown.",
+    ),
     "query_accepted": (
         "acknowledgement_only",
         "The provider only acknowledged the status query; its asynchronous result is "
@@ -54,8 +59,9 @@ class ReconciliationFinding(BaseModel):
 
     ``provider_evidence`` says what the provider answer was: a transaction-level
     ``provider_reported`` outcome, or ``acknowledgement_only``, ``request_rejected``,
-    ``unavailable``, ``not_queried`` (no request was sent because the reference is a
-    CheckoutRequestID) or ``unresolved``, none of which is a payment outcome. It is
+    ``unavailable``, ``not_queried`` (no request was sent: the Daraja Transaction Status
+    boundary refuses every reference, issues #42 and #45) or ``unresolved``, none of
+    which is a payment outcome. It is
     ``None`` for findings that involve no provider answer (stale pending).
     """
 
@@ -202,7 +208,8 @@ class ReconciliationService:
         reference = transaction.provider_transaction_id or transaction.checkout_request_id
         if reference == transaction.checkout_request_id:
             # The row's own CheckoutRequestID: proven, and never a Transaction Status
-            # TransactionID (issue #42). Any other stored value is of unknown kind.
+            # TransactionID (issue #42). Any other stored value is of unknown kind and is
+            # refused as unverified (issue #45); nothing is sent either way.
             reference = CheckoutRequestReference(reference)
         try:
             return self._payment_provider.check_transaction_status(reference)

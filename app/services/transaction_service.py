@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from app.audit.logger import AuditLoggerProtocol
 from app.observability.metrics import MetricsRecorder
 from app.payments.providers import PaymentProviderProtocol
-from app.payments.references import CheckoutRequestReference
+from app.payments.references import CheckoutRequestReference, classify_status_reference
 from app.safety.policy import PaymentActionRequest, PaymentPolicy
 from app.storage.repositories import PendingTransaction, TransactionRepositoryProtocol
 
@@ -31,6 +31,9 @@ class TransactionStatusServiceResponse(BaseModel):
     result_code: str | None = None
     result_description: str | None = None
     local_transaction: dict[str, Any] | None = None
+    reference_kind: str | None = None
+    reference_provenance: str | None = None
+    reference_verification: str | None = None
     errors: list[str] = Field(default_factory=list)
 
 
@@ -99,14 +102,18 @@ class TransactionService:
             "Transaction status query started.",
             extra={"event_type": "transaction_status_query_started"},
         )
-        # A reference that is a stored transaction's CheckoutRequestID is proven to be
-        # one; otherwise its kind is whatever the caller declared (issue #42).
-        reference = (
-            CheckoutRequestReference(checkout_request_id)
-            if local_transaction is not None
-            else checkout_request_id
+        # Provenance only (issues #42 and #45): a stored legacy transaction's
+        # CheckoutRequestID, or a value the caller's interface declares to be one, is a
+        # proven CheckoutRequestID; anything else is of unknown kind. No classification
+        # is a permission: the Daraja clients refuse every reference.
+        classification = classify_status_reference(
+            checkout_request_id,
+            declared_checkout=isinstance(checkout_request_id, CheckoutRequestReference),
+            legacy_provider=(local_transaction.provider if local_transaction is not None else None),
         )
-        provider_response = self._payment_provider.check_transaction_status(reference)
+        provider_response = self._payment_provider.check_transaction_status(
+            classification.provider_reference()
+        )
 
         self._audit_logger.log_event(
             "transaction_status_checked",
@@ -116,6 +123,9 @@ class TransactionService:
                 "local_transaction_id": (
                     local_transaction.transaction_id if local_transaction is not None else None
                 ),
+                "reference_kind": classification.kind,
+                "reference_provenance": classification.provenance,
+                "reference_verification": classification.verification,
             },
         )
 
@@ -138,6 +148,9 @@ class TransactionService:
             result_code=provider_response.result_code,
             result_description=provider_response.result_description,
             local_transaction=self._dump_local_transaction(local_transaction),
+            reference_kind=classification.kind,
+            reference_provenance=classification.provenance,
+            reference_verification=classification.verification,
         )
 
     def _dump_local_transaction(

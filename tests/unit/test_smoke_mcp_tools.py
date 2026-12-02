@@ -36,6 +36,13 @@ def test_smoke_mcp_tools_main_completes(capsys: pytest.CaptureFixture[str]) -> N
     assert legacy_flow["run_reconciliation"]["status"] == "ok"
     assert daraja_flow["provider"] == "daraja"
     assert airtel_flow["provider"] == "airtel_mock"
+    # Issue #45: Daraja status checks are refused for every current reference; nothing
+    # is sent and the outcome is unknown. The Airtel mock is unchanged.
+    daraja_status = daraja_flow["check_payment_status"]
+    assert daraja_status["status"] == "unverified_reference"
+    assert "provider_transaction_id" not in daraja_status["data"]
+    assert daraja_status["data"]["reference_verification"] == "unverified"
+    assert airtel_flow["check_payment_status"]["status"] == "query_accepted"
     assert '"initiate_stk_push"' in captured.out
     assert '"generic_airtel_mock_flow"' in captured.out
 

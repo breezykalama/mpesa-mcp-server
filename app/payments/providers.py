@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
-from app.daraja.client import DarajaClientProtocol
+from app.daraja.client import TRANSACTION_STATUS_REFUSED_STATUSES, DarajaClientProtocol
 
 
 class PaymentInitiationResponse(BaseModel):
@@ -27,11 +27,15 @@ class PaymentInitiationResponse(BaseModel):
 
 
 class PaymentStatusResponse(BaseModel):
-    """Generic payment status response."""
+    """Generic payment status response.
+
+    ``checkout_request_id`` is ``None`` when the provider refused a reference whose kind
+    is not a proven CheckoutRequestID (issue #45).
+    """
 
     provider: str = "daraja"
     rail: str = "mpesa"
-    checkout_request_id: str
+    checkout_request_id: str | None = None
     provider_transaction_id: str | None = None
     provider_reference: str | None = None
     result_code: str
@@ -95,9 +99,25 @@ class DarajaPaymentProvider:
         )
 
     def check_transaction_status(self, transaction_reference: str) -> PaymentStatusResponse:
-        """Check transaction status through Daraja."""
+        """Check transaction status through Daraja.
+
+        The reference is passed through untouched. The Daraja clients currently refuse
+        every reference (issue #45); a refused reference is never echoed back as a
+        ``provider_transaction_id`` or ``provider_reference``, since it is not an
+        authenticated provider identity.
+        """
 
         response = self._daraja_client.check_transaction_status(transaction_reference)
+        if response.status in TRANSACTION_STATUS_REFUSED_STATUSES:
+            return PaymentStatusResponse(
+                provider="daraja",
+                rail="mpesa",
+                checkout_request_id=response.checkout_request_id,
+                result_code=response.result_code,
+                result_description=response.result_description,
+                status=response.status,
+                error_category=response.error_category,
+            )
         return PaymentStatusResponse(
             provider="daraja",
             rail="mpesa",

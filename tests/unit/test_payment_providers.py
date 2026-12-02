@@ -25,17 +25,20 @@ def test_daraja_payment_provider_initiates_payment() -> None:
     assert response.response_code == "0"
 
 
-def test_daraja_payment_provider_checks_transaction_status() -> None:
+def test_daraja_payment_provider_refuses_transaction_status() -> None:
     provider = DarajaPaymentProvider(MockDarajaClient())
 
     response = provider.check_transaction_status("ws_CO_123")
 
-    assert response.checkout_request_id == "ws_CO_123"
+    # Default-deny (issue #45): nothing is sent and the value is not echoed as a
+    # provider identity.
+    assert response.status == "unverified_reference"
+    assert response.checkout_request_id is None
     assert response.provider == "daraja"
     assert response.rail == "mpesa"
-    assert response.provider_transaction_id == "ws_CO_123"
-    assert response.provider_reference == "ws_CO_123"
-    assert response.result_code == "0"
+    assert response.provider_transaction_id is None
+    assert response.provider_reference is None
+    assert response.result_code == ""
 
 
 def test_airtel_money_mock_provider_initiates_payment() -> None:

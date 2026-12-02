@@ -4,9 +4,10 @@ The Transaction Status request's ``TransactionID`` is an M-Pesa transaction iden
 (see ``docs/transaction-status-contract.md``; the exact requirement is UNVERIFIED). An
 STK Push ``CheckoutRequestID`` is a different identifier, answered by STK Push Query.
 Where a caller can *prove* that its reference is a CheckoutRequestID, the request is
-refused before any network call, and the payment outcome stays unknown. A reference
-whose kind cannot be proven is passed on unchanged: it is neither blocked nor treated
-as a verified receipt. Nothing substitutes another query.
+refused before any network call, and the payment outcome stays unknown. Since issue
+#45 a reference whose kind cannot be proven is refused too (``unverified_reference``;
+see ``test_transaction_status_default_deny.py``); it is never treated as a verified
+receipt. Nothing substitutes another query.
 
 Every provider here is a fake transport; no real provider request is made.
 """
@@ -173,6 +174,9 @@ def test_check_transaction_status_tool_never_sends_its_checkout_request_id() -> 
         "checkout_request_id": CHECKOUT,
         "status": REFUSAL,
         "local_transaction_id": None,
+        "reference_kind": "checkout_request_id",
+        "reference_provenance": "declared_checkout_request_id",
+        "reference_verification": "unverified",
     }
 
 
@@ -188,18 +192,16 @@ def test_check_payment_status_refuses_a_reference_proven_to_be_a_checkout_reques
     assert audit_logger.events[0].payload["local_transaction_id"] is not None
 
 
-def test_check_payment_status_passes_an_unproven_reference_unchanged() -> None:
-    """A reference of unknown kind is not blocked and not treated as a verified receipt."""
+def test_check_payment_status_refuses_an_unproven_reference() -> None:
+    """Issue #45: a reference of unknown kind is refused, never treated as a receipt."""
 
     service, recorder, _ = _transaction_service()
 
     response = check_payment_status_tool({"provider_transaction_id": UNTYPED}, service)
 
-    assert response.status == "query_accepted"  # an acknowledgement, never an outcome
-    assert recorder.transaction_ids == [UNTYPED]
-    assert recorder.paths.count(STATUS_PATH) == 1
-    assert STK_QUERY_PATH not in recorder.paths
-    assert STK_PUSH_PATH not in recorder.paths
+    _assert_refused_without_network(recorder)
+    assert response.status == "unverified_reference"
+    assert recorder.transaction_ids == []
 
 
 def test_blocked_request_is_still_a_refusal() -> None:
@@ -260,13 +262,14 @@ def test_reconciliation_without_provider_transaction_id_uses_and_refuses_the_che
     assert finding.provider_evidence == "not_queried"
 
 
-def test_reconciliation_passes_an_unproven_provider_reference_unchanged() -> None:
+def test_reconciliation_refuses_an_unproven_provider_reference() -> None:
     service, recorder = _reconciliation(_repository(provider_transaction_id=UNTYPED))
 
     (finding,) = service.run_reconciliation().findings
 
-    assert recorder.transaction_ids == [UNTYPED]
-    assert finding.provider_evidence == "acknowledgement_only"
+    _assert_refused_without_network(recorder)
+    assert finding.provider_status == "unverified_reference"
+    assert finding.provider_evidence == "not_queried"
 
 
 def test_mcp_reconciliation_reports_not_queried() -> None:
