@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from app.approvals.durable_routes import get_durable_approval_store
 from app.approvals.durable_store import DurableApprovalStore
 from app.approvals.postgres_repository import (
     MAX_EXPIRY_BATCH_SIZE,
@@ -35,6 +36,7 @@ from app.approvals.postgres_repository import (
     ExpiryOutcome,
     PostgresApprovalRepository,
 )
+from app.auth.security import get_operator_principal
 from app.bootstrap.container import AppContainer
 from app.callbacks.routes import get_app_container
 from app.config import Settings
@@ -49,6 +51,7 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, verified_human
+from tests.integration.postgres_support import create_owned_approval
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 TRUSTED_ISSUERS = frozenset({VERIFIED_TEST_ISSUER})
@@ -128,7 +131,8 @@ def _create(
     """Create a request whose deadline is ``expires_in`` from the database clock."""
 
     now = _database_now(engine)
-    return repository.create(
+    return create_owned_approval(
+        repository,
         action="initiate_stk_push",
         payload=PAYMENT_PAYLOAD,
         reason="High-value payment requires approval",
@@ -338,7 +342,10 @@ def test_expiry_preserves_snapshots_and_decision_history(
     record = outcome.record
     assert record.approval.status == "expired"
     assert record.version == 3
-    assert record.approval.payload == created.approval.payload == PAYMENT_PAYLOAD
+    assert record.approval.payload == created.approval.payload
+    assert {k: v for k, v in record.approval.payload.items() if k != "idempotency_key"} == {
+        k: v for k, v in PAYMENT_PAYLOAD.items() if k != "idempotency_key"
+    }
     assert record.payload_hash == created.payload_hash
     assert record.payload_hash_algorithm == created.payload_hash_algorithm
     assert record.policy_version == created.policy_version
@@ -549,6 +556,14 @@ def test_decision_versus_expiry_at_the_deadline_has_one_terminal_outcome(
 # --- Reads, isolation and failure ------------------------------------------------------
 
 
+def _scoped_store(
+    store: DurableApprovalStore, repository: PostgresApprovalRepository
+) -> DurableApprovalStore:
+    store._repository = repository  # noqa: SLF001 - the repository trusting the test issuer
+    store._reader = repository  # noqa: SLF001
+    return store
+
+
 def test_operator_reads_reflect_persisted_expiry(
     postgres_url: str,
     engine: Engine,
@@ -568,6 +583,10 @@ def test_operator_reads_reflect_persisted_expiry(
     assert store.expire_request(expired_id).expired is True
 
     app.dependency_overrides[get_app_container] = lambda: container
+    # Issue #48: durable reads need a verified human approver of the owner issuer, so the
+    # read goes through the owner-scoped repository with such an operator.
+    app.dependency_overrides[get_durable_approval_store] = lambda: _scoped_store(store, repository)
+    app.dependency_overrides[get_operator_principal] = lambda: verified_human("reader-d43")
     try:
         client = TestClient(app)
         expired_body = client.get(f"/durable-approvals/{expired_id}").json()["approval"]

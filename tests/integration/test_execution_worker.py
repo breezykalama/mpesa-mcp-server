@@ -22,7 +22,6 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from app.approvals.durable_decisions import DurableApprovalDecisionService
 from app.approvals.durable_store import DurableApprovalStore
 from app.approvals.postgres_repository import PostgresApprovalRepository
 from app.auth.execution_identity import ExecutionAuthenticator, VerifiedExecutionIdentity
@@ -48,7 +47,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from tests.account_scope_fixtures import ScopedDaraja
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, application_principal, verified_human
 from tests.integration import postgres_target, preparation_harness
-from tests.integration.postgres_support import POSTGRES_URL_ENV
+from tests.integration.postgres_support import POSTGRES_URL_ENV, decide_owned_or_historically
 from tests.integration.preparation_harness import (
     DisposablePreparationHarness,
     HarnessOutcome,
@@ -181,9 +180,12 @@ def _approved(
     )
     assert admitted.approval_id is not None, admitted
     if approve:
-        DurableApprovalDecisionService(
-            PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED)
-        ).approve(admitted.approval_id, reviewer=verified_human("bob"))
+        # MCP-agent requests have no owner (issue #48): approved as before #48.
+        decide_owned_or_historically(
+            PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED),
+            admitted.approval_id,
+            verified_human("bob"),
+        )
     return admitted.approval_id
 
 

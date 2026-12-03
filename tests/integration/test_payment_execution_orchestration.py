@@ -56,6 +56,7 @@ from tests.identity_fixtures import (
     static_token_identity,
     verified_human,
 )
+from tests.integration.postgres_support import decide_owned_or_historically
 from tests.unit.test_execution_identity import (
     EXECUTOR,
     execution_token,
@@ -199,7 +200,13 @@ def _approved(
     approval_id, _intent_key = _admit(session_factory, requester=requester, amount=amount)
     decisions = _decisions(session_factory)
     for approver in approvers:
-        decisions.approve(approval_id, reviewer=verified_human(approver))
+        # MCP-agent requests have no owner and can no longer be decided (issue #48); they
+        # are approved as before #48 so execution can be shown to refuse them on its own.
+        decide_owned_or_historically(
+            decisions._repository,  # noqa: SLF001
+            approval_id,
+            verified_human(approver),
+        )
     return approval_id
 
 
@@ -383,7 +390,9 @@ def test_approval_without_an_admission_record_is_refused(
         request_origin="operator:human",
     )
     approval_id = record.approval.approval_id
-    _decisions(session_factory).approve(approval_id, reviewer=verified_human("bob"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository, approval_id, verified_human("bob"), "approve"
+    )
 
     _refused(orchestrator.prepare(approval_id, executor=_executor()), "admission_not_found")
     assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
@@ -434,7 +443,9 @@ def test_rejected_approval_is_not_prepared(
     engine: Engine,
 ) -> None:
     approval_id, _ = _admit(session_factory)
-    _decisions(session_factory).reject(approval_id, reviewer=verified_human("bob"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository, approval_id, verified_human("bob"), "reject"
+    )
 
     _refused(orchestrator.prepare(approval_id, executor=_executor()), "approval_rejected")
     assert _rows(engine, approval_id) == [0, 0, 0, 0, 0]
@@ -495,7 +506,9 @@ def test_persisted_self_approval_is_refused(
     with monkeypatch.context() as patched:
         # Simulates a self-approval persisted without the decision-time check.
         patched.setattr(postgres_repository, "_is_payment_requester", lambda *_a: False)
-        _decisions(session_factory).approve(approval_id, reviewer=verified_human("alice"))
+        decide_owned_or_historically(
+            _decisions(session_factory)._repository, approval_id, verified_human("alice"), "approve"
+        )
 
     result = orchestrator.prepare(approval_id, executor=_executor())
 

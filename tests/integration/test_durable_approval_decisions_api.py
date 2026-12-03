@@ -47,6 +47,7 @@ from tests.identity_fixtures import (
     static_token_identity,
     verified_human,
 )
+from tests.integration.postgres_support import create_owned_approval, link_verified_admission
 from tests.unit.test_oidc_jwks_provider import AUDIENCE, ISSUER, create_key_pair, create_token
 from tests.unit.test_production_config_gate import HARDENED_PRODUCTION
 
@@ -152,15 +153,33 @@ def _store(container: AppContainer) -> DurableApprovalStore:
     return container.durable_approval_store
 
 
-def _create(container: AppContainer, payload: dict[str, Any] = LOW_RISK_PAYLOAD) -> str:
-    record = _store(container).create_approval_request(
+def _create(
+    container: AppContainer,
+    payload: dict[str, Any] = LOW_RISK_PAYLOAD,
+    *,
+    owner_issuer: str | None = ISSUER,
+) -> str:
+    """A durable request owned by ``owner_issuer`` (issue #48); ``None``: ownerless."""
+
+    owned = owner_issuer is not None
+    if owned:
+        payload = {**payload, "idempotency_key": f"{payload['idempotency_key']}-{uuid4().hex[:12]}"}
+    store = _store(container)
+    record = store.create_approval_request(
         action="initiate_stk_push",
         payload=payload,
         reason="Amount exceeds the configured STK push limit.",
-        request_origin="mcp_agent",
+        request_origin="operator" if owned else "mcp_agent",
         correlation_id=str(uuid4()),
     )
-    return record.approval.approval_id
+    approval_id = record.approval.approval_id
+    if owned:
+        link_verified_admission(
+            store._repository._session_factory,  # noqa: SLF001
+            approval_id,
+            issuer=owner_issuer,
+        )
+    return approval_id
 
 
 def _token(subject: str, *, groups: list[str] | None = None, **claims: object) -> str:
@@ -257,7 +276,10 @@ def test_verified_human_approves_durable_request_without_execution(
     )
     after = _store(container).get_approval_request(approval_id)
     assert after is not None
-    assert after.approval.payload == before.approval.payload == LOW_RISK_PAYLOAD
+    assert after.approval.payload == before.approval.payload
+    assert {k: v for k, v in after.approval.payload.items() if k != "idempotency_key"} == {
+        k: v for k, v in LOW_RISK_PAYLOAD.items() if k != "idempotency_key"
+    }
     assert after.payload_hash == before.payload_hash
     assert after.policy_snapshot == before.policy_snapshot
     assert after.policy_version == before.policy_version
@@ -361,21 +383,19 @@ def test_expired_request_refuses_decisions(
 ) -> None:
     container = make_container()
     now = datetime.now(UTC)
-    approval_id = (
-        _store(container)
-        ._repository.create(  # noqa: SLF001 - backdated creation for the expiry case
-            action="initiate_stk_push",
-            payload=LOW_RISK_PAYLOAD,
-            reason="Expired durable request",
-            created_at=now - timedelta(hours=2),
-            expires_at=now - timedelta(hours=1),
-            required_reviewers=1,
-            policy_version="approval-policy/v1",
-            policy_snapshot={"required_reviewers": 1},
-            requested_by="mcp_agent",
-        )
-        .approval.approval_id
-    )
+    approval_id = create_owned_approval(
+        _store(container)._repository,  # noqa: SLF001 - backdated creation for expiry
+        owner_issuer=ISSUER,
+        action="initiate_stk_push",
+        payload=LOW_RISK_PAYLOAD,
+        reason="Expired durable request",
+        created_at=now - timedelta(hours=2),
+        expires_at=now - timedelta(hours=1),
+        required_reviewers=1,
+        policy_version="approval-policy/v1",
+        policy_snapshot={"required_reviewers": 1},
+        requested_by="mcp_agent",
+    ).approval.approval_id
 
     for decision in ("approve", "reject"):
         response = _decide(container, approval_id, decision, _token(f"human-{decision}"))

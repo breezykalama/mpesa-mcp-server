@@ -41,6 +41,7 @@ from tests.identity_fixtures import (
     static_token_identity,
     verified_human,
 )
+from tests.integration.postgres_support import create_owned_approval
 
 PAYMENT_PAYLOAD: dict[str, Any] = {
     "phone_number": "254700000000",
@@ -80,7 +81,7 @@ def _create(
         "requested_by": "mcp_agent",
     }
     values.update(overrides)
-    return repository.create(**values)
+    return create_owned_approval(repository, **values)
 
 
 def _reviewer(index: int | str) -> OperatorIdentity:
@@ -265,17 +266,20 @@ def test_duplicate_detection_uses_issuer_and_subject(
     approval_id = _create(repository, required_reviewers=2).approval.approval_id
 
     repository.record_decision(approval_id, reviewer=_reviewer("same"), decision="approve")
-    outcome = repository.record_decision(
-        approval_id,
-        reviewer=verified_human(subject="reviewer-same", issuer=other_issuer),
-        decision="approve",
-    )
+    # The same subject under another trusted issuer is a different identity, never a
+    # duplicate. Since issue #48 it also may not decide a request owned by another
+    # issuer: refused exactly like an unknown request, recording nothing.
+    with pytest.raises(ApprovalRequestNotFoundError):
+        repository.record_decision(
+            approval_id,
+            reviewer=verified_human(subject="reviewer-same", issuer=other_issuer),
+            decision="approve",
+        )
 
-    assert outcome.status == "approved"
-    _, _, rows = _state(engine, approval_id)
+    status, _, rows = _state(engine, approval_id)
+    assert status == "pending"
     assert {(subject, issuer) for subject, issuer, _ in rows} == {
         ("reviewer-same", VERIFIED_TEST_ISSUER),
-        ("reviewer-same", other_issuer),
     }
 
 
@@ -388,8 +392,14 @@ def test_snapshots_unchanged_by_decisions(repository: PostgresApprovalRepository
     final = repository.record_decision(approval_id, reviewer=_reviewer("b"), decision="approve")
 
     record = final.record
-    assert record.approval.payload == PAYMENT_PAYLOAD
-    assert record.payload_hash == created.payload_hash == canonical_payload_hash(PAYMENT_PAYLOAD)
+    # Unchanged by decisions: the stored payload (its intent key made unique so the
+    # request can carry its owner, issue #48) and its hash.
+    assert record.approval.payload == created.approval.payload
+    assert {k: v for k, v in record.approval.payload.items() if k != "idempotency_key"} == {
+        k: v for k, v in PAYMENT_PAYLOAD.items() if k != "idempotency_key"
+    }
+    assert record.payload_hash == created.payload_hash
+    assert record.payload_hash == canonical_payload_hash(created.approval.payload)
     assert record.policy_version == created.policy_version
     assert record.policy_snapshot == created.policy_snapshot
     assert record.approval.required_reviewers == created.approval.required_reviewers

@@ -47,7 +47,7 @@ from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, verified_human
-from tests.integration.postgres_support import alembic_config
+from tests.integration.postgres_support import alembic_config, create_owned_approval
 
 PREVIOUS_REVISION = "0010_payment_execution_evidence"
 CHECK_VIOLATION = "23514"
@@ -110,7 +110,8 @@ def _initiated(
     checkout = checkout or f"ws_CO_{uuid4().hex[:16]}"
     with approvals._session_factory() as session:  # noqa: SLF001 - database clock
         now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
-    record = approvals.create(
+    record = create_owned_approval(
+        approvals,
         action="initiate_stk_push",
         payload=PAYLOAD,
         reason="High-value payment requires approval",

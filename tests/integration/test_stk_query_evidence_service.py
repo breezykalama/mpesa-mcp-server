@@ -42,6 +42,7 @@ from app.services.payment_service import PaymentService
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, verified_human
+from tests.integration.postgres_support import create_owned_approval
 from tests.unit.test_daraja_client import sandbox_settings
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -127,7 +128,8 @@ def _attempt(
     approvals, claims, evidence = repositories
     with approvals._session_factory() as session:  # noqa: SLF001 - database clock
         now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
-    record = approvals.create(
+    record = create_owned_approval(
+        approvals,
         action="initiate_stk_push",
         payload=PAYLOAD,
         reason="High-value payment requires approval",

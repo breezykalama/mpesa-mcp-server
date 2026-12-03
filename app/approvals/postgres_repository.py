@@ -30,6 +30,7 @@ from app.approvals.integrity import (
     canonical_payload_json,
 )
 from app.approvals.models import ApprovalRequest, ApprovalStatus
+from app.approvals.request_scope import owned_by_issuer, owner_issuer
 from app.approvals.reviewer import VerifiedReviewer, normalize_trusted_issuers
 from app.auth.oidc import OperatorIdentity
 from app.infrastructure.health import InfrastructureUnavailableError
@@ -295,6 +296,34 @@ class PostgresApprovalRepository:
         except SQLAlchemyError as exc:
             raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
 
+    def get_for_reviewer(
+        self, approval_id: str, *, reviewer: OperatorIdentity
+    ) -> DurableApprovalRecord | None:
+        """Return the request only to a verified human approver of its owner issuer.
+
+        The reviewer is verified first (human, OIDC JWKS, approver role, trusted issuer;
+        ``ReviewerNotEligibleError`` otherwise), before anything is looked up. A request
+        owned by another issuer, or with no proven owner (issue #48), is ``None``,
+        exactly like an unknown ID: nothing about it is returned.
+        """
+
+        verified = VerifiedReviewer.from_identity(
+            reviewer, trusted_issuers=self._trusted_reviewer_issuers
+        )
+        try:
+            with self._session_factory() as session:
+                model = session.scalars(
+                    select(ApprovalRequestModel).where(
+                        ApprovalRequestModel.approval_id == approval_id,
+                        owned_by_issuer(ApprovalRequestModel.approval_id, verified.issuer),
+                    )
+                ).one_or_none()
+                if model is None:
+                    return None
+                return _to_record(model, _load_decisions(session, approval_id))
+        except SQLAlchemyError as exc:
+            raise InfrastructureUnavailableError(STORAGE_UNAVAILABLE_MESSAGE) from exc
+
     def list_by_status(self, status: ApprovalStatus) -> list[DurableApprovalRecord]:
         """Return approval requests with ``status``, oldest first."""
 
@@ -395,7 +424,9 @@ class PostgresApprovalRepository:
 
         1. verifies the reviewer (verified human, approver role, trusted issuer);
         2. locks the approval row with ``SELECT ... FOR UPDATE`` so concurrent decisions
-           on the same approval serialize in the database, across processes and workers;
+           on the same approval serialize in the database, across processes and workers,
+           and refuses (as not found) a reviewer outside the request's owner issuer or a
+           request with no proven owner (issue #48);
         3. re-checks payload integrity, ``pending`` status and expiry (database clock);
         4. refuses a second decision by the same issuer + subject, including
            approve-then-reject, and refuses an approval by the verified requester of an
@@ -460,6 +491,11 @@ class PostgresApprovalRepository:
             .execution_options(populate_existing=True)
         ).one_or_none()
         if model is None:
+            raise ApprovalRequestNotFoundError("Approval request not found.")
+        # Issue #48: only a reviewer of the request's owner issuer may decide it. Checked
+        # under the row lock and before anything else about the request is examined, so
+        # an out-of-scope or ownerless request is refused exactly like an unknown one.
+        if owner_issuer(session, approval_id) != reviewer.issuer:
             raise ApprovalRequestNotFoundError("Approval request not found.")
 
         _verify_payload_integrity(model)

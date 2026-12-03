@@ -47,6 +47,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import verified_human
+from tests.integration.postgres_support import create_owned_approval
 from tests.integration.test_recovery_operations import (
     PAYLOAD,
     CountingClient,
@@ -200,7 +201,9 @@ def _open_case(
     checkout = f"ws_CO_{uuid4().hex[:16]}"
     with approvals._session_factory() as session:  # noqa: SLF001 - database clock
         now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
-    record = approvals.create(
+    record = create_owned_approval(
+        approvals,
+        owner_issuer=approver_issuer,
         action="initiate_stk_push",
         payload=PAYLOAD,
         reason="High-value payment requires approval",

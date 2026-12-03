@@ -72,7 +72,7 @@ from tests.identity_fixtures import (
     static_token_identity,
     verified_human,
 )
-from tests.integration.postgres_support import link_verified_admission
+from tests.integration.postgres_support import decide_owned_or_historically, link_verified_admission
 from tests.unit.test_execution_identity import (
     EXECUTOR,
     execution_token,
@@ -298,9 +298,9 @@ def _approved(approvals: PostgresApprovalRepository, intent: PaymentIntent) -> s
     )
     approval_id = record.approval.approval_id
     link_verified_admission(approvals._session_factory, approval_id)  # noqa: SLF001
-    approvals.record_decision(
-        approval_id, reviewer=verified_human(f"approver-{uuid4()}"), decision="approve"
-    )
+    # A second approval for an already admitted intent has no owner (issue #48): it is
+    # approved as before #48, so the dispatch guards can be shown to refuse it.
+    decide_owned_or_historically(approvals, approval_id, verified_human(f"approver-{uuid4()}"))
     return approval_id
 
 

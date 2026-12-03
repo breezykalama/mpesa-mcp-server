@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 import weakref
+from typing import Any
+from uuid import uuid4
 
 import pytest
 from alembic import command
@@ -147,7 +149,15 @@ VERIFIED_REQUESTER_SUBJECT = "verified-requester-e33b"
 """Requester recorded by ``link_verified_admission``; distinct from every test approver."""
 
 
-def link_verified_admission(session_factory: object, approval_id: str) -> None:
+def link_verified_admission(
+    session_factory: object,
+    approval_id: str,
+    *,
+    issuer: str | None = None,
+    subject: str = VERIFIED_REQUESTER_SUBJECT,
+    principal_type: str = "application",
+    requester_type: str = "operator",
+) -> None:
     """Record the admission that binds a pending approval to a verified requester.
 
     Since E3.3b, preparation requires the persisted admission of a verified (OIDC JWKS)
@@ -155,6 +165,10 @@ def link_verified_admission(session_factory: object, approval_id: str) -> None:
     directly call this right after creating the approval, as admission would. Admission
     binds an intent key to exactly one approval, so a second approval for an already
     admitted intent is left unlinked (and is never preparable).
+
+    Since issue #48 the admission also establishes the request's owner issuer: only a
+    verified human approver of ``issuer`` (default: the verified test issuer) may read
+    or decide it. ``requester_type="mcp_agent"`` records an ownerless request.
     """
 
     from app.storage.models import ApprovalRequestModel, PaymentIntentAdmissionModel
@@ -174,10 +188,133 @@ def link_verified_admission(session_factory: object, approval_id: str) -> None:
                 payload_hash=approval.payload_hash,
                 amount=approval.payment_payload["amount"],
                 currency="KES",
-                requester_type="operator",
-                requester_issuer=VERIFIED_TEST_ISSUER,
-                requester_subject=VERIFIED_REQUESTER_SUBJECT,
-                requester_principal_type="application",
+                requester_type=requester_type,
+                requester_issuer=None
+                if requester_type == "mcp_agent"
+                else (issuer or VERIFIED_TEST_ISSUER),
+                requester_subject=None if requester_type == "mcp_agent" else subject,
+                requester_principal_type=None if requester_type == "mcp_agent" else principal_type,
                 admitted_at=func.clock_timestamp(),
             )
         )
+
+
+def create_owned_approval(
+    repository: Any, *, owner_issuer: str | None = None, **values: Any
+) -> Any:
+    """Create a durable approval request that carries its own owner (issue #48).
+
+    Ownership comes only from an operator admission, whose intent key must equal the
+    payload's ``idempotency_key`` and is unique. For an ownable payment request
+    (``initiate_stk_push`` with a string idempotency key and an integer amount) the key
+    is made unique and an admission by the verified test requester (issuer
+    ``owner_issuer``, default ``VERIFIED_TEST_ISSUER``) is linked, so verified human
+    approvers of that issuer may decide it. Any other request is created unchanged and
+    stays ownerless.
+    """
+
+    payload = values.get("payload")
+    amount = payload.get("amount") if isinstance(payload, dict) else None
+    ownable = (
+        values.get("action") == "initiate_stk_push"
+        and isinstance(payload, dict)
+        and isinstance(payload.get("idempotency_key"), str)
+        and isinstance(amount, int)
+        and not isinstance(amount, bool)
+    )
+    if ownable:
+        assert isinstance(payload, dict)
+        values["payload"] = {
+            **payload,
+            "idempotency_key": f"{payload['idempotency_key']}-{uuid4().hex[:12]}",
+        }
+    record = repository.create(**values)
+    if ownable:
+        link_verified_admission(
+            repository._session_factory,  # noqa: SLF001
+            record.approval.approval_id,
+            issuer=owner_issuer,
+        )
+    return record
+
+
+def approve_historically(
+    session_factory: Any,
+    approval_id: str,
+    *,
+    issuer: str | None = None,
+    subject: str | None = None,
+    decision: str = "approve",
+) -> None:
+    """Record a human approval as it could have been recorded before issue #48.
+
+    Direct SQL, through the existing triggers (an append-only decision and the pending
+    -> approved transition), bypassing today's owner check. Used only to model historical
+    approvals of requests that no longer accept decisions (ownerless, cross-issuer or
+    malformed), so later stages can be shown to refuse them on their own.
+    """
+
+    from app.storage.models import ApprovalDecisionModel, ApprovalRequestModel
+    from sqlalchemy import func, update
+    from tests.identity_fixtures import VERIFIED_TEST_ISSUER
+
+    with session_factory() as session, session.begin():
+        approval = session.get(ApprovalRequestModel, approval_id)
+        assert approval is not None and approval.status == "pending"
+        session.add(
+            ApprovalDecisionModel(
+                decision_id=str(uuid4()),
+                approval_id=approval_id,
+                payload_hash=approval.payload_hash,
+                decision=decision,
+                reviewer_issuer=issuer or VERIFIED_TEST_ISSUER,
+                reviewer_subject=subject or f"historical-approver-{uuid4().hex[:8]}",
+                reviewer_email=None,
+                reviewer_display_name="Historical Approver",
+                reviewer_roles=["approver"],
+                authentication_method="oidc_jwks",
+                principal_type="human",
+                comment=None,
+                correlation_id=None,
+                decided_at=func.clock_timestamp(),
+            )
+        )
+        session.flush()
+        session.execute(
+            update(ApprovalRequestModel)
+            .where(ApprovalRequestModel.approval_id == approval_id)
+            .values(
+                status="approved" if decision == "approve" else "rejected",
+                resolved_at=func.clock_timestamp(),
+                version=approval.version + 1,
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+
+def decide_owned_or_historically(
+    repository: Any, approval_id: str, reviewer: Any, decision: str = "approve"
+) -> None:
+    """Decide through the repository, or historically when the request has no owner.
+
+    Requests with a proven owner (issue #48) are decided normally, so every decision
+    rule still applies. Requests that can no longer be decided (ownerless: ``mcp_agent``,
+    no admission, a malformed payload, another action, or a second approval for an
+    already admitted intent) get the decision recorded as before issue #48, so tests can
+    show that preparation and execution refuse such historical data on their own.
+    """
+
+    from app.approvals.request_scope import owner_issuer
+
+    with repository._session_factory() as session:  # noqa: SLF001
+        owner = owner_issuer(session, approval_id)
+    if owner is None:
+        approve_historically(
+            repository._session_factory,  # noqa: SLF001
+            approval_id,
+            issuer=reviewer.issuer,
+            subject=reviewer.subject,
+            decision=decision,
+        )
+        return
+    repository.record_decision(approval_id, reviewer=reviewer, decision=decision)

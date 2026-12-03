@@ -43,6 +43,7 @@ from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.account_scope_fixtures import OTHER_ACCOUNT_SCOPE, TEST_ACCOUNT_SCOPE
+from tests.identity_fixtures import application_principal
 from tests.integration.postgres_support import alembic_config, reset_disposable_schema
 from tests.integration.postgres_target import verified_connection
 from tests.integration.test_dispatch_account_scope import (
@@ -219,8 +220,14 @@ def test_the_wired_approval_view_shows_the_approved_account_and_no_credentials(
     from tests.identity_fixtures import verified_human
 
     store = DurableApprovalStore.from_settings(_settings(), session_factory)
+    # Issue #48: only an approver of the request's owner issuer may read it, so the
+    # request comes from a verified operator of the test issuer, read with a reader
+    # trusting that issuer.
+    store._reader = PostgresApprovalRepository(  # noqa: SLF001
+        session_factory, trusted_reviewer_issuers=TRUSTED
+    )
     result = _admission(session_factory, DarajaPaymentProvider(HandoffDaraja())).admit(
-        _request(), requester=MCP_AGENT
+        _request(), requester=application_principal()
     )
     assert result.approval_id is not None
     container = AppContainer.mock()

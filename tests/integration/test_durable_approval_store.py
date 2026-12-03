@@ -345,6 +345,7 @@ def test_store_exposes_no_decision_operations() -> None:
         "create_approval_request",
         "create_approval_request_within",  # E3.3a admission; creation only
         "get_approval_request",
+        "get_approval_request_for",  # issue #48: owner-scoped, read-only
         "list_requests",
         "expire_request",
         "expire_due_requests",

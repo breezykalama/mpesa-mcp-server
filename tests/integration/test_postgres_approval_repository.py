@@ -407,6 +407,7 @@ def test_repository_exposes_no_generic_mutation_operations() -> None:
         "create",
         "create_within",
         "get",
+        "get_for_reviewer",  # issue #48: owner-scoped, read-only
         "list_by_status",
         "list_decisions",
         "record_decision",
