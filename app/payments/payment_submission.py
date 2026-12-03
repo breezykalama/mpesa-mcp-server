@@ -55,6 +55,13 @@ Safety rules:
   any provider contact if its request would use another account; past the boundary that
   refusal is recorded as ``uncertain`` and never resent. Account identifiers are never
   logged or put in a refusal reason.
+* Since E3.6b.3b the account must also be the one the human approved: the approval
+  payload (v2) embeds it under the same digest. A new reservation, the continuation of a
+  ``reserved`` one and the boundary all require the adapter's scope (and the reserved
+  scope) to equal the approved one (``integration_account_not_approved``); a legacy v1
+  approval covers no account and never authorizes new execution
+  (``approval_account_unbound``). Nothing is written or sent on refusal. Crossed
+  operations are still replayed from their durable record before any of this.
 * Nothing in the application container, HTTP routes or MCP tools builds or calls this
   service, and the production ``APPROVAL_PERSISTENCE`` gate is unchanged.
 """
@@ -163,6 +170,8 @@ SubmissionStatus = Literal[
     "integration_account_unavailable",
     "integration_account_inconsistent",
     "integration_account_mismatch",
+    "integration_account_not_approved",
+    "approval_account_unbound",
     "storage_unavailable",
 ]
 
@@ -190,6 +199,10 @@ REASONS: dict[str, str] = {
     "payment's provider and rail; nothing was reserved or sent.",
     "integration_account_mismatch": "The provider account differs from the account this "
     "dispatch was reserved for; nothing was sent.",
+    "integration_account_not_approved": "The provider account is not the account the human "
+    "approval covers; nothing was reserved or sent.",
+    "approval_account_unbound": "The approval covers no provider account (a legacy "
+    "approval); it never authorizes new execution and nothing was sent.",
     "storage_unavailable": "Execution storage is unavailable; nothing was sent by this call.",
 }
 
@@ -421,9 +434,15 @@ class PaymentSubmissionService:
             if record.account_scope != account_scope:
                 # Never replaced: only the reserved account may continue it.
                 raise _Stop(_result("integration_account_mismatch", operation=record))
+            refusal = _approved_account_refusal(context.intent.account_scope, record.account_scope)
+            if refusal is not None:
+                raise _Stop(_result(refusal, operation=record))
             return record
         if account_scope is None:
             raise _Stop(_result("integration_account_unavailable"))
+        refusal = _approved_account_refusal(context.intent.account_scope, account_scope)
+        if refusal is not None:
+            raise _Stop(_result(refusal))
         if (account_scope.provider, account_scope.rail) != (
             context.attempt_provider,
             context.attempt_rail,
@@ -529,6 +548,11 @@ class PaymentSubmissionService:
             raise _Stop(_result("integration_account_unavailable", operation=reserved))
         if current is None or reserved.account_scope is None or current != reserved.account_scope:
             raise _Stop(_result("integration_account_mismatch", operation=reserved))
+        account_refusal = _approved_account_refusal(
+            context.intent.account_scope, reserved.account_scope
+        )
+        if account_refusal is not None:
+            raise _Stop(_result(account_refusal, operation=reserved))
 
         evidence = self._attempts.record_submission_started_within(
             session, operation.attempt_id, claim_token=claim_token
@@ -923,6 +947,23 @@ def _agrees_with_raw(
         and (provider_identifier(raw.get("CheckoutRequestID")) or None) == checkout
         and (provider_identifier(raw.get("MerchantRequestID")) or None) == merchant
     )
+
+
+def _approved_account_refusal(
+    approved: IntegrationAccountScope | None, scope: IntegrationAccountScope
+) -> SubmissionStatus | None:
+    """Why ``scope`` may not be used under this approval, or ``None`` if it may.
+
+    The approval's own payload (v2) carries the approved account; a v1 approval covers
+    none and never authorizes new execution. Never consulted to replay a crossed
+    operation.
+    """
+
+    if approved is None:
+        return "approval_account_unbound"
+    if scope != approved:
+        return "integration_account_not_approved"
+    return None
 
 
 def _uncertain(classification: str, reason: UncertaintyReason) -> _ProviderOutcome:

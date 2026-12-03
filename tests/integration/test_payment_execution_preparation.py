@@ -45,6 +45,7 @@ from app.services.payment_service import PaymentService
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
+from tests.account_scope_fixtures import TEST_ACCOUNT_SCOPE
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, verified_human
 from tests.integration.postgres_support import link_verified_admission
 
@@ -84,6 +85,7 @@ def _intent(**overrides: Any) -> PaymentIntent:
         "amount": 82_000,
         "account_reference": "INV-E31",
         "description": "Supplier settlement",
+        "account_scope": TEST_ACCOUNT_SCOPE,
     }
     values.update(overrides)
     return PaymentIntent(**values)
@@ -863,11 +865,12 @@ def test_intent_rejects_unsupported_currency_and_malformed_values() -> None:
     for bad in ({"amount": 0}, {"amount": True}, {"intent_key": " x"}, {"phone_number": ""}):
         with pytest.raises(ValueError):
             _intent(**bad)
-    intent = _intent()
-    assert set(intent.canonical_payload()) == {
+    v1_keys = {
         "phone_number",
         "amount",
         "account_reference",
         "description",
         "idempotency_key",
     }
+    assert set(_intent(account_scope=None).canonical_payload()) == v1_keys
+    assert set(_intent().canonical_payload()) == v1_keys | {"payload_version", "account_scope"}

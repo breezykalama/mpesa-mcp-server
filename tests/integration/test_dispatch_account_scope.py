@@ -35,7 +35,11 @@ from app.payments.stk_query_evidence import AttemptNotQueryableError, StkQueryEv
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
-from tests.account_scope_fixtures import OTHER_ACCOUNT_SCOPE, TEST_ACCOUNT_SCOPE
+from tests.account_scope_fixtures import (
+    OTHER_ACCOUNT_SCOPE,
+    SANDBOX_SCOPE,
+    TEST_ACCOUNT_SCOPE,
+)
 from tests.identity_fixtures import verified_human
 from tests.integration.postgres_support import alembic_config, reset_disposable_schema
 from tests.integration.postgres_target import verified_connection
@@ -92,8 +96,8 @@ def prepared(
         session_factory, worker_id=WORKER, trusted_reviewer_issuers=TRUSTED
     )
 
-    def make() -> Prepared:
-        intent = _intent()
+    def make(scope: IntegrationAccountScope | None = TEST_ACCOUNT_SCOPE) -> Prepared:
+        intent = _intent(account_scope=scope)  # the approved account (E3.6b.3b)
         approval_id = _approved(approvals, intent)
         result = preparations.prepare(approval_id, intent=intent)
         assert result.status == "ready", result
@@ -212,7 +216,7 @@ def test_the_bound_scope_equals_the_request_actually_sent(
         settings=sandbox_settings(),
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    prep = prepared()
+    prep = prepared(SANDBOX_SCOPE)  # the real client's account was approved
 
     result = _submit(_service(session_factory, DarajaPaymentProvider(client)), prep)
 
@@ -232,10 +236,10 @@ def test_the_bound_scope_equals_the_request_actually_sent(
     assert not [secret for secret in SECRETS if secret in stored]
 
 
-def test_the_account_is_chosen_at_reservation_not_at_preparation(
+def test_the_account_is_approved_with_the_payment_not_chosen_at_reservation(
     session_factory: sessionmaker[Session], prepared: Callable[..., Prepared], engine: Engine
 ) -> None:
-    # Configuration A was current while the payment was prepared; B at reservation.
+    # Account A was approved (E3.6b.3b); the adapter reports B at reservation.
     prep = prepared()
     with engine.connect() as connection:
         columns = {
@@ -252,10 +256,11 @@ def test_the_account_is_chosen_at_reservation_not_at_preparation(
 
     result = _submit(_service(session_factory, DarajaPaymentProvider(fake)), prep)
 
-    # The record names the account actually used (B), never an assumed one.
-    assert result.status == "acknowledged"
-    assert result.operation is not None and result.operation.account_scope == OTHER_ACCOUNT_SCOPE
-    assert fake.received_scopes == [OTHER_ACCOUNT_SCOPE]
+    # Before E3.6b.3b this dispatched through B; now nothing is reserved or sent.
+    assert result.status == "integration_account_not_approved", result
+    assert result.operation is None
+    _nothing_written(engine, prep)
+    assert fake.calls == []
 
 
 def test_a_missing_adapter_scope_refuses_reservation(
@@ -289,7 +294,8 @@ def test_a_scope_for_another_provider_or_rail_refuses_reservation(
 
     result = _submit(_service(session_factory, DarajaPaymentProvider(fake)), prep)
 
-    assert result.status == "integration_account_inconsistent", result
+    # Another provider or rail is never the approved account (E3.6b.3b).
+    assert result.status == "integration_account_not_approved", result
     assert result.dispatched is False
     _nothing_written(engine, prep)
     assert fake.calls == []
@@ -441,7 +447,12 @@ def test_the_real_client_refuses_before_any_http_when_its_scope_differs(
                 TEST_ACCOUNT_SCOPE, environment="sandbox", integration_account="SYN-ELSEWHERE"
             )
 
-    prep = prepared()
+    # The adapter misreports exactly the approved account; the client's own differs.
+    prep = prepared(
+        dataclasses.replace(
+            TEST_ACCOUNT_SCOPE, environment="sandbox", integration_account="SYN-ELSEWHERE"
+        )
+    )
     result = _submit(_service(session_factory, Misreporting(client)), prep)
 
     assert result.status == "uncertain"
@@ -712,7 +723,7 @@ def test_another_account_cannot_attach_an_identifier_owned_by_another_payment(
 
     first, second = _fake(TEST_ACCOUNT_SCOPE), _fake(OTHER_ACCOUNT_SCOPE)
     first.behavior = second.behavior = accepted
-    a, b = prepared(), prepared()
+    a, b = prepared(), prepared(OTHER_ACCOUNT_SCOPE)
 
     assert _submit(_service(session_factory, DarajaPaymentProvider(first)), a).status == (
         "acknowledged"
@@ -909,7 +920,8 @@ def test_downgrade_refuses_while_any_reservation_has_a_scope(
     with pytest.raises(Exception, match="attribution"):
         migrate(BEFORE_SCOPE)
 
-    assert _revision(engine) == SCOPED
+    # The whole downgrade rolled back: still at the head (0022 reverts with it).
+    assert _revision(engine) == "0022_approved_account_binding"
     assert _guard_source(engine) == guard
     assert _scope_row(engine, prep.preparation_id) == _scope_columns(TEST_ACCOUNT_SCOPE)
     # Only an explicit, harness-only opt-in discards it (disposable database).

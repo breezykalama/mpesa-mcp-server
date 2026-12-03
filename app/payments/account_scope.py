@@ -30,7 +30,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 SCOPE_VERSION = 1
 """The only scope version this code defines."""
@@ -192,6 +192,67 @@ def stored_account_scope(row: object) -> IntegrationAccountScope | None:
     )
 
 
+SCOPE_PAYLOAD_KEYS = frozenset(
+    {
+        "scope_version",
+        "provider",
+        "rail",
+        "environment",
+        "integration_account",
+        "collection_account",
+        "transaction_type",
+        "scope_hash",
+    }
+)
+"""The keys of an approved scope embedded in an approval payload (E3.6b.3b)."""
+
+
+def scope_payload(scope: IntegrationAccountScope) -> dict[str, Any]:
+    """The JSON object that embeds ``scope`` in an approval payload (v2)."""
+
+    return {
+        "scope_version": scope.scope_version,
+        "provider": scope.provider,
+        "rail": scope.rail,
+        "environment": scope.environment,
+        "integration_account": scope.integration_account,
+        "collection_account": scope.collection_account,
+        "transaction_type": scope.transaction_type,
+        "scope_hash": scope.scope_hash,
+    }
+
+
+def scope_from_payload(value: object) -> IntegrationAccountScope | None:
+    """The approved scope embedded in a payload, or ``None`` if it is not exactly valid.
+
+    The object must have exactly the scope keys, an integer version (never a bool or a
+    string), text fields, and a ``scope_hash`` equal to the hash of its own fields.
+    Anything else, including a forged or inconsistent hash, is ``None``: it never
+    approves an account.
+    """
+
+    if not isinstance(value, dict) or set(value) != SCOPE_PAYLOAD_KEYS:
+        return None
+    version = value["scope_version"]
+    if not isinstance(version, int) or isinstance(version, bool):
+        return None
+    if not all(isinstance(value[key], str) for key in SCOPE_PAYLOAD_KEYS - {"scope_version"}):
+        return None
+    try:
+        return IntegrationAccountScope.from_persisted(
+            scope_version=version,
+            provider=value["provider"],
+            rail=value["rail"],
+            environment=value["environment"],
+            integration_account=value["integration_account"],
+            collection_account=value["collection_account"],
+            transaction_type=value["transaction_type"],
+            scope_hash=value["scope_hash"],
+        )
+    except AccountScopeIntegrityError:
+        return None
+
+
 def _hash(canonical: str) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -209,7 +270,10 @@ __all__ = [
     "AccountScopeMismatchError",
     "IntegrationAccountScope",
     "ScopeEnvironment",
+    "SCOPE_PAYLOAD_KEYS",
     "STORED_SCOPE_COLUMNS",
     "is_account_scope",
+    "scope_from_payload",
+    "scope_payload",
     "stored_account_scope",
 ]
