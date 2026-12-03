@@ -65,7 +65,7 @@ from app.services.payment_service import PaymentService
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
-from tests.account_scope_fixtures import TEST_ACCOUNT_SCOPE
+from tests.account_scope_fixtures import SANDBOX_SCOPE, TEST_ACCOUNT_SCOPE
 from tests.identity_fixtures import (
     VERIFIED_TEST_ISSUER,
     application_principal,
@@ -275,6 +275,7 @@ def _intent(**overrides: Any) -> PaymentIntent:
         "amount": 91_000,
         "account_reference": "INV-E32",
         "description": "Supplier settlement",
+        "account_scope": TEST_ACCOUNT_SCOPE,
     }
     values.update(overrides)
     return PaymentIntent(**values)
@@ -768,6 +769,7 @@ def test_standalone_claim_and_attempt_or_competing_approvals_cannot_dispatch(
         amount=prep.intent.amount + 1,
         account_reference="INV-E32-OTHER",
         description="Different payload, same intent key",
+        account_scope=TEST_ACCOUNT_SCOPE,
     )
     different_approval = _approved(approvals, different)
 
@@ -1324,7 +1326,7 @@ def test_real_client_responses_are_classified_without_coercion(
     code: str | None,
     classification: str | None,
 ) -> None:
-    prep = prepared()
+    prep = prepared(_intent(account_scope=SANDBOX_SCOPE))  # the real client's account
     calls: list[str] = []
     service = _real_daraja_service(session_factory, _body(**fields), calls)
 

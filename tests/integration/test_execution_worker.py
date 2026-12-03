@@ -45,6 +45,7 @@ from app.safety.policy import PaymentPolicy
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
+from tests.account_scope_fixtures import ScopedDaraja
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, application_principal, verified_human
 from tests.integration import postgres_target, preparation_harness
 from tests.integration.postgres_support import POSTGRES_URL_ENV
@@ -167,6 +168,7 @@ def _approved(
         approval_store=DurableApprovalStore.from_settings(_settings(), session_factory),
         policy=PaymentPolicy(max_stk_amount=10_000),
         trusted_requester_issuers=TRUSTED,
+        payment_provider=DarajaPaymentProvider(ScopedDaraja()),
     ).admit(
         PaymentAdmissionRequest(
             phone_number="254700000035",

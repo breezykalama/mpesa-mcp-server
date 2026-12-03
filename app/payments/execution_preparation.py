@@ -57,6 +57,11 @@ from app.approvals.postgres_repository import (
 )
 from app.approvals.reviewer import normalize_trusted_issuers
 from app.infrastructure.health import InfrastructureUnavailableError
+from app.payments.account_scope import (
+    IntegrationAccountScope,
+    scope_from_payload,
+    scope_payload,
+)
 from app.payments.execution_claims import (
     COUNTED_AUTHENTICATION_METHODS,
     EXECUTABLE_PAYMENT_ACTIONS,
@@ -69,6 +74,8 @@ from app.payments.execution_claims import (
     UnsupportedExecutionActionError,
 )
 from app.payments.execution_evidence import (
+    DEFAULT_PROVIDER,
+    DEFAULT_RAIL,
     ExecutionAttemptRecord,
     ExecutionEvidenceError,
     PostgresExecutionEvidenceRepository,
@@ -94,7 +101,17 @@ PAYLOAD_FIELDS = {
     "account_reference": "account_reference",
     "description": "description",
 }
-"""Intent field -> approval payload key. The payload must contain exactly these keys."""
+"""Intent field -> approval payload key. A v1 payload contains exactly these keys."""
+
+PAYLOAD_VERSION_KEY = "payload_version"
+ACCOUNT_SCOPE_KEY = "account_scope"
+APPROVED_ACCOUNT_PAYLOAD_VERSION = 2
+"""Approval payload v2 (E3.6b.3b): the v1 keys plus ``payload_version: 2`` and the approved
+``account_scope``. v1 payloads (exactly the five keys) keep their digest and stay readable,
+but never authorize new preparation, claims or dispatch."""
+EXECUTABLE_ACCOUNT_PROVIDERS = frozenset({(DEFAULT_PROVIDER, DEFAULT_RAIL)})
+"""Provider and rail an approved account must have to be executable: execution attempts
+are still recorded as Daraja / M-Pesa, so any other approved account could never run."""
 
 PreparationStatus = Literal[
     "ready",
@@ -114,6 +131,8 @@ PreparationStatus = Literal[
     "claimed_outside_preparation",
     "intent_already_prepared",
     "preparation_conflict",
+    "approval_account_unbound",
+    "approval_account_unsupported",
     "storage_unavailable",
 ]
 
@@ -138,6 +157,11 @@ REASONS: dict[str, str] = {
     "prepared; it is never taken over.",
     "intent_already_prepared": "Payment intent is already prepared under another approval.",
     "preparation_conflict": "Preparation conflicts with existing execution records.",
+    "approval_account_unbound": "The approval does not cover a provider account (a legacy "
+    "approval); it never authorizes new execution. A new payment needs a new intent key "
+    "and a fresh human approval.",
+    "approval_account_unsupported": "The approved provider account is not executable by "
+    "this service; nothing was reserved.",
     "storage_unavailable": "Execution storage is unavailable; the preparation outcome is "
     "not established.",
 }
@@ -158,8 +182,14 @@ class PaymentIntent:
     account_reference: str
     description: str
     currency: str = SUPPORTED_CURRENCY
+    account_scope: IntegrationAccountScope | None = None
+    """The approved provider account (payload v2), or ``None`` for a legacy v1 payload."""
 
     def __post_init__(self) -> None:
+        if self.account_scope is not None and not isinstance(
+            self.account_scope, IntegrationAccountScope
+        ):
+            raise ValueError("account_scope must be an IntegrationAccountScope")
         for name in ("intent_key", "phone_number"):
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip() or value != value.strip():
@@ -183,9 +213,18 @@ class PaymentIntent:
             raise ValueError("payment intent text cannot be canonically encoded") from None
 
     def canonical_payload(self) -> dict[str, Any]:
-        """Return the approval payload ``PaymentService`` records for this intent."""
+        """Return the approval payload for this intent.
 
-        return {PAYLOAD_FIELDS[name]: getattr(self, name) for name in INTENT_FIELDS}
+        v1 (no account): exactly the five original keys, unchanged. v2: the same keys
+        plus ``payload_version: 2`` and the approved ``account_scope``, so the one
+        canonical payload hash covers the account.
+        """
+
+        payload = {PAYLOAD_FIELDS[name]: getattr(self, name) for name in INTENT_FIELDS}
+        if self.account_scope is not None:
+            payload[PAYLOAD_VERSION_KEY] = APPROVED_ACCOUNT_PAYLOAD_VERSION
+            payload[ACCOUNT_SCOPE_KEY] = scope_payload(self.account_scope)
+        return payload
 
     def payload_hash(self) -> str:
         """Return the canonical SHA-256 payload hash for this intent."""
@@ -387,7 +426,9 @@ class PaymentExecutionPreparationService:
         if persisted is None:
             raise _Refused("intent_not_resolvable")
         mismatched = tuple(
-            name for name in INTENT_FIELDS if getattr(intent, name) != getattr(persisted, name)
+            name
+            for name in (*INTENT_FIELDS, "account_scope")
+            if getattr(intent, name) != getattr(persisted, name)
         )
         if mismatched:
             raise _Refused("intent_mismatch", mismatched_fields=mismatched)
@@ -402,6 +443,12 @@ class PaymentExecutionPreparationService:
             ):
                 raise ApprovalIntegrityError("Preparation is not bound to its approval.")
             raise _Refused("already_prepared", preparation=_to_record(existing))
+        # After ``already_prepared``: an existing preparation (whatever its payload
+        # version) is still reported, never masked. Only new execution needs an
+        # approval that covers an executable account (E3.6b.3b).
+        refusal = _approved_scope_refusal(persisted)
+        if refusal is not None:
+            raise _Refused(refusal)
 
         if approval.action not in EXECUTABLE_PAYMENT_ACTIONS:
             raise _Refused("unsupported_action")
@@ -456,15 +503,54 @@ class PaymentExecutionPreparationService:
         )
 
 
-def _resolve_intent(payload: object) -> PaymentIntent | None:
-    """Return the single intent an approval payload describes, or ``None`` if ambiguous."""
+V1_PAYLOAD_KEYS = frozenset(PAYLOAD_FIELDS.values())
+V2_PAYLOAD_KEYS = V1_PAYLOAD_KEYS | {PAYLOAD_VERSION_KEY, ACCOUNT_SCOPE_KEY}
 
-    if not isinstance(payload, dict) or set(payload) != set(PAYLOAD_FIELDS.values()):
+
+def _resolve_intent(payload: object) -> PaymentIntent | None:
+    """Return the single intent an approval payload describes, or ``None`` if ambiguous.
+
+    Exactly the five v1 keys: a legacy intent with no account (readable, never newly
+    executable). Exactly the v2 keys, with ``payload_version`` the integer 2 and a valid,
+    internally consistent ``account_scope``: an intent bound to that account. Anything
+    else, including a tampered scope, resolves to nothing.
+    """
+
+    if not isinstance(payload, dict):
+        return None
+    keys = set(payload)
+    scope: IntegrationAccountScope | None = None
+    if keys == V2_PAYLOAD_KEYS:
+        version = payload[PAYLOAD_VERSION_KEY]
+        if (
+            not isinstance(version, int)
+            or isinstance(version, bool)
+            or version != APPROVED_ACCOUNT_PAYLOAD_VERSION
+        ):
+            return None
+        scope = scope_from_payload(payload[ACCOUNT_SCOPE_KEY])
+        if scope is None:
+            return None
+    elif keys != V1_PAYLOAD_KEYS:
         return None
     try:
-        return PaymentIntent(**{name: payload[PAYLOAD_FIELDS[name]] for name in INTENT_FIELDS})
+        return PaymentIntent(
+            **{name: payload[PAYLOAD_FIELDS[name]] for name in INTENT_FIELDS},
+            account_scope=scope,
+        )
     except (TypeError, ValueError):
         return None
+
+
+def _approved_scope_refusal(intent: PaymentIntent) -> PreparationStatus | None:
+    """Why ``intent``'s approval cannot authorize new execution, or ``None`` if it can."""
+
+    scope = intent.account_scope
+    if scope is None:
+        return "approval_account_unbound"
+    if (scope.provider, scope.rail) not in EXECUTABLE_ACCOUNT_PROVIDERS:
+        return "approval_account_unsupported"
+    return None
 
 
 def _require_quorum(

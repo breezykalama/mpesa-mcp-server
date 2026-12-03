@@ -15,8 +15,16 @@ before the payment can ever be prepared (E3.1) or dispatched (E3.2):
 2. The existing ``PaymentPolicy`` validates the amount and recipient. **Every** payment
    then requires durable human approval: ``MAX_STK_AMOUNT`` remains an amount-policy
    limit and never bypasses approval.
-3. The canonical intent is built with the E3.1 ``PaymentIntent`` (the same five-field
-   payload and SHA-256 hash that preparation and submission verify). The client key
+3. The canonical intent is built with the E3.1 ``PaymentIntent`` (the payload and
+   SHA-256 hash that preparation and submission verify). Since E3.6b.3b it is a v2
+   payload: the five payment fields plus the approved ``account_scope``, taken only from
+   the trusted payment adapter this service was built with (never from the request).
+   Without a valid scope, or with one for a provider and rail this service cannot
+   execute, nothing is admitted (``account_scope_unavailable`` /
+   ``account_scope_unsupported``). The approver therefore approves the provider, rail,
+   environment, collection and integration accounts and transaction type, which the
+   durable approval record shows. This is account consistency, not proof that the
+   merchant owns the account. The client key
    (or, without one, the legacy ``PaymentService`` derivation of the payload) is scoped
    to the requester: the stored intent key is a versioned SHA-256 over the requester
    scope and that key (``scoped_intent_key``), so unrelated requesters can never
@@ -45,7 +53,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, Protocol, TypeGuard
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import func, select
@@ -63,7 +71,9 @@ from app.approvals.postgres_repository import (
 from app.approvals.reviewer import normalize_trusted_issuers
 from app.auth.oidc import OperatorIdentity
 from app.infrastructure.health import InfrastructureUnavailableError
+from app.payments.account_scope import IntegrationAccountScope
 from app.payments.execution_preparation import (
+    EXECUTABLE_ACCOUNT_PROVIDERS,
     MAX_INTENT_KEY_LENGTH,
     PaymentIntent,
     _resolve_intent,
@@ -93,6 +103,8 @@ AdmissionStatus = Literal[
     "policy_blocked",
     "invalid_request",
     "requester_not_authorized",
+    "account_scope_unavailable",
+    "account_scope_unsupported",
     "storage_unavailable",
 ]
 RequesterType = Literal["mcp_agent", "operator"]
@@ -108,8 +120,23 @@ REASONS: dict[str, str] = {
     "policy_blocked": "Payment request is blocked by the payment policy.",
     "invalid_request": "Payment request is not a valid canonical payment intent.",
     "requester_not_authorized": "Requester is not an authorized payment requester.",
+    "account_scope_unavailable": "The payment provider reports no account to approve; "
+    "nothing was admitted.",
+    "account_scope_unsupported": "The configured provider account cannot be executed by "
+    "this service; nothing was admitted.",
     "storage_unavailable": "Approval storage is unavailable; nothing was admitted.",
 }
+
+
+class AccountScopeSource(Protocol):
+    """The only capability admission needs from the trusted payment adapter.
+
+    Reading the account scope never contacts the payment provider; admission can reach
+    nothing that sends a payment.
+    """
+
+    def integration_account_scope(self) -> IntegrationAccountScope | None:
+        """The account every payment through this adapter is sent to, if known."""
 
 
 class _McpAgentRequester:
@@ -198,9 +225,15 @@ class PaymentAdmissionService:
         approval_store: DurableApprovalStore,
         policy: PaymentPolicy,
         trusted_requester_issuers: frozenset[str] | set[str] | None,
+        payment_provider: AccountScopeSource | None = None,
     ) -> None:
-        """``trusted_requester_issuers`` defaults to nothing: operator requests fail closed."""
+        """``trusted_requester_issuers`` defaults to nothing: operator requests fail closed.
 
+        ``payment_provider`` is the trusted adapter whose account scope every admitted
+        payment approves; without one, nothing is admitted (fail closed).
+        """
+
+        self._payment_provider = payment_provider
         self._session_factory = session_factory
         self._store = approval_store
         self._policy = policy
@@ -246,6 +279,23 @@ class PaymentAdmissionService:
         intent = _intent(request, resolved)
         if intent is None:
             return _refusal("invalid_request", policy_status=decision.status)
+        # The account to approve comes only from the trusted adapter, never the request.
+        scope = self._approved_scope()
+        if scope is None:
+            return _refusal("account_scope_unavailable", policy_status=decision.status)
+        if (scope.provider, scope.rail) not in EXECUTABLE_ACCOUNT_PROVIDERS:
+            return _refusal("account_scope_unsupported", policy_status=decision.status)
+        try:
+            intent = PaymentIntent(
+                intent_key=intent.intent_key,
+                phone_number=intent.phone_number,
+                amount=intent.amount,
+                account_reference=intent.account_reference,
+                description=intent.description,
+                account_scope=scope,
+            )
+        except ValueError:
+            return _refusal("invalid_request", policy_status=decision.status)
 
         try:
             with self._session_factory() as session, session.begin():
@@ -266,6 +316,16 @@ class PaymentAdmissionService:
             return self._resolve_after_race(intent, decision.status)
         except (SQLAlchemyError, ApprovalIntegrityError):
             return _refusal("storage_unavailable", intent.intent_key, decision.status)
+
+    def _approved_scope(self) -> IntegrationAccountScope | None:
+        """The trusted adapter's account scope if it is a genuine scope; else ``None``."""
+
+        try:
+            report = getattr(self._payment_provider, "integration_account_scope", None)
+            scope = report() if callable(report) else None
+        except Exception:  # noqa: BLE001 - an adapter that cannot say has no scope
+            return None
+        return scope if isinstance(scope, IntegrationAccountScope) else None
 
     def get_admission(self, intent_key: str) -> AdmissionRecord | None:
         """Return the persisted admission for ``intent_key``, or ``None``."""

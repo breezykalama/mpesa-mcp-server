@@ -38,6 +38,7 @@ from app.config import Settings
 from app.config_validation import APPROVAL_PERSISTENCE_ISSUE, collect_config_issues
 from app.daraja.client import MockDarajaClient, RealDarajaClient
 from app.payments import payment_admission
+from app.payments.account_scope import scope_payload
 from app.payments.execution_preparation import (
     PaymentExecutionPreparationService,
     PaymentIntent,
@@ -56,6 +57,7 @@ from app.services.payment_service import PaymentService
 from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
+from tests.account_scope_fixtures import TEST_ACCOUNT_SCOPE, ScopedDaraja
 from tests.identity_fixtures import (
     VERIFIED_TEST_ISSUER,
     application_principal,
@@ -121,6 +123,7 @@ def _service(
         approval_store=DurableApprovalStore.from_settings(_settings(), session_factory),
         policy=PaymentPolicy(max_stk_amount=MAX_STK_AMOUNT),
         trusted_requester_issuers=trusted,
+        payment_provider=DarajaPaymentProvider(ScopedDaraja()),
     )
 
 
@@ -251,6 +254,9 @@ def test_new_admission_creates_one_pending_durable_approval_and_nothing_else(
         "description": request.description,
         # The stored key is the requester-scoped intent key, never the raw client key.
         "idempotency_key": result.intent_key,
+        # E3.6b.3b: payload v2 approves the trusted adapter's account.
+        "payload_version": 2,
+        "account_scope": scope_payload(TEST_ACCOUNT_SCOPE),
     }
     assert approval["payload_hash"] == result.payload_hash
     admission = _admission_row(engine, result.intent_key)
@@ -595,6 +601,7 @@ def test_amount_policy_boundaries_are_unchanged(
             amount=amount,
             account_reference="INV-E33",
             description="Supplier settlement",
+            account_scope=TEST_ACCOUNT_SCOPE,
         )
         assert result.payload_hash == canonical_payload_hash(expected.canonical_payload())
 
@@ -711,6 +718,7 @@ def test_corrupted_stored_payload_during_race_resolution_is_storage_unavailable(
         amount=request.amount or 0,
         account_reference=request.account_reference,
         description=request.description,
+        account_scope=TEST_ACCOUNT_SCOPE,
     )
     before = _row_counts(engine)
 
@@ -1531,6 +1539,7 @@ def _service_trusting_other_issuer(service: PaymentAdmissionService) -> PaymentA
         approval_store=service._store,  # noqa: SLF001
         policy=PaymentPolicy(max_stk_amount=MAX_STK_AMOUNT),
         trusted_requester_issuers=frozenset({VERIFIED_TEST_ISSUER, OTHER_ISSUER}),
+        payment_provider=DarajaPaymentProvider(ScopedDaraja()),
     )
 
 
@@ -1885,6 +1894,7 @@ def test_approval_without_an_admission_record_is_never_preparable(
         amount=4_500,
         account_reference="INV-E33",
         description="Supplier settlement",
+        account_scope=TEST_ACCOUNT_SCOPE,
     )
     approval_id = store.create_approval_request(
         action="initiate_stk_push",
