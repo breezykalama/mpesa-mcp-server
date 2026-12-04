@@ -35,7 +35,9 @@ from app.config import Settings, allows_development_approval_authority, get_sett
 from app.daraja.client import DarajaClientProtocol, MockDarajaClient, RealDarajaClient
 from app.daraja.stk_push_query import StkPushQueryResult
 from app.observability.metrics import InMemoryMetricsRecorder
+from app.payments.account_scope import IntegrationAccountScope
 from app.payments.execution_evidence import PostgresExecutionEvidenceRepository
+from app.payments.payment_admission import PaymentAdmissionService
 from app.payments.providers import (
     AirtelMoneyMockProvider,
     DarajaPaymentProvider,
@@ -122,6 +124,14 @@ class AppContainer:
     """Durable retention of callbacks that cannot be attributed yet (E3.5c, ``postgres``)."""
     callback_correlations: CallbackCorrelationService | None = None
     """Operator-triggered correlation of retained callbacks (E3.5c, ``postgres``)."""
+    payment_admission: PaymentAdmissionService | None = None
+    """Governed payment admission (MVP activation E2, ``STORAGE_MODE=postgres`` only).
+
+    Used only by ``POST /api/v1/operator/payments``. It creates the durable, account-bound
+    approval request a verified human must decide, through the shared durable approval
+    store. It reads the trusted adapter's account scope through a scope-only view and
+    never prepares, claims, dispatches or sends a payment.
+    """
 
     @classmethod
     def mock(cls, settings: Settings | None = None) -> AppContainer:
@@ -150,9 +160,7 @@ class AppContainer:
         tool_policy = ToolPolicyEngine.from_settings(resolved_settings)
         rate_limiter = cls._create_rate_limiter(resolved_settings)
         replay_protection = cls._create_replay_protection(resolved_settings)
-        callback_source_verifier = cls._create_callback_source_verifier(
-            resolved_settings
-        )
+        callback_source_verifier = cls._create_callback_source_verifier(resolved_settings)
         daraja_client = cls._create_daraja_client(resolved_settings)
         payment_provider = cls._create_payment_provider(resolved_settings, daraja_client)
         recovery_investigations = (
@@ -161,19 +169,26 @@ class AppContainer:
             else None
         )
         payment_policy = PaymentPolicy(max_stk_amount=resolved_settings.max_stk_amount)
+        payment_admission = (
+            PaymentAdmissionService(
+                session_factory,
+                approval_store=durable_approval_store,
+                policy=payment_policy,
+                trusted_requester_issuers=trusted_reviewer_issuers_from_settings(resolved_settings),
+                payment_provider=_AccountScopeView(payment_provider),
+            )
+            if session_factory is not None and durable_approval_store is not None
+            else None
+        )
         receipt_generator = ReceiptGenerator()
         approval_service = ApprovalService(
             approval_repository=approval_repository,
             audit_logger=audit_logger,
             expiry_minutes=resolved_settings.approval_expiry_minutes,
             required_reviewers=resolved_settings.approval_required_reviewers,
-            high_risk_required_reviewers=(
-                resolved_settings.high_risk_approval_required_reviewers
-            ),
+            high_risk_required_reviewers=(resolved_settings.high_risk_approval_required_reviewers),
             high_risk_amount_threshold=resolved_settings.high_risk_amount_threshold,
-            allow_development_reviewers=allows_development_approval_authority(
-                resolved_settings
-            ),
+            allow_development_reviewers=allows_development_approval_authority(resolved_settings),
         )
 
         return cls(
@@ -239,6 +254,7 @@ class AppContainer:
                 if session_factory is not None
                 else None
             ),
+            payment_admission=payment_admission,
         )
 
     @classmethod
@@ -340,9 +356,7 @@ class AppContainer:
 
         if settings.callback_source_verification_mode == "trusted_proxy":
             if settings.trusted_proxy_shared_secret is None:
-                raise ValueError(
-                    "TRUSTED_PROXY_SHARED_SECRET is required for trusted_proxy mode."
-                )
+                raise ValueError("TRUSTED_PROXY_SHARED_SECRET is required for trusted_proxy mode.")
             return TrustedProxyCallbackSourceVerifier(
                 header_name=settings.trusted_proxy_header_name,
                 shared_secret=settings.trusted_proxy_shared_secret,
@@ -408,3 +422,20 @@ class _UnavailableStkQueryClient:
 
     def query_stk_push_status(self, checkout_request_id: str) -> StkPushQueryResult:
         raise RuntimeError("STK Push Query is not available with the configured Daraja client.")
+
+
+class _AccountScopeView:
+    """The only part of the payment adapter that admission may use: its account scope.
+
+    Admission approves the account every payment through the configured adapter is sent
+    to. It receives this view instead of the adapter, so it holds no payment, status or
+    provider operation. Reading the scope never contacts the provider.
+    """
+
+    __slots__ = ("_read_scope",)
+
+    def __init__(self, provider: PaymentProviderProtocol) -> None:
+        self._read_scope = provider.integration_account_scope
+
+    def integration_account_scope(self) -> IntegrationAccountScope | None:
+        return self._read_scope()

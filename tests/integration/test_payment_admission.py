@@ -1391,18 +1391,37 @@ def test_admissions_are_append_only_and_bound_to_a_pending_matching_request(
 # --- Boundaries -------------------------------------------------------------------------
 
 
-def test_admission_is_not_wired_and_the_production_gate_is_unchanged() -> None:
+# MVP activation E2 wires admission into the container (PostgreSQL only) and exactly one
+# authenticated operator route. Nothing else (MCP, legacy, scripts) may reach it.
+ADMISSION_WIRING = frozenset(
+    {
+        "app/payments/payment_admission.py",
+        "app/bootstrap/container.py",
+        "app/operator/payment_admission_routes.py",
+        "app/main.py",
+    }
+)
+
+
+def test_admission_is_wired_only_to_the_operator_route_and_the_gate_is_unchanged() -> None:
     container = AppContainer.mock()
+    # Memory storage: no durable store, so no admission service (fail closed).
+    assert container.payment_admission is None
     assert not any(isinstance(value, PaymentAdmissionService) for value in vars(container).values())
     assert "admit" not in " ".join(CURRENT_MCP_TOOLS)
     issues = collect_config_issues(Settings(app_env="production"))
     assert APPROVAL_PERSISTENCE_ISSUE in {issue.setting for issue in issues}
-    for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
-        if path.name == "payment_admission.py":
-            continue
-        source = path.read_text(encoding="utf-8")
-        assert "PaymentAdmissionService" not in source, path
-        assert "payment_admission" not in source, path
+    for root in ("app", "scripts"):
+        for path in (REPOSITORY_ROOT / root).rglob("*.py"):
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            if relative in ADMISSION_WIRING:
+                continue
+            source = path.read_text(encoding="utf-8")
+            assert "PaymentAdmissionService" not in source, relative
+            assert "payment_admission" not in source, relative
+    main_source = (REPOSITORY_ROOT / "app/main.py").read_text(encoding="utf-8")
+    assert "PaymentAdmissionService" not in main_source
+    assert main_source.count("include_router(payment_admission_router)") == 1
 
     source = (REPOSITORY_ROOT / "app/payments/payment_admission.py").read_text(encoding="utf-8")
     for forbidden in (
