@@ -468,8 +468,16 @@ def test_uvicorn_with_lifespan_off_refuses_every_request() -> None:
         port = probe.getsockname()[1]
     process = subprocess.Popen(
         [
-            sys.executable, "-m", "uvicorn", "app.main:app",
-            "--host", "127.0.0.1", "--port", str(port), "--lifespan", "off",
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--lifespan",
+            "off",
         ],
         cwd=PROJECT_ROOT,
         env=isolated_env(**UNSAFE_PRODUCTION),
