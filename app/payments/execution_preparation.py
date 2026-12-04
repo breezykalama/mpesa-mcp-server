@@ -80,6 +80,7 @@ from app.payments.execution_evidence import (
     ExecutionEvidenceError,
     PostgresExecutionEvidenceRepository,
 )
+from app.payments.phone_numbers import STK_PHONE_NUMBER_FORMAT, is_stk_phone_number
 from app.storage.database import SessionFactory
 from app.storage.models import (
     ApprovalDecisionModel,
@@ -194,6 +195,9 @@ class PaymentIntent:
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip() or value != value.strip():
                 raise ValueError(f"{name} must be a non-empty, trimmed string")
+        if not is_stk_phone_number(self.phone_number):
+            # Never converted and never echoed: see app.payments.phone_numbers.
+            raise ValueError(f"phone_number must be {STK_PHONE_NUMBER_FORMAT}")
         if len(self.intent_key) > MAX_INTENT_KEY_LENGTH:
             raise ValueError(f"intent_key must be at most {MAX_INTENT_KEY_LENGTH} characters")
         if not isinstance(self.amount, int) or isinstance(self.amount, bool) or self.amount <= 0:

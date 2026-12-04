@@ -9,7 +9,15 @@ payment, and it does not depend on ``GOVERNED_EXECUTION_ENABLED``.
   dependency, and must be a verified human (``oidc_jwks`` with a delegated scope) from a
   trusted issuer. Static-token, development, disabled-auth, application and unknown
   principals are refused with ``403``. The request body can't name a requester, issuer,
-  role or approval state.
+  role or approval state. The role model has no separate requester permission (only
+  ``viewer``, ``approver`` and ``admin``), so requesting a payment needs ``approver``,
+  the lowest role with payment authority. Separation still holds: the requester can
+  never approve its own request (``requester_self_approval``). A dedicated requester
+  role is a future role-model decision, not part of this route.
+* **Phone number.** It must be the canonical M-Pesa STK Push form ``2547XXXXXXXX`` or
+  ``2541XXXXXXXX``, exactly as given (``app/payments/phone_numbers.py``). Other forms are
+  refused with ``422``, never converted. ``PaymentIntent`` enforces this, so direct
+  service callers, the payload hash, replays and execution use the same value.
 * **Account.** The body holds exactly ``phone_number``, ``amount`` (a JSON integer),
   ``account_reference`` and ``description``; any other field, including any account,
   shortcode, environment or scope field, is refused with ``422``. The approved account

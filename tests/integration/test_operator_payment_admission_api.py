@@ -960,3 +960,115 @@ def test_a_replaced_admission_service_is_used_for_every_request(
 
     assert response.status_code == 503
     assert response.json()["status"] == "account_scope_unavailable"
+
+
+# --- STK Push phone number contract ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("phone", ["254712345678", "254110000000"])
+def test_canonical_phone_numbers_are_admitted_exactly_as_given(
+    make_container: Callable[..., AppContainer], engine: Engine, phone: str
+) -> None:
+    response = _admit(make_container(), body=_body(phone_number=phone))
+
+    assert response.status_code == 201, response.text
+    stored = _stored(engine, response.json()["approval_id"])["approval"]["payment_payload"]
+    assert stored["phone_number"] == phone
+
+
+@pytest.mark.parametrize(
+    "phone",
+    [
+        "0712345678",
+        "+254712345678",
+        "712345678",
+        "00254712345678",
+        "25471234567",
+        "2547123456789",
+        "254812345678",
+        "255712345678",
+        "254 712 345 678",
+        "254-712-345-678",
+        "２５４７１２３４５６７８",
+        "",
+    ],
+    ids=repr,
+)
+def test_malformed_phone_numbers_are_refused_without_echo_or_conversion(
+    make_container: Callable[..., AppContainer],
+    engine: Engine,
+    caplog: pytest.LogCaptureFixture,
+    phone: str,
+) -> None:
+    container = make_container()
+    approvals = _approval_count(engine)
+    caplog.set_level(logging.DEBUG)
+
+    response = _admit(container, body=_body(phone_number=phone))
+
+    assert response.status_code == 422, response.text
+    assert response.json()["status"] == "invalid_request"
+    if phone:
+        assert phone not in response.text
+        assert phone not in caplog.text
+    assert "712345678" not in response.text
+    assert _approval_count(engine) == approvals
+
+
+def test_a_different_phone_under_the_same_key_is_a_conflict(
+    make_container: Callable[..., AppContainer], engine: Engine
+) -> None:
+    container = make_container()
+    key = _key()
+    first = _admit(container, key=key)
+    replay = _admit(container, key=key)
+    approvals = _approval_count(engine)
+
+    other = _admit(container, key=key, body=_body(phone_number="254712345679"))
+    national = _admit(container, key=key, body=_body(phone_number="0712345678"))
+
+    assert (first.status_code, replay.status_code) == (201, 200)
+    assert replay.json()["approval_id"] == first.json()["approval_id"]
+    assert other.status_code == 409 and other.json()["status"] == "intent_conflict"
+    assert national.status_code == 422 and national.json()["status"] == "invalid_request"
+    assert _approval_count(engine) == approvals
+
+
+def test_concurrent_requests_admit_only_the_canonical_phone(
+    make_container: Callable[..., AppContainer], engine: Engine
+) -> None:
+    container = make_container()
+    key = _key()
+    token = _token("requester-phone-race")
+    phones = ["254712345678", "0712345678", "+254712345678", "254 712 345 678"]
+    app.dependency_overrides[get_app_container] = lambda: container
+    barrier = threading.Barrier(len(phones))
+    responses: dict[str, httpx.Response] = {}
+    lock = threading.Lock()
+
+    def submit(phone: str) -> None:
+        client = TestClient(app)
+        barrier.wait()
+        response = client.post(
+            PATH,
+            headers={"Authorization": f"Bearer {token}", "Idempotency-Key": key},
+            json=_body(phone_number=phone),
+        )
+        with lock:
+            responses[phone] = response
+
+    threads = [threading.Thread(target=submit, args=(phone,)) for phone in phones]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert responses["254712345678"].status_code == 201
+    for phone in phones[1:]:
+        assert responses[phone].status_code == 422, responses[phone].text
+    with engine.connect() as connection:
+        admitted = connection.execute(
+            text("SELECT count(*) FROM payment_intent_admissions WHERE intent_key = :key"),
+            {"key": responses["254712345678"].json()["intent_key"]},
+        ).scalar_one()
+    assert admitted == 1
