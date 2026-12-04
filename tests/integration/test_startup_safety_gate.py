@@ -126,18 +126,21 @@ def test_lifespan_rejects_unsafe_configuration_before_serving(
         assert secret not in str(exc_info.value)
 
 
-def test_lifespan_blocks_hardened_production_on_durable_approvals(
+def test_lifespan_blocks_hardened_production_when_execution_is_requested(
     monkeypatch: pytest.MonkeyPatch,
     outbound_http: list[str],
     container_builds: list[Settings],
 ) -> None:
-    use_settings(monkeypatch, **HARDENED_PRODUCTION)
+    # MVP activation E1: hardened production with execution disabled passes the
+    # configuration gate; GOVERNED_EXECUTION_ENABLED=true is refused before anything is
+    # built or contacted, because this release wires no execution path.
+    use_settings(monkeypatch, **HARDENED_PRODUCTION, governed_execution_enabled=True)
 
     with pytest.raises(StartupConfigValidationError) as exc_info:
         with TestClient(app):
             pytest.fail("The application must not start serving.")
 
-    assert exc_info.value.settings == (APPROVAL_PERSISTENCE_ISSUE,)
+    assert exc_info.value.settings == ("GOVERNED_EXECUTION_ENABLED",)
     assert container_builds == []
     assert outbound_http == []
 

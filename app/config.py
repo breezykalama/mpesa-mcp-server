@@ -109,6 +109,10 @@ class Settings(BaseSettings):
     execution_oidc_audience: str | None = None
     execution_allowed_subjects: str = ""
     execution_required_app_role: str = "Payments.Execute"
+    # MVP activation E1: an explicit operator intent, never a capability. Strictly
+    # ``true``/``false`` (default false); it enables nothing by itself, and startup refuses
+    # ``true`` while governed execution is not wired (``app.activation``).
+    governed_execution_enabled: bool = False
     approval_expiry_minutes: int = 30
     recovery_investigation_cooldown_seconds: float = 300.0
     approval_required_reviewers: int = 1
@@ -129,6 +133,15 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("governed_execution_enabled", mode="before")
+    @classmethod
+    def _strict_activation_flag(cls, value: object) -> bool:
+        """Accept only an explicit true/false; ambiguous values fail closed."""
+
+        from app.activation import parse_activation_flag
+
+        return parse_activation_flag(value)
 
     @field_validator("app_env", mode="before")
     @classmethod

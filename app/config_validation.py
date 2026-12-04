@@ -44,7 +44,9 @@ PLACEHOLDER_MARKERS = (
 DEFAULT_DATABASE_PASSWORDS = frozenset({"mpesa", "pass", "password", "postgres", "changeme"})
 
 APPROVAL_PERSISTENCE_ISSUE = "APPROVAL_PERSISTENCE"
-"""Pseudo-setting for the durable-approval production blocker (not an env variable)."""
+"""Pseudo-setting reported when durable approval authority is unavailable in a
+production-grade deployment (not an env variable)."""
+GOVERNED_EXECUTION_ISSUE = "GOVERNED_EXECUTION_ENABLED"
 
 
 @dataclass(frozen=True)
@@ -83,8 +85,7 @@ def collect_config_issues(settings: Settings) -> list[ConfigValidationIssue]:
 
     classification = classify_deployment(settings)
     issues: list[ConfigValidationIssue] = [
-        ConfigValidationIssue(item.setting, item.reason)
-        for item in classification.contradictions
+        ConfigValidationIssue(item.setting, item.reason) for item in classification.contradictions
     ]
     issues.extend(_validate_mode_values(settings))
     issues.extend(_validate_daraja_production_settings(settings))
@@ -95,9 +96,61 @@ def collect_config_issues(settings: Settings) -> list[ConfigValidationIssue]:
     issues.extend(_validate_callback_source_verification_settings(settings, classification))
     issues.extend(_validate_redis_settings(settings))
     issues.extend(_validate_postgres_settings(settings))
+    issues.extend(_validate_governed_execution(settings))
     if classification.requires_production_controls:
         issues.extend(_validate_production_controls(settings))
     return list(dict.fromkeys(issues))
+
+
+def _validate_governed_execution(settings: Settings) -> list[ConfigValidationIssue]:
+    """Refuse ``GOVERNED_EXECUTION_ENABLED=true`` while execution is not wired (any tier).
+
+    The flag is intent, never capability: this release builds no execution path, so
+    accepting ``true`` would only claim a readiness that does not exist.
+    """
+
+    from app.activation import GOVERNED_EXECUTION_AVAILABLE
+
+    if settings.governed_execution_enabled and not GOVERNED_EXECUTION_AVAILABLE:
+        return [
+            ConfigValidationIssue(
+                GOVERNED_EXECUTION_ISSUE,
+                "governed payment execution is not available in this release; it must be "
+                "false (the setting never enables execution by itself)",
+            )
+        ]
+    return []
+
+
+def _durable_approval_authority_issues(settings: Settings) -> list[ConfigValidationIssue]:
+    """``APPROVAL_PERSISTENCE`` unless durable approval authority is actually available.
+
+    Governed payments are approved only through durable PostgreSQL approval requests and
+    append-only decisions by verified OIDC JWKS human reviewers of the trusted issuer.
+    The process-local approval service has no execution authority: its approval route is
+    retired (410) and legacy and MCP payment initiation refuse every request. Production
+    is therefore safe only when durable approvals exist and no development approval
+    authority applies; otherwise the deployment is refused.
+    """
+
+    from app.approvals.durable_decisions import trusted_reviewer_issuers_from_settings
+    from app.config import allows_development_approval_authority
+
+    reasons: list[str] = []
+    if settings.storage_mode != "postgres":
+        reasons.append("durable approvals require STORAGE_MODE=postgres")
+    if not trusted_reviewer_issuers_from_settings(settings):
+        reasons.append("durable decisions require a verified OIDC JWKS reviewer issuer")
+    if allows_development_approval_authority(settings):
+        reasons.append("development approval authority must not apply")
+    if not reasons:
+        return []
+    return [
+        ConfigValidationIssue(
+            APPROVAL_PERSISTENCE_ISSUE,
+            "durable approval authority is unavailable: " + "; ".join(reasons),
+        )
+    ]
 
 
 def _validate_mode_values(settings: Settings) -> list[ConfigValidationIssue]:
@@ -344,9 +397,8 @@ def _validate_callback_source_verification_settings(
             )
         )
 
-    if (
-        settings.callback_source_verification_mode == "trusted_proxy"
-        and not _has_value(settings.trusted_proxy_shared_secret)
+    if settings.callback_source_verification_mode == "trusted_proxy" and not _has_value(
+        settings.trusted_proxy_shared_secret
     ):
         issues.append(
             ConfigValidationIssue(
@@ -359,16 +411,12 @@ def _validate_callback_source_verification_settings(
 
 
 def _validate_redis_settings(settings: Settings) -> list[ConfigValidationIssue]:
-    redis_required = (
-        settings.rate_limit_mode == "redis"
-        or settings.callback_replay_mode == "redis"
-    )
+    redis_required = settings.rate_limit_mode == "redis" or settings.callback_replay_mode == "redis"
     if not redis_required:
         return []
 
     if not (
-        _has_value(settings.redis_url)
-        and settings.redis_url.startswith(("redis://", "rediss://"))
+        _has_value(settings.redis_url) and settings.redis_url.startswith(("redis://", "rediss://"))
     ):
         return [
             ConfigValidationIssue(
@@ -472,17 +520,9 @@ def _validate_production_controls(settings: Settings) -> list[ConfigValidationIs
             )
         )
 
-    # STORAGE_MODE=postgres persists transactions and audit events only. Approval
-    # requests are always held in process-local memory, so no configuration can
-    # currently provide durable, shared approvals. This blocker is intentional.
-    issues.append(
-        ConfigValidationIssue(
-            APPROVAL_PERSISTENCE_ISSUE,
-            "durable, shared approval persistence is not implemented (approvals are "
-            "process-local even with STORAGE_MODE=postgres); production-grade "
-            "deployments are blocked until it exists",
-        )
-    )
+    # Replaces the former unconditional blocker (MVP activation E1): production is
+    # refused unless durable approval authority is actually available.
+    issues.extend(_durable_approval_authority_issues(settings))
 
     if not settings.rate_limit_enabled:
         issues.append(ConfigValidationIssue("RATE_LIMIT_ENABLED", f"must be true {production}"))
@@ -497,9 +537,7 @@ def _validate_production_controls(settings: Settings) -> list[ConfigValidationIs
             )
         )
     if settings.callback_replay_mode != "redis":
-        issues.append(
-            ConfigValidationIssue("CALLBACK_REPLAY_MODE", f"must be redis {production}")
-        )
+        issues.append(ConfigValidationIssue("CALLBACK_REPLAY_MODE", f"must be redis {production}"))
 
     if _has_value(settings.callback_shared_secret) and not _is_strong_secret(
         settings.callback_shared_secret
@@ -538,9 +576,7 @@ def _looks_like_placeholder(value: str | None) -> bool:
 
 def _is_strong_secret(value: str | None) -> bool:
     candidate = (value or "").strip()
-    return len(candidate) >= MIN_PRODUCTION_SECRET_LENGTH and not _looks_like_placeholder(
-        candidate
-    )
+    return len(candidate) >= MIN_PRODUCTION_SECRET_LENGTH and not _looks_like_placeholder(candidate)
 
 
 def _is_https_url(value: str) -> bool:
