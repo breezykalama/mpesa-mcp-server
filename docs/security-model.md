@@ -81,7 +81,7 @@ A public callback destination is an https URL whose host passes the shared hostn
 
 ### Durable approval blocker
 
-`STORAGE_MODE=postgres` persists transactions and audit events only. **Approval requests are always process-local and in memory**, so no available configuration provides durable, shared approvals. Validation therefore reports `APPROVAL_PERSISTENCE` for every production-grade configuration, and **production-grade startup is currently impossible by design**. This blocker must not be weakened to make production start; it is removed only when durable, atomic approval persistence is implemented.
+Governed payments are approved only through durable PostgreSQL approval requests and append-only decisions by verified OIDC JWKS human reviewers. The process-local approval workflow has no execution authority: its approval route is retired (`410`) and legacy and MCP payment initiation refuse every request. Since MVP activation E1, production-grade startup reports `APPROVAL_PERSISTENCE` only when durable approval authority is unavailable (storage other than PostgreSQL, no verified OIDC JWKS reviewer issuer, or development approval authority), and refuses `GOVERNED_EXECUTION_ENABLED=true` because governed payment execution is not wired in this release. The gate is never weakened beyond this: any configuration without durable approval authority is still refused, and execution stays refused until it is wired with its own runtime checks.
 
 ### Startup enforcement
 

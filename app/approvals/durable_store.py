@@ -19,7 +19,8 @@ It is deliberately **isolated from the live approval workflow**:
   reviewer. Nothing schedules it automatically, and no MCP tool exposes it.
 
 Switching the live workflow over (creation, decisions, execution) is a later slice; the
-production ``APPROVAL_PERSISTENCE`` gate stays closed until then.
+production startup gate (``APPROVAL_PERSISTENCE``) requires this durable authority,
+and governed execution stays unavailable (``GOVERNED_EXECUTION_ENABLED`` is refused) until then.
 """
 
 from __future__ import annotations

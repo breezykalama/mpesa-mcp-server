@@ -86,20 +86,43 @@ def rejected_settings(settings: Settings) -> tuple[str, ...]:
     return error.settings
 
 
-# --- Durable approval blocker ---------------------------------------------------------
+# --- Durable approval authority (MVP activation E1) ---------------------------------
 
 
-def test_fully_hardened_production_is_blocked_only_by_durable_approvals() -> None:
-    assert rejected_settings(hardened()) == (APPROVAL_PERSISTENCE_ISSUE,)
+def durable_approvals_unavailable(settings: Settings) -> bool:
+    """Whether durable approval authority is unavailable (``APPROVAL_PERSISTENCE``)."""
+
+    from app.approvals.durable_decisions import trusted_reviewer_issuers_from_settings
+
+    return (
+        settings.storage_mode != "postgres"
+        or not trusted_reviewer_issuers_from_settings(settings)
+        or allows_development_approval_authority(settings)
+    )
 
 
-def test_postgres_storage_is_not_treated_as_durable_approvals() -> None:
-    settings = hardened(storage_mode="postgres")
+def test_fully_hardened_production_with_execution_disabled_is_accepted() -> None:
+    # Before E1 this was blocked unconditionally by APPROVAL_PERSISTENCE.
+    validate_startup_settings(hardened())
 
-    issues = collect_config_issues(settings)
+
+def test_fully_hardened_production_is_blocked_when_execution_is_requested() -> None:
+    assert rejected_settings(hardened(governed_execution_enabled=True)) == (
+        "GOVERNED_EXECUTION_ENABLED",
+    )
+
+
+def test_durable_approvals_need_postgres_and_verified_reviewers() -> None:
+    assert not [
+        issue
+        for issue in collect_config_issues(hardened(storage_mode="postgres"))
+        if issue.setting == APPROVAL_PERSISTENCE_ISSUE
+    ]
+
+    issues = collect_config_issues(hardened(storage_mode="memory"))
 
     [blocker] = [issue for issue in issues if issue.setting == APPROVAL_PERSISTENCE_ISSUE]
-    assert "process-local even with STORAGE_MODE=postgres" in blocker.reason
+    assert "STORAGE_MODE=postgres" in blocker.reason
 
 
 # --- Rejected configurations -----------------------------------------------------------
@@ -320,7 +343,9 @@ def test_unsafe_production_configuration_is_rejected(case: str) -> None:
 
     assert first == second, "validation must be deterministic"
     assert expected <= set(first), f"{case}: expected {expected}, got {first}"
-    assert APPROVAL_PERSISTENCE_ISSUE in first
+    # Since E1, APPROVAL_PERSISTENCE is reported exactly when durable approval authority
+    # is unavailable; every case is still rejected for its own unsafe setting.
+    assert (APPROVAL_PERSISTENCE_ISSUE in first) == durable_approvals_unavailable(settings)
     assert classify_deployment(settings).requires_production_controls
     assert allows_development_approval_authority(settings) is False
 
@@ -433,9 +458,7 @@ def test_explicitly_safe_configuration_starts(case: str) -> None:
     classification = classify_deployment(settings)
     assert classification.tier is tier
     assert classification.real_money_capable is False
-    assert allows_development_approval_authority(settings) is (
-        tier is DeploymentTier.DEVELOPMENT
-    )
+    assert allows_development_approval_authority(settings) is (tier is DeploymentTier.DEVELOPMENT)
 
 
 def test_documented_env_example_is_a_valid_local_development_config() -> None:
@@ -479,15 +502,17 @@ def test_deployment_classification(
 
 def test_production_daraja_always_requires_production_controls_whatever_app_env() -> None:
     for app_env in (None, "development", "dev", "local", "test", "staging", "production"):
-        classification = classify_deployment(
-            Settings(app_env=app_env, daraja_mode="production")
-        )
+        classification = classify_deployment(Settings(app_env=app_env, daraja_mode="production"))
         assert classification.requires_production_controls, app_env
         assert not classification.allows_development_shortcuts, app_env
 
 
 def test_production_daraja_host_in_sandbox_mode_is_real_money_capable() -> None:
-    for url in ("https://api.safaricom.co.ke", "https://API.SAFARICOM.CO.KE/", "https://x.api.safaricom.co.ke"):
+    for url in (
+        "https://api.safaricom.co.ke",
+        "https://API.SAFARICOM.CO.KE/",
+        "https://x.api.safaricom.co.ke",
+    ):
         classification = classify_deployment(
             Settings(app_env="development", daraja_mode="sandbox", daraja_sandbox_base_url=url)
         )

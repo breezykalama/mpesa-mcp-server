@@ -3,7 +3,7 @@
 [![CI](https://github.com/breezykalama/mpesa-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/breezykalama/mpesa-mcp-server/actions/workflows/ci.yml)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
 
-> **Not production-ready.** This repository is a production-shaped prototype. Production-grade startup is deliberately blocked by the `APPROVAL_PERSISTENCE` configuration gate, and the durable payment controls described below are not yet wired into the live payment path. See [Production Readiness](#10-production-readiness).
+> **Not production-ready.** This repository is a production-shaped prototype. A hardened production configuration can now start (MVP activation E1), but it cannot send payments: `GOVERNED_EXECUTION_ENABLED=true` is refused, and the durable payment controls described below are not yet wired into a live payment path. See [Production Readiness](#10-production-readiness).
 
 ## Contents
 
@@ -419,7 +419,7 @@ CI uses no repository secrets beyond the default `GITHUB_TOKEN` and never contac
 
 **Do not treat the current implementation as production-ready, and do not use it with real money.**
 
-- **`APPROVAL_PERSISTENCE` gate.** Startup validation reports `APPROVAL_PERSISTENCE` for every production-grade configuration, including any `DARAJA_MODE=production` deployment, so production-grade startup is impossible by design. The live approval workflow is process-local and in memory; `STORAGE_MODE=postgres` does not make it durable. The gate must not be weakened; it stays closed until payments are admitted, approved and executed only through the durable path. See [Durable approval blocker](docs/security-model.md#durable-approval-blocker).
+- **Production startup gate (MVP activation E1).** Startup validation reports `APPROVAL_PERSISTENCE` for a production-grade configuration only when durable approval authority is unavailable: storage other than PostgreSQL, no verified OIDC JWKS reviewer issuer, or development approval authority. Payments are approved only through durable PostgreSQL requests and verified human decisions; the process-local approval workflow has no execution authority (its approval route is retired with `410`, and legacy and MCP payment initiation refuse every request). `GOVERNED_EXECUTION_ENABLED` (strictly `true` or `false`, default `false`; any other value fails Settings loading) is an operator intent, never a capability: startup refuses `true` in every tier while governed execution is not wired (`app/activation.py`). Every other production control is unchanged. See [Durable approval blocker](docs/security-model.md#durable-approval-blocker).
 - **Remaining lifecycle integration.** The legacy direct-provider paths are retired (E3.3b), so no entry point can initiate or execute a payment. What is missing is the governed path end to end:
   - No entry point is connected to admission. MCP lacks an authenticated requester identity, and no requester role exists for an HTTP admission route.
   - An admitted and approved payment stays non-executing: the orchestrator, preparation and controlled submission are not wired to any route, tool or worker.

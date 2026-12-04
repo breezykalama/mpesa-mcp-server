@@ -771,7 +771,13 @@ def test_live_in_memory_routes_do_not_see_durable_approvals(
     assert no_execution == []
 
 
-def test_production_approval_persistence_gate_stays_closed() -> None:
-    issues = collect_config_issues(Settings(**HARDENED_PRODUCTION))
+def test_production_gate_keeps_execution_closed_with_durable_approvals() -> None:
+    # MVP activation E1: hardened production now has durable approval authority, so it
+    # is no longer blocked as APPROVAL_PERSISTENCE; payment execution stays refused.
+    durable = {issue.setting for issue in collect_config_issues(Settings(**HARDENED_PRODUCTION))}
+    assert APPROVAL_PERSISTENCE_ISSUE not in durable
 
-    assert APPROVAL_PERSISTENCE_ISSUE in {issue.setting for issue in issues}
+    requested = collect_config_issues(
+        Settings(**HARDENED_PRODUCTION, governed_execution_enabled=True)
+    )
+    assert {issue.setting for issue in requested} == {"GOVERNED_EXECUTION_ENABLED"}
