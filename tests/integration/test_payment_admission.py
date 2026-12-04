@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -428,6 +429,9 @@ def test_noncanonical_text_is_an_invalid_request_and_creates_nothing(
     assert _row_counts(engine) == before
 
 
+_ENCODING_REFUSAL = "canonical|phone_number must be"
+
+
 @pytest.mark.parametrize(
     "field", ["phone_number", "account_reference", "description", "intent_key"]
 )
@@ -440,7 +444,8 @@ def test_payment_intent_rejects_text_the_canonical_encoding_cannot_store(field: 
         "description": "desc",
     }
     values[field] = f"a{NUL}b"
-    with pytest.raises(ValueError, match="canonical"):
+    # A phone number is refused earlier, by the STK Push phone contract (E2).
+    with pytest.raises(ValueError, match=_ENCODING_REFUSAL):
         PaymentIntent(**values)
     with pytest.raises(NonCanonicalPayloadError):
         canonical_payload_hash({**values, field: f"a{NUL}b"})
@@ -514,7 +519,7 @@ def test_payment_intent_rejects_text_that_cannot_be_hashed(field: str, surrogate
         "description": "desc",
     }
     values[field] = f"a{surrogate}b"
-    with pytest.raises(ValueError, match="canonical") as raised:
+    with pytest.raises(ValueError, match=_ENCODING_REFUSAL) as raised:
         PaymentIntent(**values)
     assert surrogate not in str(raised.value)
 
@@ -1391,18 +1396,37 @@ def test_admissions_are_append_only_and_bound_to_a_pending_matching_request(
 # --- Boundaries -------------------------------------------------------------------------
 
 
-def test_admission_is_not_wired_and_the_production_gate_is_unchanged() -> None:
+# MVP activation E2 wires admission into the container (PostgreSQL only) and exactly one
+# authenticated operator route. Nothing else (MCP, legacy, scripts) may reach it.
+ADMISSION_WIRING = frozenset(
+    {
+        "app/payments/payment_admission.py",
+        "app/bootstrap/container.py",
+        "app/operator/payment_admission_routes.py",
+        "app/main.py",
+    }
+)
+
+
+def test_admission_is_wired_only_to_the_operator_route_and_the_gate_is_unchanged() -> None:
     container = AppContainer.mock()
+    # Memory storage: no durable store, so no admission service (fail closed).
+    assert container.payment_admission is None
     assert not any(isinstance(value, PaymentAdmissionService) for value in vars(container).values())
     assert "admit" not in " ".join(CURRENT_MCP_TOOLS)
     issues = collect_config_issues(Settings(app_env="production"))
     assert APPROVAL_PERSISTENCE_ISSUE in {issue.setting for issue in issues}
-    for path in (REPOSITORY_ROOT / "app").rglob("*.py"):
-        if path.name == "payment_admission.py":
-            continue
-        source = path.read_text(encoding="utf-8")
-        assert "PaymentAdmissionService" not in source, path
-        assert "payment_admission" not in source, path
+    for root in ("app", "scripts"):
+        for path in (REPOSITORY_ROOT / root).rglob("*.py"):
+            relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+            if relative in ADMISSION_WIRING:
+                continue
+            source = path.read_text(encoding="utf-8")
+            assert "PaymentAdmissionService" not in source, relative
+            assert "payment_admission" not in source, relative
+    main_source = (REPOSITORY_ROOT / "app/main.py").read_text(encoding="utf-8")
+    assert "PaymentAdmissionService" not in main_source
+    assert main_source.count("include_router(payment_admission_router)") == 1
 
     source = (REPOSITORY_ROOT / "app/payments/payment_admission.py").read_text(encoding="utf-8")
     for forbidden in (
@@ -1969,3 +1993,84 @@ def test_durable_decision_route_reports_self_approval_distinctly() -> None:
     from app.approvals.durable_routes import _rejection_code
 
     assert _rejection_code(RequesterSelfApprovalError("x")) == "requester_self_approval"
+
+
+# --- STK Push phone number contract (MVP activation E2) ------------------------------------
+# Direct callers go through the same validation as the operator route: only the canonical
+# 2547XXXXXXXX / 2541XXXXXXXX form is admitted, and nothing is ever converted.
+
+MALFORMED_PHONES = (
+    "0712345678",
+    "+254712345678",
+    "712345678",
+    "25470000003",
+    "2547000000333",
+    "254800000033",
+    "254 700 000 033",
+    "２５４７００００００３３",
+)
+
+
+@pytest.mark.parametrize("phone", MALFORMED_PHONES, ids=repr)
+@pytest.mark.parametrize("keyed", [True, False], ids=["client-key", "derived-key"])
+def test_direct_callers_cannot_admit_a_malformed_phone(
+    service: PaymentAdmissionService, engine: Engine, phone: str, keyed: bool
+) -> None:
+    before = _row_counts(engine)
+    request = _request(phone_number=phone)
+    if not keyed:
+        request = replace(request, idempotency_key=None)
+
+    for requester in (MCP_AGENT, verified_human("phone-requester")):
+        result = service.admit(request, requester=requester)
+
+        _refused(result, "invalid_request")
+        assert phone not in repr(result)
+    assert _row_counts(engine) == before
+
+
+def test_a_national_form_is_never_converted_into_an_existing_destination(
+    service: PaymentAdmissionService,
+) -> None:
+    key = f"idem-e33-phone-{uuid4()}"
+    canonical = service.admit(_request(idempotency_key=key), requester=MCP_AGENT)
+    assert canonical.status == "approval_required"
+
+    national = service.admit(
+        _request(idempotency_key=key, phone_number="0700000033"), requester=MCP_AGENT
+    )
+
+    # Not a replay of the canonical admission and not a conflict: simply invalid.
+    _refused(national, "invalid_request")
+
+
+def test_a_different_canonical_phone_under_the_same_key_is_a_conflict(
+    service: PaymentAdmissionService,
+) -> None:
+    key = f"idem-e33-phone-{uuid4()}"
+    first = service.admit(_request(idempotency_key=key), requester=MCP_AGENT)
+    replay = service.admit(_request(idempotency_key=key), requester=MCP_AGENT)
+    other = service.admit(
+        _request(idempotency_key=key, phone_number="254110000033"), requester=MCP_AGENT
+    )
+
+    assert first.status == "approval_required"
+    assert replay.status == "existing_approval" and replay.approval_id == first.approval_id
+    _refused(other, "intent_conflict")
+
+
+def test_concurrent_admissions_with_malformed_phones_admit_only_the_canonical_one(
+    make_service: Callable[..., PaymentAdmissionService], engine: Engine
+) -> None:
+    key = f"idem-e33-phone-race-{uuid4()}"
+    phones = ["254700000033", "0700000033", "+254700000033", "254 700 000 033"]
+    requests = [_request(idempotency_key=key, phone_number=phone) for phone in phones]
+    services = [make_service() for _ in phones]
+
+    results = _race(services, requests)
+
+    assert results[0].status == "approval_required"
+    for loser in results[1:]:
+        _refused(loser, "invalid_request")
+    approvals = _approvals_for(engine, _key(requests[0]))
+    assert [row["approval_id"] for row in approvals] == [results[0].approval_id]

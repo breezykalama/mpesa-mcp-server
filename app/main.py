@@ -20,6 +20,7 @@ from app.logging.config import configure_logging
 from app.observability.health import router as observability_router
 from app.observability.tracing import CORRELATION_ID_HEADER, correlation_context
 from app.operator.callback_intake_routes import router as callback_intake_router
+from app.operator.payment_admission_routes import router as payment_admission_router
 from app.operator.recovery_routes import router as recovery_case_router
 from app.operator.routes import router as operator_router
 from app.operator.ui import router as operator_ui_router
@@ -140,6 +141,7 @@ app.include_router(approval_router)
 app.include_router(durable_approval_router)
 app.include_router(operator_router)
 app.include_router(recovery_case_router)
+app.include_router(payment_admission_router)
 app.include_router(callback_intake_router)
 app.include_router(operator_ui_router)
 app.include_router(observability_router)

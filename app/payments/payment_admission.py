@@ -43,9 +43,12 @@ in-memory approval workflow, never creates an execution claim, attempt, preparat
 dispatch operation, and never calls a provider. A storage failure is reported as
 ``storage_unavailable`` and never as admission.
 
-Nothing in the application container, HTTP routes or MCP tools builds or calls this
-service yet; the live payment paths are unchanged and governed execution stays
-unavailable (``GOVERNED_EXECUTION_ENABLED`` is refused).
+Since MVP activation E2 the application container builds this service (PostgreSQL storage
+only) and exactly one route calls it: the authenticated operator route
+``POST /api/v1/operator/payments``, which admits for verified human requesters only. The
+container gives it a scope-only view of the trusted payment adapter. No MCP tool, legacy
+path or script reaches it, and governed execution stays unavailable
+(``GOVERNED_EXECUTION_ENABLED`` is refused).
 """
 
 from __future__ import annotations
