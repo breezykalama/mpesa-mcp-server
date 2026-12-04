@@ -8,7 +8,7 @@ This runbook is for internal launch validation only. It does not mean the platfo
 
 The goal is to prove that the production configuration, provider integration, callback path, audit trail, operator workflow, and rollback controls behave correctly before any wider use.
 
-> **Currently blocked.** The production configuration safety gate rejects every production-grade configuration with `APPROVAL_PERSISTENCE` until durable, shared approval persistence is implemented. `DARAJA_MODE=production` cannot start today, so this runbook cannot be executed yet. See [Security Model](security-model.md#durable-approval-blocker).
+> **Payments not yet possible.** Since MVP activation E1, production-grade startup reports `APPROVAL_PERSISTENCE` only when durable approval authority is unavailable (storage other than PostgreSQL, no verified OIDC JWKS reviewer issuer, or development approval authority), and refuses `GOVERNED_EXECUTION_ENABLED=true` because governed payment execution is not wired in this release. A hardened `DARAJA_MODE=production` configuration can start with execution disabled, but nothing can send a payment until governed execution is wired. See [Security Model](security-model.md#durable-approval-blocker).
 
 ## Preconditions Checklist
 

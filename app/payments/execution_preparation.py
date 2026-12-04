@@ -29,8 +29,8 @@ Boundaries:
   provider confirmation. Provider callbacks and status queries are never inputs.
 * The intent is supplied by trusted internal wiring, never by an MCP agent, and human
   authority comes only from persisted, verified decisions. Nothing in the application
-  container builds this service: the production ``APPROVAL_PERSISTENCE`` gate is
-  unchanged and no submission path exists yet.
+  container builds this service: governed execution stays unavailable
+  (``GOVERNED_EXECUTION_ENABLED`` is refused) and no submission path exists yet.
 * Organization or tenant scope is not modelled anywhere in the schema, so it cannot be
   bound here; currency is implicitly KES because the approval payload does not store it.
 """

@@ -44,7 +44,8 @@ dispatch operation, and never calls a provider. A storage failure is reported as
 ``storage_unavailable`` and never as admission.
 
 Nothing in the application container, HTTP routes or MCP tools builds or calls this
-service yet; the live payment paths and the ``APPROVAL_PERSISTENCE`` gate are unchanged.
+service yet; the live payment paths are unchanged and governed execution stays
+unavailable (``GOVERNED_EXECUTION_ENABLED`` is refused).
 """
 
 from __future__ import annotations

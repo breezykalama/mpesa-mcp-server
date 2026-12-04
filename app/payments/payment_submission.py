@@ -63,7 +63,7 @@ Safety rules:
   (``approval_account_unbound``). Nothing is written or sent on refusal. Crossed
   operations are still replayed from their durable record before any of this.
 * Nothing in the application container, HTTP routes or MCP tools builds or calls this
-  service, and the production ``APPROVAL_PERSISTENCE`` gate is unchanged.
+  service, and governed execution stays unavailable (``GOVERNED_EXECUTION_ENABLED`` is refused).
 """
 
 from __future__ import annotations

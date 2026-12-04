@@ -160,7 +160,8 @@ These items should be complete before sending even a small real payment through 
 - [ ] **Todo:** Configure logging when serving without the ASGI lifespan so the single rejection line is structured.
 - [x] **Done:** Canonicalize mode-like settings once at load time so classification, validation, and runtime agree.
 - [ ] **Todo:** Define a reviewed production gateway policy if a non-official Daraja endpoint is ever required.
-- [ ] **Todo (blocker):** Production-grade startup is rejected with `APPROVAL_PERSISTENCE` until durable, shared approval persistence exists. `STORAGE_MODE=postgres` does not make approvals durable.
+- [x] **Done (MVP activation E1):** Since MVP activation E1, production-grade startup reports `APPROVAL_PERSISTENCE` only when durable approval authority is unavailable (storage other than PostgreSQL, no verified OIDC JWKS reviewer issuer, or development approval authority), and refuses `GOVERNED_EXECUTION_ENABLED=true` because governed payment execution is not wired in this release.
+- [ ] **Todo (blocker):** Governed payment execution is not wired; `GOVERNED_EXECUTION_ENABLED` must stay `false` until it is (activation E2-E4).
 - [x] **Done:** Add startup dependency validation for configured Postgres and Redis modes.
 - [x] **Done:** Add graceful infrastructure failure policy for Postgres and Redis outages.
 - [x] **Done:** Fail closed when Redis-backed rate limiting or callback replay protection is unavailable.

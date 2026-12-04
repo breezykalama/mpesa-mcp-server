@@ -29,7 +29,7 @@ renders, logs or pickles its value. Lookups (``get_preparation``) never include 
 is never reissued: a lost token leaves the preparation blocked for the recovery workflow.
 Nothing here calls a provider or controlled submission, and nothing in the application
 container, HTTP routes, MCP tools, scripts or any worker builds or calls this
-orchestrator. The production ``APPROVAL_PERSISTENCE`` gate is unchanged.
+orchestrator, and governed execution stays unavailable (``GOVERNED_EXECUTION_ENABLED`` is refused).
 """
 
 from __future__ import annotations
