@@ -47,7 +47,10 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.account_scope_fixtures import TEST_ACCOUNT_SCOPE
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, verified_human
-from tests.integration.postgres_support import link_verified_admission
+from tests.integration.postgres_support import (
+    decide_owned_or_historically,
+    link_verified_admission,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 TRUSTED = frozenset({VERIFIED_TEST_ISSUER})
@@ -188,10 +191,10 @@ def _create(
 
 
 def _approve(approvals: PostgresApprovalRepository, approval_id: str, count: int = 1) -> None:
+    # Ownerless requests (malformed, other actions, duplicate intents) are approved as
+    # before issue #48, so preparation can still be shown to refuse them on its own.
     for _ in range(count):
-        approvals.record_decision(
-            approval_id, reviewer=verified_human(f"approver-{uuid4()}"), decision="approve"
-        )
+        decide_owned_or_historically(approvals, approval_id, verified_human(f"approver-{uuid4()}"))
 
 
 def _approved(approvals: PostgresApprovalRepository, intent: PaymentIntent, **kwargs: Any) -> str:

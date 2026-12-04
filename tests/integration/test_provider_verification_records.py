@@ -35,6 +35,7 @@ from app.services.payment_service import PaymentService
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, verified_human
+from tests.integration.postgres_support import create_owned_approval
 
 PAYLOAD: dict[str, Any] = {
     "phone_number": "254700000000",
@@ -92,7 +93,8 @@ def _attempt(
     approvals, claims, evidence = repositories
     with approvals._session_factory() as session:  # noqa: SLF001 - database clock
         now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
-    record = approvals.create(
+    record = create_owned_approval(
+        approvals,
         action="initiate_stk_push",
         payload=PAYLOAD,
         reason="High-value payment requires approval",
@@ -209,7 +211,8 @@ def test_callback_alone_never_establishes_attempt_identifiers(
     # A second attempt whose owner never recorded an initiation response.
     with approvals._session_factory() as session:  # noqa: SLF001
         now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
-    bare = approvals.create(
+    bare = create_owned_approval(
+        approvals,
         action="initiate_stk_push",
         payload=PAYLOAD,
         reason="High-value payment requires approval",

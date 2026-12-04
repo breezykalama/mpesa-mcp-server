@@ -48,6 +48,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.account_scope_fixtures import TEST_ACCOUNT_SCOPE, ScopedDaraja
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, application_principal, verified_human
+from tests.integration.postgres_support import decide_owned_or_historically
 from tests.unit.test_execution_identity import (
     EXECUTOR,
     execution_token,
@@ -199,13 +200,19 @@ def _executor(
 
 
 def _admit(
-    session_factory: sessionmaker[Session], *, requester: Any = None, amount: int = 4_500
+    session_factory: sessionmaker[Session],
+    *,
+    requester: Any = None,
+    amount: int = 4_500,
+    requester_issuers: frozenset[str] = TRUSTED,
 ) -> str:
+    """Admit a payment; its requester's issuer owns the approval request (issue #48)."""
+
     admitted = PaymentAdmissionService(
         session_factory,
         approval_store=DurableApprovalStore.from_settings(_settings(), session_factory),
         policy=PaymentPolicy(max_stk_amount=10_000),
-        trusted_requester_issuers=TRUSTED,
+        trusted_requester_issuers=requester_issuers,
         payment_provider=DarajaPaymentProvider(ScopedDaraja()),
     ).admit(
         PaymentAdmissionRequest(
@@ -236,7 +243,12 @@ def _approved(
 ) -> str:
     approval_id = _admit(session_factory, requester=requester, amount=amount)
     for approver in approvers:
-        _decisions(session_factory).approve(approval_id, reviewer=verified_human(approver))
+        decide_owned_or_historically(
+            _decisions(session_factory)._repository,
+            approval_id,
+            verified_human(approver),
+            "approve",
+        )
     return approval_id
 
 
@@ -583,7 +595,9 @@ def _standalone_approval(session_factory: sessionmaker[Session]) -> str:
         request_origin="operator:human",
     )
     approval_id = record.approval.approval_id
-    _decisions(session_factory).approve(approval_id, reviewer=verified_human("bob"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository, approval_id, verified_human("bob"), "approve"
+    )
     return approval_id
 
 
@@ -618,7 +632,9 @@ def test_ineligible_payments_are_never_prepared_or_dispatched(
         approval_id = _approved(session_factory, amount=HIGH_RISK_THRESHOLD + 1)
     elif setup == "rejected":
         approval_id = _admit(session_factory)
-        _decisions(session_factory).reject(approval_id, reviewer=verified_human("bob"))
+        decide_owned_or_historically(
+            _decisions(session_factory)._repository, approval_id, verified_human("bob"), "reject"
+        )
     elif setup == "expired":
         approval_id = _approved(session_factory)
         _force_deadline_passed(engine, approval_id)
@@ -630,7 +646,12 @@ def test_ineligible_payments_are_never_prepared_or_dispatched(
         approval_id = _admit(session_factory, requester=verified_human("alice"))
         with monkeypatch.context() as patched:
             patched.setattr(postgres_repository, "_is_payment_requester", lambda *_a: False)
-            _decisions(session_factory).approve(approval_id, reviewer=verified_human("alice"))
+            decide_owned_or_historically(
+                _decisions(session_factory)._repository,
+                approval_id,
+                verified_human("alice"),
+                "approve",
+            )
     else:
         approval_id = _approved(session_factory)
         _tamper_amount(engine, approval_id)

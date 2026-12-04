@@ -61,7 +61,11 @@ from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, verified_human
-from tests.integration.postgres_support import alembic_config
+from tests.integration.postgres_support import (
+    alembic_config,
+    approve_historically,
+    create_owned_approval,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 TRUSTED_ISSUERS = frozenset({VERIFIED_TEST_ISSUER})
@@ -146,7 +150,8 @@ def _create(
 ) -> str:
     with approvals._session_factory() as session:  # noqa: SLF001 - database clock
         now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
-    record = approvals.create(
+    record = create_owned_approval(
+        approvals,
         action=action,
         payload=PAYMENT_PAYLOAD,
         reason="High-value payment requires approval",
@@ -161,8 +166,25 @@ def _create(
     return record.approval.approval_id
 
 
-def _approve(approvals: PostgresApprovalRepository, approval_id: str, count: int) -> None:
+def _approve(
+    approvals: PostgresApprovalRepository,
+    approval_id: str,
+    count: int,
+    *,
+    historical: bool = False,
+) -> None:
+    """Approve ``approval_id`` ``count`` times.
+
+    ``historical`` records approvals as they could have been recorded before issue #48,
+    for requests that can no longer be decided because they have no owner (any action but
+    an ownable ``initiate_stk_push``), so the claim guards can still be shown to refuse
+    them on their own.
+    """
+
     for index in range(count):
+        if historical:
+            approve_historically(approvals._session_factory, approval_id)  # noqa: SLF001
+            continue
         approvals.record_decision(
             approval_id,
             reviewer=verified_human(f"approver-{index}-{uuid4()}"),
@@ -317,7 +339,8 @@ def test_approved_request_acquires_one_claim(
     record = approvals.get(approval_id)
     assert record is not None
     assert claim.approval_id == approval_id
-    assert claim.payload_hash == record.payload_hash == canonical_payload_hash(PAYMENT_PAYLOAD)
+    assert claim.payload_hash == record.payload_hash
+    assert record.payload_hash == canonical_payload_hash(record.approval.payload)
     assert claim.status == "claimed"
     assert claim.claimed_by == "worker-primary"
     assert claim.correlation_id == "corr-claim"
@@ -547,7 +570,7 @@ def test_approved_non_payment_action_cannot_be_claimed(
     action: str,
 ) -> None:
     approval_id = _create(approvals, action=action)
-    _approve(approvals, approval_id, 1)
+    _approve(approvals, approval_id, 1, historical=True)
     record = approvals.get(approval_id)
     assert record is not None
     assert record.approval.status == "approved"
@@ -566,7 +589,7 @@ def test_database_refuses_claims_for_non_payment_actions(
     engine: Engine,
 ) -> None:
     approval_id = _create(approvals, action="generate_receipt")
-    _approve(approvals, approval_id, 1)
+    _approve(approvals, approval_id, 1, historical=True)
 
     _assert_rejected(
         RESTRICT_VIOLATION,

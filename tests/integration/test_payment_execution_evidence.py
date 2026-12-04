@@ -61,7 +61,7 @@ from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from tests.identity_fixtures import VERIFIED_TEST_ISSUER, verified_human
-from tests.integration.postgres_support import alembic_config
+from tests.integration.postgres_support import alembic_config, create_owned_approval
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 TRUSTED_ISSUERS = frozenset({VERIFIED_TEST_ISSUER})
@@ -139,7 +139,8 @@ def _claimed(
 ) -> ClaimOutcome:
     with approvals._session_factory() as session:  # noqa: SLF001 - database clock
         now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
-    record = approvals.create(
+    record = create_owned_approval(
+        approvals,
         action="initiate_stk_push",
         payload=PAYMENT_PAYLOAD,
         reason="High-value payment requires approval",
@@ -268,7 +269,8 @@ def test_attempt_and_evidence_are_bound_to_the_claim(
     assert attempt.approval_id == claim.claim.approval_id
     assert attempt.payload_hash == claim.claim.payload_hash
     assert attempt.recorded_by == claim.claim.claimed_by == "worker-e2"
-    assert attempt.idempotency_key == "idem-e2"
+    assert attempt.idempotency_key is not None
+    assert attempt.idempotency_key.startswith("idem-e2-")  # unique per owned request
     assert (attempt.provider, attempt.rail, attempt.correlation_id) == (
         "daraja",
         "mpesa",
@@ -866,7 +868,7 @@ def test_attempt_and_evidence_survive_restart(
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.split() == [
         attempt.attempt_id,
-        "idem-e2",
+        attempt.idempotency_key,
         "corr-restart",
         "submission_possible",
     ]

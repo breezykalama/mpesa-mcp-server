@@ -180,9 +180,17 @@ def _operator(issuer: str = VERIFIED_TEST_ISSUER) -> Any:
 def _dispatched_by(
     session_factory: sessionmaker[Session], daraja: FakeDaraja, issuer: str, checkout: str
 ) -> str:
-    """A governed dispatch whose payment only a verified human of ``issuer`` approved."""
+    """A governed dispatch whose payment only a verified human of ``issuer`` approved.
 
-    approval_id = _admit(session_factory)
+    Since issue #48 only an approver of the request's owner issuer may decide it, so the
+    payment is requested by a verified operator of ``issuer`` too.
+    """
+
+    approval_id = _admit(
+        session_factory,
+        requester=verified_human(f"requester-{uuid4().hex[:8]}", issuer=issuer),
+        requester_issuers=TRUSTED,
+    )
     DurableApprovalDecisionService(
         PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED)
     ).approve(approval_id, reviewer=verified_human(f"approver-{uuid4().hex[:8]}", issuer=issuer))

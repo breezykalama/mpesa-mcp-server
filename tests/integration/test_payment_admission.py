@@ -28,6 +28,7 @@ from app.approvals.durable_decisions import DurableApprovalDecisionService
 from app.approvals.durable_store import DurableApprovalStore
 from app.approvals.integrity import NonCanonicalPayloadError, canonical_payload_hash
 from app.approvals.postgres_repository import (
+    ApprovalRequestNotFoundError,
     PostgresApprovalRepository,
     RequesterSelfApprovalError,
 )
@@ -65,6 +66,7 @@ from tests.identity_fixtures import (
     static_token_identity,
     verified_human,
 )
+from tests.integration.postgres_support import decide_owned_or_historically
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 TRUSTED = frozenset({VERIFIED_TEST_ISSUER})
@@ -1219,8 +1221,10 @@ def test_admitted_intent_is_not_executable_until_a_verified_human_approves(
     assert _execution_rows(engine, result.approval_id) == [0, 0, 0, 0, 0]
 
     # The admitted request is the one E3.1 prepares once a verified human approves it.
-    PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED).record_decision(
-        result.approval_id, reviewer=verified_human("approver-e33"), decision="approve"
+    decide_owned_or_historically(
+        PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED),
+        result.approval_id,
+        verified_human("approver-e33"),
     )
     assert preparations.prepare(result.approval_id, intent=intent).status == "ready"
     again = service.admit(request, requester=requester)
@@ -1375,8 +1379,11 @@ def test_admissions_are_append_only_and_bound_to_a_pending_matching_request(
     )
 
     # Once decided, a request can no longer be admitted.
-    PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED).record_decision(
-        record.approval.approval_id, reviewer=verified_human("decider"), decision="reject"
+    decide_owned_or_historically(
+        PostgresApprovalRepository(session_factory, trusted_reviewer_issuers=TRUSTED),
+        record.approval.approval_id,
+        verified_human("decider"),
+        "reject",
     )
     _expect_sqlstate(engine, RESTRICT_VIOLATION, INSERT_ADMISSION, **base)
 
@@ -1652,7 +1659,12 @@ def test_rejected_approval_replay_is_reported_as_closed(
     request = _request()
     first = service.admit(request, requester=application_principal())
     assert first.approval_id is not None
-    _decisions(session_factory).reject(first.approval_id, reviewer=verified_human("reviewer"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository,
+        first.approval_id,
+        verified_human("reviewer"),
+        "reject",
+    )
     before = _row_counts(engine)
 
     replay = service.admit(request, requester=application_principal())
@@ -1694,7 +1706,12 @@ def test_closed_intent_with_a_different_payload_still_conflicts(
     request = _request()
     first = service.admit(request, requester=MCP_AGENT)
     assert first.approval_id is not None
-    _decisions(session_factory).reject(first.approval_id, reviewer=verified_human("reviewer"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository,
+        first.approval_id,
+        verified_human("reviewer"),
+        "reject",
+    )
 
     changed = _request(idempotency_key=request.idempotency_key, amount=4_501)
     _refused(service.admit(changed, requester=MCP_AGENT), "intent_conflict")
@@ -1705,7 +1722,12 @@ def test_a_new_attempt_after_a_closed_approval_needs_a_new_intent_key(
 ) -> None:
     first = service.admit(_request(), requester=MCP_AGENT)
     assert first.approval_id is not None
-    _decisions(session_factory).reject(first.approval_id, reviewer=verified_human("reviewer"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository,
+        first.approval_id,
+        verified_human("reviewer"),
+        "reject",
+    )
 
     retry = service.admit(_request(idempotency_key=f"idem-e33-{uuid4()}"), requester=MCP_AGENT)
     assert retry.status == "approval_required"
@@ -1718,7 +1740,12 @@ def test_approved_approval_replay_is_existing_and_still_not_executable(
     request = _request()
     first = service.admit(request, requester=application_principal())
     assert first.approval_id is not None
-    _decisions(session_factory).approve(first.approval_id, reviewer=verified_human("reviewer"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository,
+        first.approval_id,
+        verified_human("reviewer"),
+        "approve",
+    )
 
     replay = service.admit(request, requester=application_principal())
 
@@ -1772,7 +1799,9 @@ def test_requester_cannot_approve_their_own_payment(
     assert result.approval_id is not None
 
     with pytest.raises(RequesterSelfApprovalError):
-        _decisions(session_factory).approve(result.approval_id, reviewer=self_reviewer)
+        decide_owned_or_historically(
+            _decisions(session_factory)._repository, result.approval_id, self_reviewer, "approve"
+        )
 
     assert _execution_rows(engine, result.approval_id) == [0] * (len(EXECUTION_TABLES) + 1)
     assert _status_of(engine, result.approval_id) == "pending"
@@ -1806,7 +1835,12 @@ def test_requester_may_still_withdraw_their_own_request_by_rejecting(
     result = service.admit(_request(), requester=verified_human("alice"))
     assert result.approval_id is not None
 
-    _decisions(session_factory).reject(result.approval_id, reviewer=verified_human("alice"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository,
+        result.approval_id,
+        verified_human("alice"),
+        "reject",
+    )
     assert _status_of(engine, result.approval_id) == "rejected"
 
 
@@ -1835,7 +1869,12 @@ def test_independent_human_approval_of_a_verified_request_is_preparable(
 ) -> None:
     result = service.admit(_request(), requester=application_principal())
     assert result.approval_id is not None
-    _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("bob"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository,
+        result.approval_id,
+        verified_human("bob"),
+        "approve",
+    )
     intent = service.intent_for(result.intent_key)
     assert intent is not None
 
@@ -1858,7 +1897,12 @@ def test_preparation_refuses_a_self_approval_recorded_before_the_rule(
     # by an older release): preparation must still refuse it from persisted data.
     with monkeypatch.context() as patched:
         patched.setattr(postgres_repository, "_is_payment_requester", lambda *_a: False)
-        _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("alice"))
+        decide_owned_or_historically(
+            _decisions(session_factory)._repository,
+            result.approval_id,
+            verified_human("alice"),
+            "approve",
+        )
     assert _status_of(engine, result.approval_id) == "approved"
     intent = service.intent_for(result.intent_key)
     assert intent is not None
@@ -1874,7 +1918,16 @@ def test_mcp_admitted_payment_is_never_preparable(
 ) -> None:
     result = service.admit(_request(), requester=MCP_AGENT)
     assert result.approval_id is not None
-    _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("bob"))
+    # Issue #48: an MCP-agent request has no owner, so no reviewer may decide it today.
+    with pytest.raises(ApprovalRequestNotFoundError):
+        _decisions(session_factory).approve(result.approval_id, reviewer=verified_human("bob"))
+    # Approved as it could have been before #48: preparation still refuses it on its own.
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository,
+        result.approval_id,
+        verified_human("bob"),
+        "approve",
+    )
     intent = service.intent_for(result.intent_key)
     assert intent is not None
 
@@ -1902,7 +1955,9 @@ def test_approval_without_an_admission_record_is_never_preparable(
         reason="Direct durable approval without admission",
         request_origin="operator:human",
     ).approval.approval_id
-    _decisions(session_factory).approve(approval_id, reviewer=verified_human("bob"))
+    decide_owned_or_historically(
+        _decisions(session_factory)._repository, approval_id, verified_human("bob"), "approve"
+    )
 
     prepared = _preparations(session_factory).prepare(approval_id, intent=intent)
 

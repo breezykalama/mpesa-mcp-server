@@ -36,7 +36,9 @@ from app.approvals.postgres_repository import (
     ExpiryOutcome,
     PostgresApprovalRepository,
 )
+from app.approvals.reviewer import ReviewerNotEligibleError
 from app.approvals.service import required_reviewers_for_payload
+from app.auth.oidc import OperatorIdentity
 from app.config import Settings
 from app.storage.database import SessionFactory
 
@@ -55,8 +57,13 @@ class DurableApprovalStore:
         required_reviewers: int,
         high_risk_required_reviewers: int,
         high_risk_amount_threshold: int,
+        reader: PostgresApprovalRepository | None = None,
     ) -> None:
         self._repository = repository
+        # Issue #48: owner-scoped reads verify the operator against the trusted reviewer
+        # issuers, which the write repository deliberately has none of. Without a reader
+        # every scoped read is refused (fail closed).
+        self._reader = reader
         self._expiry_minutes = expiry_minutes
         self._required_reviewers = required_reviewers
         self._high_risk_required_reviewers = high_risk_required_reviewers
@@ -72,10 +79,18 @@ class DurableApprovalStore:
 
         The repository is built without trusted reviewer issuers: this store records no
         decisions, and the repository therefore refuses every decision (fail closed).
+        Owner-scoped reads (issue #48) use a separate reader trusting only the validated
+        OIDC JWKS issuer, as decisions do; the store exposes no decision operation.
         """
+
+        from app.approvals.durable_decisions import trusted_reviewer_issuers_from_settings
 
         return cls(
             PostgresApprovalRepository(session_factory),
+            reader=PostgresApprovalRepository(
+                session_factory,
+                trusted_reviewer_issuers=trusted_reviewer_issuers_from_settings(settings),
+            ),
             expiry_minutes=settings.approval_expiry_minutes,
             required_reviewers=settings.approval_required_reviewers,
             high_risk_required_reviewers=settings.high_risk_approval_required_reviewers,
@@ -151,6 +166,15 @@ class DurableApprovalStore:
             "policy_version": DURABLE_APPROVAL_POLICY_VERSION,
             "policy_snapshot": self._policy_snapshot(required_reviewers),
         }
+
+    def get_approval_request_for(
+        self, approval_id: str, *, reviewer: OperatorIdentity
+    ) -> DurableApprovalRecord | None:
+        """The request, only for a verified human approver of its owner issuer (#48)."""
+
+        if self._reader is None:
+            raise ReviewerNotEligibleError("No reviewer issuer is trusted for durable reads.")
+        return self._reader.get_for_reviewer(approval_id, reviewer=reviewer)
 
     def get_approval_request(self, approval_id: str) -> DurableApprovalRecord | None:
         """Return a durable approval request, or ``None`` if it does not exist."""

@@ -9,7 +9,15 @@ These routes live under ``/durable-approvals`` and are separate from the live
 * record decisions through ``DurableApprovalDecisionService`` (D3 locked transaction,
   verified-human / trusted-issuer / distinct-reviewer rules, derived quorum);
 * never call ``PaymentService``, ``ApprovalService`` or any payment provider. Reaching
-  quorum returns ``payment_execution: "not_performed"``.
+  quorum returns ``payment_execution: "not_performed"``;
+* (issue #48) serve a request only to a verified human approver of its owner issuer
+  (``app/approvals/request_scope.py``): reads go through the scoped repository read, and
+  decisions are scoped inside the locked decision transaction. A request owned by another
+  issuer, or with no proven owner, is answered exactly like an unknown ID (``404``).
+  Authorized reads and every refusal are audited (``audit_events``) with the operator's
+  identity, the request ID only when well formed, and an application-controlled reason;
+  never the payload, customer data, comments or tokens. Auditing is best effort: a
+  failure to write it is logged and never changes the response.
 
 When ``STORAGE_MODE`` is not ``postgres`` there is no durable store and every route
 returns 503 (fail closed; there is no in-memory fallback).
@@ -18,6 +26,7 @@ returns 503 (fail closed; there is no in-memory fallback).
 from __future__ import annotations
 
 import logging
+import re
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, status
@@ -39,6 +48,7 @@ from app.approvals.postgres_repository import (
     RequesterSelfApprovalError,
 )
 from app.approvals.reviewer import ReviewerNotEligibleError
+from app.audit.repository import AuditRepositoryProtocol
 from app.auth.security import OperatorPrincipal, require_approver
 from app.bootstrap.container import AppContainer
 from app.callbacks.routes import get_app_container
@@ -49,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 MAX_DECISION_COMMENT_LENGTH = 1000
 PAYMENT_EXECUTION_NOT_PERFORMED = "not_performed"
+READ_EVENT = "durable_approval_read"
+DECISION_REFUSED_EVENT = "durable_approval_decision_refused"
+_APPROVAL_ID = re.compile(r"^[0-9a-fA-F-]{36}$")
 
 
 class DurableDecisionRequest(BaseModel):
@@ -75,22 +88,36 @@ def get_durable_approval_decisions(
     return container.durable_approval_decisions
 
 
+def get_durable_approval_audit(
+    container: Annotated[AppContainer, Depends(get_app_container)],
+) -> AuditRepositoryProtocol | None:
+    """Return the audit repository used for durable approval access events."""
+
+    return container.audit_repository
+
+
 @router.get("/{approval_id}", response_model=None)
 def get_durable_approval(
     approval_id: str,
     store: Annotated[DurableApprovalStore | None, Depends(get_durable_approval_store)],
-    _principal: Annotated[OperatorPrincipal, Depends(require_approver)],
+    principal: Annotated[OperatorPrincipal, Depends(require_approver)],
+    audit: Annotated[AuditRepositoryProtocol | None, Depends(get_durable_approval_audit)],
 ) -> JSONResponse:
-    """Return a durable approval request with its decisions."""
+    """Return a durable approval request with its decisions, within the owner issuer."""
 
     if store is None:
         return _unavailable()
     try:
-        record = store.get_approval_request(approval_id)
+        record = store.get_approval_request_for(approval_id, reviewer=principal)
+    except ReviewerNotEligibleError as exc:
+        _audit(audit, READ_EVENT, approval_id, principal, "denied", "reviewer_not_authorized")
+        return _error(status.HTTP_403_FORBIDDEN, "reviewer_not_authorized", str(exc))
     except ApprovalIntegrityError:
         return _integrity_failure(approval_id)
     if record is None:
-        return _error(status.HTTP_404_NOT_FOUND, "not_found", "Approval request was not found.")
+        _audit(audit, READ_EVENT, approval_id, principal, "denied", "not_found")
+        return _not_found()
+    _audit(audit, READ_EVENT, approval_id, principal, "allowed", None)
     return JSONResponse(content=jsonable_encoder({"approval": record}))
 
 
@@ -101,11 +128,12 @@ def approve_durable_approval(
         DurableApprovalDecisionService | None, Depends(get_durable_approval_decisions)
     ],
     principal: Annotated[OperatorPrincipal, Depends(require_approver)],
+    audit: Annotated[AuditRepositoryProtocol | None, Depends(get_durable_approval_audit)],
     body: DurableDecisionRequest | None = None,
 ) -> JSONResponse:
     """Record the authenticated operator's approval. Never executes a payment."""
 
-    return _decide(approval_id, "approve", decisions, principal, body)
+    return _decide(approval_id, "approve", decisions, principal, body, audit)
 
 
 @router.post("/{approval_id}/reject", response_model=None)
@@ -115,11 +143,12 @@ def reject_durable_approval(
         DurableApprovalDecisionService | None, Depends(get_durable_approval_decisions)
     ],
     principal: Annotated[OperatorPrincipal, Depends(require_approver)],
+    audit: Annotated[AuditRepositoryProtocol | None, Depends(get_durable_approval_audit)],
     body: DurableDecisionRequest | None = None,
 ) -> JSONResponse:
     """Record the authenticated operator's rejection. Never calls a payment provider."""
 
-    return _decide(approval_id, "reject", decisions, principal, body)
+    return _decide(approval_id, "reject", decisions, principal, body, audit)
 
 
 def _decide(
@@ -128,9 +157,14 @@ def _decide(
     decisions: DurableApprovalDecisionService | None,
     principal: OperatorPrincipal,
     body: DurableDecisionRequest | None,
+    audit: AuditRepositoryProtocol | None = None,
 ) -> JSONResponse:
     if decisions is None:
         return _unavailable()
+
+    def refused(reason: str) -> None:
+        _log_refused(approval_id, decision, principal, reason)
+        _audit(audit, DECISION_REFUSED_EVENT, approval_id, principal, "denied", reason, decision)
 
     action = decisions.approve if decision == "approve" else decisions.reject
     comment = body.comment if body is not None else None
@@ -142,18 +176,21 @@ def _decide(
             correlation_id=get_correlation_id(),
         )
     except ReviewerNotEligibleError as exc:
-        _log_refused(approval_id, decision, principal, "reviewer_not_authorized")
+        refused("reviewer_not_authorized")
         return _error(status.HTTP_403_FORBIDDEN, "reviewer_not_authorized", str(exc))
     except ApprovalRequestNotFoundError:
-        return _error(status.HTTP_404_NOT_FOUND, "not_found", "Approval request was not found.")
+        # Unknown, owned by another issuer, or with no proven owner: never distinguished.
+        refused("not_found")
+        return _not_found()
     except ApprovalIntegrityError:
+        refused("integrity_check_failed")
         return _integrity_failure(approval_id)
     except ApprovalDecisionRejectedError as exc:
         reason_code = _rejection_code(exc)
-        _log_refused(approval_id, decision, principal, reason_code)
+        refused(reason_code)
         return _error(status.HTTP_409_CONFLICT, reason_code, str(exc))
     except ApprovalPersistenceError as exc:
-        _log_refused(approval_id, decision, principal, "decision_conflict")
+        refused("decision_conflict")
         return _error(status.HTTP_409_CONFLICT, "decision_conflict", str(exc))
 
     logger.info(
@@ -206,6 +243,54 @@ def _log_refused(
             "operator_id": principal.operator_id,
         },
     )
+
+
+def _not_found() -> JSONResponse:
+    return _error(status.HTTP_404_NOT_FOUND, "not_found", "Approval request was not found.")
+
+
+def _audit(
+    audit: AuditRepositoryProtocol | None,
+    event_type: str,
+    approval_id: str,
+    principal: OperatorPrincipal,
+    outcome: str,
+    reason: str | None,
+    decision: str | None = None,
+) -> None:
+    """Record an access event. Best effort: a failure is logged, never raised.
+
+    Only application-controlled values and the verified operator identity are stored: the
+    request ID only when well formed, never the payload, customer data, comments,
+    e-mail addresses or tokens.
+    """
+
+    if audit is None:
+        return
+    payload: dict[str, Any] = {
+        "approval_id": approval_id if _APPROVAL_ID.fullmatch(approval_id) else None,
+        "outcome": outcome,
+        "reason": reason,
+        "operator_issuer": principal.issuer,
+        "principal_type": principal.principal_type,
+        "authentication_method": principal.authentication_method,
+    }
+    if decision is not None:
+        payload["decision"] = decision
+    try:
+        audit.save_event(
+            event_type=event_type,
+            payload=payload,
+            actor=principal.operator_id,
+            correlation_id=get_correlation_id(),
+            operator_subject=principal.subject,
+            operator_roles=list(principal.roles),
+        )
+    except Exception:  # noqa: BLE001 - auditing never changes the access decision
+        logger.warning(
+            "Durable approval access audit could not be recorded.",
+            extra={"event_type": "durable_approval_audit_failed", "status": outcome},
+        )
 
 
 def _integrity_failure(approval_id: str) -> JSONResponse:
